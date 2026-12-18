@@ -843,12 +843,6 @@ def factory_github_token(account: str | None, remote: str | None) -> None:
         )
 
     if mounted:
-        # Renewed since it was read, the mount holds a newer token, which git sends through the hops helper:
-        # writing the one read above into ~/.git-credentials would bring back a token GitHub has revoked.
-        if github_host.account_credential(host)[1] != credential:
-            held(
-                f"The token saved in Hopsworks for {host} was renewed while it was checked. Run the command again."
-            )
         try:
             follows = github_host.sync(host, credential)
         except OSError:

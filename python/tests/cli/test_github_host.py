@@ -70,31 +70,8 @@ def test_credential_for_takes_only_the_exact_host(tmp_path):
     assert github_host.credential_for("github.com", tmp_path / "missing") is None
 
 
-def test_account_credential_reads_a_jupyter_servers_combined_mount(tmp_path):
-    (tmp_path / "data").write_text(
-        "https://gl:lab@gitlab.com https://me:jupyter-token@github.com",
-        encoding="utf-8",
-    )
-    assert github_host.account_credential("github.com", tmp_path) == (
-        True,
-        ("me", "jupyter-token"),
-    )
-
-
-def test_account_credential_prefers_a_terminals_github_file_even_when_empty(tmp_path):
-    # A Terminal keeps an empty `github` file once the GitHub credential is removed.
-    (tmp_path / "github").write_text("", encoding="utf-8")
-    (tmp_path / "data").write_text("https://me:old@github.com", encoding="utf-8")
-    assert github_host.account_credential("github.com", tmp_path) == (True, None)
-
-
 def test_account_credential_reads_the_mount_for_the_exact_host(tmp_path):
-    assert github_host.account_credential("github.com", tmp_path / "absent") == (
-        False,
-        None,
-    )
-    # Mounted without a GitHub file: the account has no GitHub credential.
-    assert github_host.account_credential("github.com", tmp_path) == (True, None)
+    assert github_host.account_credential("github.com", tmp_path) == (False, None)
     (tmp_path / "github").write_text(
         "https://me%40corp:to%2Fken@github.com https://t:tenant@octo.ghe.com",
         encoding="utf-8",
@@ -268,21 +245,6 @@ def test_sync_says_so_when_the_credentials_file_cannot_be_written(
     credentials.mkdir(parents=True)
 
     assert not github_host.sync("github.com", ("b", "token-b"), credentials)
-
-
-def test_sync_makes_no_copy_when_the_mounted_helper_sends_the_account(
-    tmp_path, monkeypatch
-):
-    _no_global_helper(monkeypatch, tmp_path)
-    # A helper that reads the mounted credentials, as the Terminal's `hops` does.
-    _other_helper(tmp_path, "https://me:token@github.com")
-    config = (tmp_path / "gitconfig").read_text(encoding="utf-8")
-    credentials = tmp_path / ".git-credentials"
-
-    assert github_host.sync("github.com", ("me", "token"), credentials)
-
-    assert not credentials.exists()
-    assert (tmp_path / "gitconfig").read_text(encoding="utf-8") == config
 
 
 def test_sync_is_true_without_a_credential_whatever_git_holds(tmp_path, monkeypatch):

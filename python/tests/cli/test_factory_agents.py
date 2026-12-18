@@ -394,28 +394,6 @@ def test_github_token_holds_back_another_accounts_token(tmp_path, monkeypatch):
     assert "did not say which account" in done.output
 
 
-def test_github_token_does_not_bring_back_a_token_renewed_during_the_check(
-    tmp_path, monkeypatch
-):
-    from hopsworks.cli import github_host
-
-    home = _terminal(tmp_path, monkeypatch, "https://b:token-old@github.com")
-
-    def renewed_while_asked(host, token):
-        (tmp_path / "mount" / "github").write_text(
-            "https://b:token-new@github.com", "utf-8"
-        )
-        return "octo-b"
-
-    monkeypatch.setattr(github_host, "token_login", renewed_while_asked)
-    done = CliRunner().invoke(cli, ["factory", "github-token", "--account", "octo-b"])
-    assert done.exit_code == 1
-    assert "token-old" not in done.output
-    assert "token-new" not in done.output
-    assert "renewed while it was checked" in done.output
-    assert not (home / ".git-credentials").exists()
-
-
 def test_github_token_checks_the_credential_git_sends_to_the_push_url(
     tmp_path, monkeypatch
 ):

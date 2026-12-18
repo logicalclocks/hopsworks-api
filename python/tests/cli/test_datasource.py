@@ -474,16 +474,6 @@ _JIRA_ACCOUNT = ["--email", "bot@acme.example", "--api-key", "t"]
         (["crm", "n", "--crm-type", "SLACK", "--api-key", "k"], {"apiKey": "k"}),
         (["crm", "n", "--crm-type", "NOTION", "--api-key", "k"], {"apiKey": "k"}),
         (
-            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
-            + ["--repository", "widgets"],
-            {"owner": "acme", "repository": "widgets"},
-        ),
-        (
-            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
-            + ["--repository", "widgets", "--period", "PREVIOUS_YEAR"],
-            {"owner": "acme", "repository": "widgets", "period": "PREVIOUS_YEAR"},
-        ),
-        (
             [
                 *["crm", "n", "--crm-type", "SLACK", "--api-key", "k"],
                 *["--channels", " general, C0123456789,,salesTeam "],
@@ -523,8 +513,6 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         "channels",
         "scopes",
         "domain",
-        "owner",
-        "repository",
         "period",
         "jql",
     }
@@ -615,13 +603,6 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
             ["crm", "n", "--crm-type", "NOTION", "--api-key", "k", "--channels", "c"],
             "--channels",
         ),
-        (["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"], "--repository"),
-        (["crm", "n", "--crm-type", "GITHUB", "--repository", "widgets"], "--owner"),
-        (
-            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
-            + ["--repository", "widgets", "--api-key", "k"],
-            "--api-key",
-        ),
         (
             ["crm", "n", "--crm-type", "SLACK", "--api-key", "k", "--period"]
             + ["LAST_1_YEAR"],
@@ -630,13 +611,7 @@ def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
         (["crm", "n", "--crm-type", "JIRA", *_JIRA_ACCOUNT], "--subdomain"),
         ([*_JIRA, "--api-key", "t"], "--email"),
         ([*_JIRA, "--email", "bot@acme.example"], "--api-key"),
-        ([*_JIRA, *_JIRA_ACCOUNT, "--owner", "acme"], "--owner"),
         ([*_JIRA, *_JIRA_ACCOUNT, "--auth-method", "API_TOKEN"], "--auth-method"),
-        (
-            ["crm", "n", "--crm-type", "GITHUB", "--owner", "acme"]
-            + ["--repository", "widgets", "--jql", "project = KAN"],
-            "--jql",
-        ),
         ([*_ZENDESK, "--email", "a@acme.com", "--api-key", "t", "--jql", "x"], "--jql"),
     ],
 )

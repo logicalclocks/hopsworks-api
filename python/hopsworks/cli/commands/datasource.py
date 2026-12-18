@@ -804,7 +804,6 @@ _CRM_NEEDS = {
     "STRIPE": ("--api-key",),
     "SLACK": ("--api-key",),
     "NOTION": ("--api-key",),
-    "GITHUB": ("--owner", "--repository"),
     "JIRA": ("--subdomain", "--email", "--api-key"),
 }
 # Shopify takes a private app password, or an app's client ID and secret (a token is
@@ -833,7 +832,6 @@ _CRM_AUTH_NEEDS = {
 _CRM_AUTH_OPTIONAL = {"ZENDESK": {"OAUTH_CLIENT_CREDENTIALS": ("--scopes",)}}
 _CRM_OPTIONAL = {
     "SLACK": ("--channels",),
-    "GITHUB": ("--period",),
     "JIRA": ("--jql", "--period"),
 }
 
@@ -1688,7 +1686,7 @@ _SPECS: dict[str, _Spec] = {
                 "for STRIPE the secret key, for SLACK a bot or user token, "
                 "for NOTION the internal integration secret, "
                 "for JIRA the API token of the Atlassian account --email names. "
-                "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS, SHOPIFY and GITHUB, "
+                "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
                 "for SALESFORCE and ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
                 "and for SERVICENOW only with --auth-method API_KEY.",
                 secret=True,
@@ -1813,23 +1811,10 @@ _SPECS: dict[str, _Spec] = {
                 kind="list",
             ),
             _Opt(
-                "--owner",
-                "owner",
-                "The user or organization that owns the repository, for GITHUB, "
-                "as in github.com/<owner>/<repository>. A GitHub data source takes no token: "
-                "each run reads GitHub as the GitHub login of the member who runs it "
-                "(hops git provider login).",
-            ),
-            _Opt(
-                "--repository",
-                "repository",
-                "The repository's name, for GITHUB.",
-            ),
-            _Opt(
                 "--period",
                 "period",
-                "Which rows a GITHUB or JIRA run loads: GITHUB rows by when they were created, "
-                "JIRA issues and worklogs by when they were last updated; LAST_1_YEAR if left out.",
+                "Which issues and worklogs a JIRA run loads, by when they were last updated; "
+                "LAST_1_YEAR if left out.",
                 choices=_PERIODS,
             ),
             _Opt(

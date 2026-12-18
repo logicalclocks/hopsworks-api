@@ -5974,7 +5974,6 @@ class CRMSource(Enum):
     STRIPE = "stripe"
     SLACK = "slack"
     NOTION = "notion"
-    GITHUB = "github"
     JIRA = "jira"
 
 
@@ -6012,8 +6011,6 @@ class CRMAndAnalyticsConnector(StorageConnector):
         auth_method: str | None = None,
         channels: list[str] | None = None,
         scopes: str | None = None,
-        owner: str | None = None,
-        repository: str | None = None,
         period: str | None = None,
         jql: str | None = None,
         **kwargs,
@@ -6043,8 +6040,6 @@ class CRMAndAnalyticsConnector(StorageConnector):
         self._auth_method = auth_method
         self._channels = channels
         self._scopes = scopes
-        self._owner = owner
-        self._repository = repository
         self._period = period
         self._jql = jql
 
@@ -6173,18 +6168,8 @@ class CRMAndAnalyticsConnector(StorageConnector):
         return self._channels
 
     @property
-    def owner(self) -> str | None:
-        """The user or organization that owns the repository, for GitHub, as in its URL `github.com/<owner>/<repository>`."""
-        return self._owner
-
-    @property
-    def repository(self) -> str | None:
-        """The name of the repository, for GitHub; a GitHub data source reads one repository."""
-        return self._repository
-
-    @property
     def period(self) -> str | None:
-        """Which rows a GitHub or Jira run loads: GitHub rows by when they were created, Jira issues and worklogs by when they were last updated.
+        """Which issues and worklogs a Jira run loads, by when they were last updated.
 
         One of `LAST_30_DAYS`, `LAST_90_DAYS`, `LAST_180_DAYS`, `LAST_1_YEAR` (the default), `PREVIOUS_YEAR`, `THIS_AND_PREVIOUS_YEAR`, `LAST_2_YEARS`, `LAST_5_YEARS` and `LAST_10_YEARS`.
         Days count back from 00:00 UTC of the day the run starts; `PREVIOUS_YEAR` is the previous calendar year in UTC, and `THIS_AND_PREVIOUS_YEAR` runs from 1 January of the previous year.
@@ -6271,8 +6256,6 @@ class CRMAndAnalyticsConnector(StorageConnector):
                 "authMethod": self._auth_method,
                 "channels": self._channels,
                 "scopes": self._scopes,
-                "owner": self._owner,
-                "repository": self._repository,
                 "period": self._period,
                 "jql": self._jql,
             }

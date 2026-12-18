@@ -4540,50 +4540,6 @@ class TestCRMAndAnalyticsConnector:
         assert saved.to_dict()["crmType"] == expected
 
 
-class TestCRMGitHubConnector:
-    def test_repository_and_period_are_sent_without_a_token(self):
-        sc = storage_connector.CRMAndAnalyticsConnector(
-            id=None,
-            name="widgets",
-            featurestore_id=67,
-            crm_type=storage_connector.CRMSource.GITHUB,
-            owner="acme",
-            repository="widgets",
-            period="THIS_AND_PREVIOUS_YEAR",
-        )
-
-        payload = sc.to_dict()
-
-        assert payload["crmType"] == "GITHUB"
-        assert (payload["owner"], payload["repository"], payload["period"]) == (
-            "acme",
-            "widgets",
-            "THIS_AND_PREVIOUS_YEAR",
-        )
-        assert payload["apiKey"] is None
-
-    def test_repository_and_period_are_read_back(self):
-        sc = storage_connector.StorageConnector.from_response_json(
-            {
-                "type": "featurestoreCRMConnectorDTO",
-                "storageConnectorType": "CRM",
-                "id": 1,
-                "name": "widgets",
-                "featurestoreId": 67,
-                "crmType": "GITHUB",
-                "owner": "acme",
-                "repository": "widgets",
-                "period": "LAST_90_DAYS",
-            }
-        )
-
-        assert (sc.owner, sc.repository, sc.period) == (
-            "acme",
-            "widgets",
-            "LAST_90_DAYS",
-        )
-
-
 class TestCRMJiraConnector:
     def test_site_account_query_and_period_are_sent(self):
         sc = storage_connector.CRMAndAnalyticsConnector(

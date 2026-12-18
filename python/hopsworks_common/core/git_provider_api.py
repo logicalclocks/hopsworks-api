@@ -107,32 +107,6 @@ class GitProviderApi:
             )
         )
 
-    def _get_github_login_scopes(self) -> dict:
-        # What the user's github.com login may do, read from GitHub by the backend: the token never leaves it.
-        return client._get_instance()._send_request(
-            "GET", ["users", "git", "provider", "github", "scopes"]
-        )
-
-    def _start_github_device_login(self, scopes: list[str]) -> dict:
-        # The backend asks GitHub for the device code and keeps it; the handle it returns is what the poll sends back.
-        return client._get_instance()._send_request(
-            "POST",
-            ["users", "git", "provider", "github", "device"],
-            query_params={"scopes": " ".join(scopes)},
-        )
-
-    def _poll_github_device_login(
-        self, device_code: str, create_only: bool = True
-    ) -> dict:
-        # createOnly: a github.com credential saved while the user approves the login is kept, and the status is EXISTS.
-        # Without it the login replaces the credential the account has.
-        return client._get_instance()._send_request(
-            "POST",
-            ["users", "git", "provider", "github", "device", "token"],
-            headers={"content-type": "application/json"},
-            data=json.dumps({"deviceCode": device_code, "createOnly": create_only}),
-        )
-
     def _delete_provider(self, provider: str, host: str):
         _client = client._get_instance()
         try:

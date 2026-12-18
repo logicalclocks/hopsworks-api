@@ -14,7 +14,6 @@ teleport flow calls; the click commands are the user-facing surface.
 from __future__ import annotations
 
 import os
-import time
 from pathlib import Path
 
 import click
@@ -218,13 +217,6 @@ def list_cmd(ctx: click.Context) -> None:
         {"provider": p.git_provider, "host": p.host or "", "username": p.username}
         for p in list_providers()
     ]
-    for row in rows:
-        if row["provider"] == "GitHub" and (row["host"] or _BACKEND_LOGIN_HOST) == (
-            _BACKEND_LOGIN_HOST
-        ):
-            scopes = _login_scopes_shown()
-            if scopes is not None:
-                row["scopes"] = scopes
     if output.JSON_MODE:
         output.print_json({"providers": rows})
         return
@@ -234,25 +226,9 @@ def list_cmd(ctx: click.Context) -> None:
         )
         return
     output.print_table(
-        ["PROVIDER", "HOST", "USERNAME", "SCOPES"],
-        [[r["provider"], r["host"], r["username"], r.get("scopes", "")] for r in rows],
+        ["PROVIDER", "HOST", "USERNAME"],
+        [[r["provider"], r["host"], r["username"]] for r in rows],
     )
-
-
-def _login_scopes_shown() -> str | None:
-    """What the github.com login may do, as GitHub lists it now: its scopes, or that GitHub refuses it.
-
-    None when it cannot be told: the backend has no such route, GitHub could not be asked, or the token is fine-grained.
-    """
-    try:
-        answer = git_provider_api.GitProviderApi()._get_github_login_scopes()
-    except RestAPIError:
-        return None
-    if answer.get("state") == "REFUSED":
-        return "refused by GitHub: log in again"
-    if answer.get("state") != "OK" or answer.get("scopes") is None:
-        return None
-    return " ".join(answer["scopes"]) or "public information only"
 
 
 @provider_group.command("set")
@@ -451,238 +427,40 @@ def _device_login(host: str) -> str:
     return token.stdout.strip()
 
 
-# The backend's device login: the host it logs in to, and the error code of a cluster whose admin turned it off.
-_BACKEND_LOGIN_HOST = "github.com"
-_BACKEND_LOGIN_NOT_CONFIGURED = 500042
-
-
-def _login_scopes(
-    minimal: bool, public_only: bool, no_workflow: bool, no_org: bool
-) -> list[str]:
-    """The GitHub scopes the login asks for, as the login dialog of Account settings chooses them.
-
-    Raises:
-        click.UsageError: When `--minimal` is combined with another option.
-    """
-    if minimal:
-        if public_only or no_workflow or no_org:
-            raise click.UsageError(
-                "--minimal asks for metadata only: it takes none of the other options."
-            )
-        return ["read:org", "read:user"]
-    scopes = [
-        "public_repo" if public_only else "repo",
-        None if no_workflow else "workflow",
-        None if no_org else "read:org",
-    ]
-    return [scope for scope in scopes if scope]
-
-
-def _github_login_state() -> str | None:
-    """What GitHub says of the account's github.com login, as the backend reads it: NONE, OK, REFUSED or UNAVAILABLE.
-
-    Returns:
-        None when the backend predates the read, and with it the choice of permissions.
-
-    Raises:
-        click.ClickException: When the backend fails to answer.
-    """
-    try:
-        return git_provider_api.GitProviderApi()._get_github_login_scopes().get("state")
-    except RestAPIError as exc:
-        if getattr(exc.response, "status_code", None) in (404, 405):
-            return None
-        raise click.ClickException(
-            f"The GitHub login of your account could not be checked: {_reason(exc)}"
-        ) from exc
-
-
-def _backend_device_login(scopes: list[str], replace: bool = False) -> dict | None:
-    """Log in to github.com with the backend's device login, which saves the login unless the account has one.
-
-    With `replace`, the login replaces the account's github.com login instead.
-
-    Returns:
-        The poll's last answer, COMPLETE or EXISTS; None when the cluster does not offer the login.
-
-    Raises:
-        click.ClickException: When the login expires, is cancelled on GitHub or fails.
-    """
-    api = git_provider_api.GitProviderApi()
-    try:
-        device = api._start_github_device_login(scopes)
-    except RestAPIError as exc:
-        status = getattr(exc.response, "status_code", None)
-        # A backend from before the login has no such route.
-        if status in (404, 405) or str(getattr(exc, "error_code", "")) == str(
-            _BACKEND_LOGIN_NOT_CONFIGURED
-        ):
-            return None
-        raise click.ClickException(
-            f"The GitHub login could not be started: {_reason(exc)}"
-        ) from exc
-    output.info(
-        "Open %s and enter the code %s.",
-        device.get("verificationUri") or "https://github.com/login/device",
-        device.get("userCode"),
-    )
-    interval = int(device.get("interval") or 5)
-    deadline = time.monotonic() + int(device.get("expiresIn") or 900)
-    while True:
-        # A second over the interval: GitHub slows a client that polls early.
-        time.sleep(interval + 1)
-        try:
-            login = api._poll_github_device_login(
-                device["deviceCode"], create_only=not replace
-            )
-        except RestAPIError as exc:
-            raise click.ClickException(
-                f"The GitHub login failed: {_reason(exc)}"
-            ) from exc
-        status = login.get("status")
-        if status in ("COMPLETE", "EXISTS"):
-            return login
-        if status == "PENDING" and time.monotonic() < deadline:
-            interval = int(login.get("interval") or interval)
-            continue
-        if status == "DENIED":
-            raise click.ClickException(
-                "The GitHub login was cancelled on GitHub: nothing is saved."
-            )
-        raise click.ClickException(
-            "The code expired before it was entered: nothing is saved."
-        )
-
-
-def _reason(exc: RestAPIError) -> str:
-    """What the backend said went wrong, without the request."""
-    try:
-        body = exc.response.json()
-    except Exception:  # noqa: BLE001
-        body = {}
-    return body.get("usrMsg") or body.get("errorMsg") or "the backend refused it"
-
-
 @provider_group.command("login")
 @click.option(
     "--host",
     help="GitHub host (default: the cluster's GitHub host).",
 )
-@click.option(
-    "--minimal",
-    is_flag=True,
-    help="Metadata only, for analyzing GitHub usage (read:org read:user): no write access, public repositories only.",
-)
-@click.option(
-    "--public-only",
-    is_flag=True,
-    help="Public repositories only (public_repo) instead of all repositories (repo).",
-)
-@click.option(
-    "--no-workflow",
-    is_flag=True,
-    help="Without pushing changes to GitHub Actions workflow files (workflow).",
-)
-@click.option(
-    "--no-org",
-    is_flag=True,
-    help="Without reading organization and team membership (read:org).",
-)
 @click.pass_context
-def login_cmd(
-    ctx: click.Context,
-    host: str | None,
-    minimal: bool,
-    public_only: bool,
-    no_workflow: bool,
-    no_org: bool,
-) -> None:
+def login_cmd(ctx: click.Context, host: str | None) -> None:
     """Log in to GitHub with a browser and save the login as your account's GitHub provider.
 
     The saved login is used by every project, job and terminal of your account, as a token saved under Account settings > Git providers is.
     A provider already registered for the host is left alone: nothing is logged in or saved.
-    Only a github.com login that GitHub refuses, such as one that expired, is replaced by the new login.
-    On github.com the cluster makes the login, with the permissions the options choose: by default all repositories, Actions workflows and organization membership, as Account settings asks for.
-    On another host, or on a cluster that does not offer that login, the GitHub CLI makes it in a configuration of its own, without the right to delete repositories: its own login (`gh auth login`, `github-login`) is neither used nor changed.
+    The login is made for the account alone, without the right to delete repositories: the GitHub CLI's own login (`gh auth login`, `github-login`) is neither used nor changed.
 
     Args:
         ctx: Click context.
         host: The GitHub host, defaulting to the cluster's.
-        minimal: Ask for metadata only.
-        public_only: Ask for public repositories only.
-        no_workflow: Leave out Actions workflows.
-        no_org: Leave out organization membership.
     """
     from hopsworks.cli import github_host
 
     host = (host or cluster_host("GitHub")).strip().lower()
-    chosen = minimal or public_only or no_workflow or no_org
-    scopes = _login_scopes(minimal, public_only, no_workflow, no_org)
-    if chosen and host != _BACKEND_LOGIN_HOST:
-        raise click.UsageError(
-            f"The permission options are for a {_BACKEND_LOGIN_HOST} login only."
-        )
     session.get_project(ctx)
     existing = find_provider("GitHub", host)
-    state = (
-        _github_login_state()
-        if host == _BACKEND_LOGIN_HOST and (chosen or existing)
-        else None
-    )
-    replace = bool(existing) and state == "REFUSED"
-    if existing and not replace:
+    if existing:
         output.info(
             "GitHub token for %s is already registered (username %s): left as it is.",
             host,
             existing.username,
         )
         return
-    # Asked before a device code is: a backend without the read asks GitHub for its own permissions, whatever the options say.
-    if chosen and state is None:
-        raise click.ClickException(
-            "This cluster does not offer the GitHub login with a choice of permissions: "
-            "log in without the options, or save a token with `hops git provider set`."
-        )
-    if replace:
-        output.info(
-            "GitHub refuses the login saved for %s (username %s): the new login replaces it.",
-            host,
-            existing.username,
-        )
     output.info(
         "The login is saved as your Hopsworks account's GitHub provider for %s: "
         "every project, job and terminal of yours uses it.",
         host,
     )
-    if host == _BACKEND_LOGIN_HOST:
-        login = _backend_device_login(scopes, replace=replace)
-        if login is None and replace:
-            raise click.ClickException(
-                "This cluster does not offer the GitHub login that replaces a saved one: "
-                "remove it with `hops git provider delete`, then log in again."
-            )
-        if login is None and chosen:
-            raise click.ClickException(
-                "This cluster does not offer the GitHub login with a choice of permissions: "
-                "log in without the options, or save a token with `hops git provider set`."
-            )
-        if login is not None:
-            if login.get("status") == "EXISTS":
-                output.info(
-                    "A GitHub token for %s was registered meanwhile: it is left as it is, and the new login is not saved.",
-                    host,
-                )
-                return
-            granted = login.get("scopes")
-            missing = [s for s in scopes if granted is not None and s not in granted]
-            output.success(
-                "✓ Saved the GitHub login for %s (username %s)",
-                host,
-                login.get("username"),
-            )
-            if missing:
-                output.info("GitHub did not grant %s.", ", ".join(missing))
-            return
     token = _device_login(host)
     state, username, scopes = github_host.token_check(host, token)
     if state != "ok":

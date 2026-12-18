@@ -23,9 +23,9 @@ Any one of three is enough. Check them in this order and use the first that work
 gh auth status
 
 # 2. A GitHub token registered in Hopsworks (Account Settings, Git providers) for the
-#    cluster's GitHub host. A Hopsworks terminal gives it to git over HTTPS through its
-#    credential helper; gh takes the same token from GH_TOKEN. Export it in each shell that
-#    runs gh, and never print it.
+#    cluster's GitHub host. A Hopsworks terminal writes it to ~/.git-credentials for git over
+#    HTTPS; gh takes the same token from GH_TOKEN. Export it in each shell that runs gh, and
+#    never print it.
 export GH_TOKEN="$(hops factory github-token 2>/dev/null)"
 [ -n "$GH_TOKEN" ] && gh api user --jq .login || unset GH_TOKEN
 #    The command says on stderr what holds a token back: git here would push with another
@@ -165,7 +165,7 @@ push-only over SSH does on GitHub, and opens no pull request itself.
 
 - **Access.** Check `git ls-remote <system.repo.url>` before `reqs`. It works with a
   token for that host registered in Hopsworks (Account Settings, Git providers; a
-  terminal's git reads it from the mounted credentials for HTTPS URLs) or an SSH key at
+  terminal writes it to `~/.git-credentials` for HTTPS URLs) or an SSH key at
   `<project home>/.ssh/id_rsa` the host accepts (for `git@` and `ssh://` URLs). When
   it fails, stop and say which of the two fixes it for that URL. Never ask for a
   token in the session or write one into the URL.
