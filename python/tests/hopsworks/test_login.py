@@ -334,6 +334,29 @@ class TestLoginUnit:
         assert call_kwargs["api_key_file"] == str(api_key_path)
         assert result is mock_project
 
+    def test_login_saas_prefers_the_hopsworks_api_key_env_var_to_a_cached_key(
+        self, mocker, monkeypatch, tmp_path
+    ):
+        # Arrange — both a cached .hw_api_key and HOPSWORKS_API_KEY are there.
+        api_key_path = tmp_path / ".hw_api_key"
+        api_key_path.write_text("cached-key")
+        monkeypatch.setenv("HOPSWORKS_API_KEY", "env-key")
+        mock_project = mocker.MagicMock()
+        mock_project.get_url.return_value = "https://eu-west.cloud.hopsworks.ai/p/1"
+        mock_conn_factory, _ = self._mock_conn_factory(mocker, mock_project)
+        self._patch_side_effects(mocker, mock_project)
+        mocker.patch(
+            "hopsworks._get_cached_api_key_path", return_value=str(api_key_path)
+        )
+
+        # Act
+        result = hopsworks.login()
+
+        # Assert — the key the user set wins over the cached one.
+        mock_conn_factory.assert_called_once()
+        assert mock_conn_factory.call_args.kwargs["api_key_value"] == "env-key"
+        assert result is mock_project
+
     def test_login_saas_prompts_and_saves_key_when_no_cached_file(
         self, mocker, tmp_path
     ):

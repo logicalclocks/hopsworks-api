@@ -192,6 +192,42 @@ class TestJob:
         assert result is not None
         assert result.success is True
 
+    @pytest.mark.parametrize(
+        ("final_status", "raised"),
+        [("SUCCEEDED", None), ("FAILED", exceptions.JobExecutionException)],
+    )
+    def test_run_await_termination_ends_on_the_job_s_status_when_its_logs_cannot_be_read(
+        self, mocker, backend_fixtures, final_status, raised
+    ):
+        # Arrange — a key without the DATASET_VIEW scope is refused the log lookup
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mocker.patch("hopsworks_common.engine.execution_engine.time.sleep")
+        refused = mocker.Mock(status_code=403)
+        refused.json.return_value = {"errorCode": 320004}
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.DatasetApi.exists",
+            side_effect=exceptions.RestAPIError("url", refused),
+        )
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            job=mocker.Mock()
+        )
+        mock_execution_api.return_value._get.return_value = execution.Execution(
+            id=1, state=None, final_status=final_status, job=mocker.Mock()
+        )
+        json = backend_fixtures["job"]["get"]["response"]
+
+        # Act and assert
+        if raised:
+            with pytest.raises(raised):
+                job.Job.from_response_json(json).run(await_termination=True)
+        else:
+            result = job.Job.from_response_json(json).run(await_termination=True)
+            assert result.success is True
+
     def test_wait_for_job_internal_raises_on_failed(self, mocker, backend_fixtures):
         # Arrange — _wait_for_job is used by feature store ingestion jobs
         mocker.patch("hopsworks_common.client._get_instance")
