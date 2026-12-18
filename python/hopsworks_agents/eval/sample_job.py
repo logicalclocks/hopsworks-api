@@ -651,7 +651,20 @@ def _run_sample(
     # SUCCEEDED it moved the watermark over all of them, so the traffic nobody graded was never
     # offered again -- the one case where "no trials" must not be taken for "no traffic".
     unreadable = bool(sampled) and not trials
+    error_message = ""
     if unreadable:
+        error_message = (
+            f"none of the {len(sampled)} conversations in the window could be read"
+        )
+    # Every conversation read and none graded, because the checks themselves could not run -- no judge configured,
+    # or one without a key -- is the harness failing too. Reported SUCCEEDED it read as a run with nothing to grade,
+    # and the watermark moved over traffic that is to be graded once the judge works.
+    elif trials and all(t.status is TrialStatus.EVALUATOR_ERROR for t in trials):
+        reason = trials[0].error_message or "no check reached a verdict"
+        error_message = (
+            f"none of the {len(trials)} conversations could be graded: {reason}"
+        )
+    if error_message:
         processed_through = None
     return RunResult(
         run_id=run["runId"],
@@ -665,12 +678,8 @@ def _run_sample(
         # A sample that graded nothing is not a failed run: an agent with no
         # traffic in the window is a normal state, and reporting it as FAILED
         # would page someone about a quiet night.
-        status="FAILED" if unreadable else "SUCCEEDED",
-        error_message=(
-            f"none of the {len(sampled)} conversations in the window could be read"
-            if unreadable
-            else ""
-        ),
+        status="FAILED" if error_message else "SUCCEEDED",
+        error_message=error_message,
         started_at=started,
         completed_at=datetime.now(tz=timezone.utc),
     )
