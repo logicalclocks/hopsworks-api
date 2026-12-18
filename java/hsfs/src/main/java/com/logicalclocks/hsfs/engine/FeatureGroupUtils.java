@@ -60,11 +60,14 @@ public class FeatureGroupUtils {
   }
 
   public Seq<String> getPartitionColumns(FeatureGroupBase offlineFeatureGroup) {
-    List<Feature> features = offlineFeatureGroup.getFeatures();
-    List<String> partitionCols = features.stream()
-        .filter(Feature::getPartition)
-        .map(Feature::getName)
-        .collect(Collectors.toList());
+    List<String> partitionCols = offlineFeatureGroup.getPartitionKeys();
+    if (partitionCols == null || partitionCols.isEmpty()) {
+      List<Feature> features = offlineFeatureGroup.getFeatures();
+      partitionCols = features.stream()
+          .filter(Feature::getPartition)
+          .map(Feature::getName)
+          .collect(Collectors.toList());
+    }
 
     return JavaConverters.asScalaIteratorConverter(partitionCols.iterator()).asScala().toSeq();
   }
