@@ -13,7 +13,7 @@ Both endpoints take the *target* project as an integer id, never a name —
 the CLI/SDK callers usually only know the name, so this module does the
 ``getProjectInfo`` lookup once and converts ``PermissionError`` /
 ``RestAPIError`` from the backend into messages that name the source and
-target projects explicitly. Both REST endpoints require Data Owner role
+target projects explicitly. Sharing and unsharing require the Data Owner role
 in the source project; a 403 is reported as a ``PermissionError``.
 """
 
@@ -192,8 +192,7 @@ class ShareApi:
             One dict per share, mirroring the backend payload above.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the source
-                project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         _client = client._get_instance()
         path_params = [
@@ -207,8 +206,8 @@ class ShareApi:
         except RestAPIError as e:
             if getattr(e.response, "status_code", None) == 403:
                 raise PermissionError(
-                    "Listing feature-store shares requires the Data Owner "
-                    f"role in project '{_client._project_name}'."
+                    "Your role in project "
+                    f"'{_client._project_name}' cannot list feature-store shares."
                 ) from e
             raise
         # Empty/no-shares may come back as the bare DTO with no items field.
@@ -231,8 +230,7 @@ class ShareApi:
             One dict per share, mirroring the backend payload above.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the source
-                project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         _client = client._get_instance()
         path_params = [
@@ -248,8 +246,8 @@ class ShareApi:
         except RestAPIError as e:
             if getattr(e.response, "status_code", None) == 403:
                 raise PermissionError(
-                    "Listing feature-group shares requires the Data Owner "
-                    f"role in project '{_client._project_name}'."
+                    "Your role in project "
+                    f"'{_client._project_name}' cannot list feature-group shares."
                 ) from e
             raise
         return resp.get("items") or []
