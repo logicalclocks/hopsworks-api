@@ -165,7 +165,7 @@ push-only over SSH does on GitHub, and opens no pull request itself.
 
 - **Access.** Check `git ls-remote <system.repo.url>` before `reqs`. It works with a
   token for that host registered in Hopsworks (Account Settings, Git providers; a
-  terminal writes it to `~/.git-credentials` for HTTPS URLs) or an SSH key at
+  terminal's git reads it from the mounted credentials for HTTPS URLs) or an SSH key at
   `<project home>/.ssh/id_rsa` the host accepts (for `git@` and `ssh://` URLs). When
   it fails, stop and say which of the two fixes it for that URL. Never ask for a
   token in the session or write one into the URL.
