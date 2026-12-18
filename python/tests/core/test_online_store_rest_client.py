@@ -128,3 +128,12 @@ class TestPing:
             rest_client._is_connected()
 
         assert e_info.value is timeout
+
+    def test_a_proxy_failure_keeps_its_own_error(self, mocker):
+        proxy_error = requests.exceptions.ProxyError("proxy refused the tunnel")
+        rest_client = self._client(mocker, proxy_error)
+
+        with pytest.raises(requests.exceptions.ProxyError) as e_info:
+            rest_client._is_connected()
+
+        assert e_info.value is proxy_error
