@@ -656,11 +656,12 @@ def _run_sample(
         error_message = (
             f"none of the {len(sampled)} conversations in the window could be read"
         )
-    # Every conversation read and none graded, because the checks themselves could not run -- no judge configured,
-    # or one without a key -- is the harness failing too. Reported SUCCEEDED it read as a run with nothing to grade,
-    # and the watermark moved over traffic that is to be graded once the judge works.
-    elif trials and all(t.status is TrialStatus.EVALUATOR_ERROR for t in trials):
-        reason = trials[0].error_message or "no check reached a verdict"
+    # Every conversation read and none graded, because a check could not run -- a judge without a key, or one that
+    # never returned a full scorecard -- is the harness failing too. Reported SUCCEEDED it read as a run with nothing
+    # to grade, and the watermark moved over traffic that is to be graded once the judge works. A check that ran and
+    # had nothing to judge, such as one scoped to a tool a conversation did not call, is no such failure.
+    elif trials and all(t.error_type == "EVALUATOR_SKIPPED" for t in trials):
+        reason = trials[0].error_message or "a check could not run"
         error_message = (
             f"none of the {len(trials)} conversations could be graded: {reason}"
         )

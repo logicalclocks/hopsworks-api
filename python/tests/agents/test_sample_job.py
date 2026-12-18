@@ -819,6 +819,38 @@ class TestTheWindowIsTheServersJob:
         assert "no API key for the openai judge" in result.error_message
         assert result.processed_through_ms is None
 
+    def test_a_window_whose_checks_had_nothing_to_judge_is_a_success(self):
+        # A check scoped to a tool the conversations did not call ran and found nothing to grade; failing the run
+        # for it kept the watermark, and the same conversations were picked again on every run.
+        spec = json.dumps(
+            [
+                {
+                    "type": "tool_latency",
+                    "name": "fast_search",
+                    "max_ms": 1000,
+                    "tool": "search",
+                }
+            ]
+        )
+        summaries = [summary("a", 2), summary("b", 1)]
+        traces = {
+            trace_id: {"trace_id": trace_id, "tool_calls": [], "tool_error_count": 0}
+            for trace_id in ("a", "b")
+        }
+        session = FakeSession(summaries, {"a": detail(), "b": detail()}, count=3)
+        result = _run_sample(
+            FakeClient(traces),
+            session,
+            "https://h",
+            1,
+            sample_run(nTrials=2),
+            _evaluators_for({"sampleEvaluators": spec}),
+        )
+
+        assert result.status == "SUCCEEDED"
+        assert result.error_message == ""
+        assert result.processed_through_ms is not None
+
     def test_a_window_the_checks_graded_in_part_is_a_success(self):
         # the judge failing on one conversation is that trial's error, not the run's
         class FailsOnUb40:
