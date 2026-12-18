@@ -600,11 +600,12 @@ class ArrowFlightClient:
             if not HAS_POLARS:
                 raise ModuleNotFoundError(polars_not_installed_message)
             return pl.from_arrow(reader.read_all())
-        from hsfs.engine import _pandas_export
+        from hsfs.engine import _pandas_export, _pandas_integers
 
-        if _pandas_export._enabled.get():
-            return reader.read_pandas(types_mapper=_pandas_export._map_dtype)
-        return reader.read_pandas()
+        return _pandas_integers._table_to_pandas(
+            reader.read_all(),
+            _pandas_export._map_dtype if _pandas_export._enabled.get() else None,
+        )
 
     @_handle_afs_exception(user_message=READ_ERROR)
     def _stream_dataset(

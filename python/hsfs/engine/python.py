@@ -524,6 +524,10 @@ class Engine:
                 if not HAS_POLARS:
                     raise ModuleNotFoundError(polars_not_installed_message)
                 result_df = pl.read_database(sql_query, mysql_conn)
+            elif "sqlalchemy" in str(type(mysql_conn)):
+                from hsfs.engine import _pandas_integers
+
+                result_df = _pandas_integers._read_sql(sql_query, mysql_conn)
             else:
                 result_df = pd.read_sql(sql_query, mysql_conn)
             if schema:
@@ -541,25 +545,28 @@ class Engine:
         if not data_format:
             raise FeatureStoreException("data_format is not specified")
 
-        if storage_connector.type == storage_connector.HOPSFS:
-            df_list = self._read_hopsfs(
-                location, data_format, read_options, dataframe_type
-            )
-        elif storage_connector.type in (
-            storage_connector.S3,
-            storage_connector.GLUE,
-        ):
-            # This reads raw files at a path (not a Glue table): a Glue
-            # connector's data lives on S3, so path reads go through S3 the same
-            # way as for an S3 connector. Reading a Glue-registered table by
-            # database/table is a Spark-engine, catalog-mediated path instead.
-            df_list = self._read_s3(
-                storage_connector, location, data_format, dataframe_type
-            )
-        else:
-            raise NotImplementedError(
-                f"{storage_connector.type} Storage Connectors for training datasets are not supported yet for external environments."
-            )
+        from hsfs.engine import _pandas_integers
+
+        with _pandas_integers._one_decision() as concat:
+            if storage_connector.type == storage_connector.HOPSFS:
+                df_list = self._read_hopsfs(
+                    location, data_format, read_options, dataframe_type
+                )
+            elif storage_connector.type in (
+                storage_connector.S3,
+                storage_connector.GLUE,
+            ):
+                # This reads raw files at a path (not a Glue table): a Glue
+                # connector's data lives on S3, so path reads go through S3 the same
+                # way as for an S3 connector. Reading a Glue-registered table by
+                # database/table is a Spark-engine, catalog-mediated path instead.
+                df_list = self._read_s3(
+                    storage_connector, location, data_format, dataframe_type
+                )
+            else:
+                raise NotImplementedError(
+                    f"{storage_connector.type} Storage Connectors for training datasets are not supported yet for external environments."
+                )
         if dataframe_type.lower() == "polars":
             if not HAS_POLARS:
                 raise ModuleNotFoundError(polars_not_installed_message)
@@ -573,7 +580,7 @@ class Engine:
                 )
             return df_list[0]
         return self._return_dataframe_type(
-            pd.concat(df_list, ignore_index=True), dataframe_type=dataframe_type
+            concat(df_list), dataframe_type=dataframe_type
         )
 
     def _read_pandas(self, data_format: str, obj: Any) -> pd.DataFrame:
@@ -582,16 +589,15 @@ class Engine:
         if data_format.lower() == "tsv":
             return pd.read_csv(obj, sep="\t")
         if data_format.lower() == "parquet":
-            from hsfs.engine import _pandas_export
+            import pyarrow.parquet as pq
+            from hsfs.engine import _pandas_export, _pandas_integers
 
             if isinstance(obj, StreamingBody):
                 obj = BytesIO(obj.read())
-            if _pandas_export._enabled.get():
-                import pyarrow.parquet as pq
-
-                table = pq.read_table(obj, use_pandas_metadata=True)
-                return table.to_pandas(types_mapper=_pandas_export._map_dtype)
-            return pd.read_parquet(obj)
+            return _pandas_integers._table_to_pandas(
+                pq.read_table(obj, use_pandas_metadata=True),
+                _pandas_export._map_dtype if _pandas_export._enabled.get() else None,
+            )
         raise TypeError(
             f"{data_format} training dataset format is not supported to read as pandas dataframe."
         )
@@ -818,7 +824,9 @@ class Engine:
                 raise ModuleNotFoundError(polars_not_installed_message)
             df = pl.DataFrame(results, schema=feature_names)
         else:
-            df = pd.DataFrame(results, columns=feature_names, index=None)
+            from hsfs.engine import _pandas_integers
+
+            df = _pandas_integers._frame_from_rows(results, feature_names)
         return self._return_dataframe_type(df, dataframe_type)
 
     def _is_source_pushdown_supported(self) -> bool:

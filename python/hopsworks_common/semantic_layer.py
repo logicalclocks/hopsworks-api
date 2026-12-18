@@ -1836,12 +1836,14 @@ def _to_dataframe(
         names, rows = _columns_and_rows(result)
         if dataframe_type == "python":
             return [dict(zip(names, row, strict=False)) for row in rows]
-        import pandas as pd
+        from hsfs.engine import _pandas_integers
 
-        return pd.DataFrame(rows, columns=names)
+        return _pandas_integers._frame_from_rows(rows, names)
     if dataframe_type == "python":
         return result.to_pylist()
-    return result.to_pandas()
+    from hsfs.engine import _pandas_integers
+
+    return _pandas_integers._table_to_pandas(result)
 
 
 @_uses_polars

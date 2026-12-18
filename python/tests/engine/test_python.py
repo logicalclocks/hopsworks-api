@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from datetime import date, datetime, timedelta, timezone
+from io import BytesIO
 
 import hopsworks_common
 import numpy as np
@@ -672,19 +673,19 @@ class TestPython:
     def test_read_pandas_parquet(self, mocker):
         # Arrange
         mock_pandas_read_csv = mocker.patch("pandas.read_csv")
-        mock_pandas_read_parquet = mocker.patch("pandas.read_parquet")
+        written = pd.DataFrame({"id": [1, 2], "name": ["a", "b"]})
+        file = BytesIO()
+        written.to_parquet(file)
+        file.seek(0)
 
         python_engine = python.Engine()
 
-        mock_obj = mocker.Mock()
-        mock_obj.read.return_value = b""
-
         # Act
-        python_engine._read_pandas(data_format="parquet", obj=mock_obj)
+        read = python_engine._read_pandas(data_format="parquet", obj=file)
 
         # Assert
         assert mock_pandas_read_csv.call_count == 0
-        assert mock_pandas_read_parquet.call_count == 1
+        pd.testing.assert_frame_equal(read, written)
 
     def test_read_pandas_other(self, mocker):
         # Arrange
