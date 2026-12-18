@@ -18,29 +18,29 @@
     <properties>
         <maven.compiler.source>1.8</maven.compiler.source>
         <maven.compiler.target>1.8</maven.compiler.target>
-        <guava.version>30.1.1-jre</guava.version>
-        <httpclient.version>4.5.6</httpclient.version>
+        <guava.version>33.7.2-jre</guava.version>
+        <httpclient.version>4.5.14</httpclient.version>
         <httpcore.version>4.4.13</httpcore.version>
         <slf4j.version>2.0.17</slf4j.version>
         <log4j.version>1.2.17</log4j.version>
         <handy.version>2.1.8</handy.version>
         <lombok.version>1.18.36</lombok.version>
         <lombok.plugin.version>1.18.20.0</lombok.plugin.version>
-        <fasterxml.jackson.databind.version>2.10.0</fasterxml.jackson.databind.version>
+        <fasterxml.jackson.databind.version>2.18.11</fasterxml.jackson.databind.version>
         <datasketches.version>6.2.0</datasketches.version>
         <spark.version>3.5.5.2</spark.version>
         <hudi.version>1.0.2.2</hudi.version>
-        <awssdk.version>2.10.40</awssdk.version>
+        <awssdk.version>2.61.2</awssdk.version>
         <scala.version>2.12.10</scala.version>
         <scala-short.version>2.12</scala-short.version>
         <dbutils.version>0.0.5</dbutils.version>
-        <json.version>20231013</json.version>
+        <json.version>20260719</json.version>
         <hoverfly.version>0.12.2</hoverfly.version>
         <junit.version>5.9.1</junit.version>
         <surefire-plugin.version>2.22.0</surefire-plugin.version>
         <mockito.version>4.3.1</mockito.version>
         <avro.version>1.11.4</avro.version>
-        <commons-text.version>1.13.1</commons-text.version>
+        <commons-text.version>1.15.0</commons-text.version>
         <skipHops>true</skipHops>
 
         <artifact.spark.version>spark3.5</artifact.spark.version>
@@ -304,7 +304,6 @@
                 <spark.version>3.5.5.2</spark.version>
                 <deequ.version>2.0.7-spark-3.5</deequ.version>
                 <artifact.spark.version>spark3.5</artifact.spark.version>
-                <fasterxml.jackson.databind.version>2.15.2</fasterxml.jackson.databind.version>
                 <kafka.version>3.4.1</kafka.version>
             </properties>
         </profile>

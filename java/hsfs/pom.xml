@@ -19,11 +19,12 @@
 
   <dependencies>
 
+    <!-- Compile scope, so the jar-with-dependencies bundles databind, core and annotations at one version.
+         Keep that jar off a Spark 3.5 classpath, which needs Jackson 2.15: Spark jobs use hsfs-spark. -->
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
       <version>${fasterxml.jackson.databind.version}</version>
-      <scope>provided</scope>
     </dependency>
 
     <!-- https://mvnrepository.com/artifact/org.apache.avro/avro -->
@@ -95,7 +96,7 @@
     <dependency>
       <groupId>commons-io</groupId>
       <artifactId>commons-io</artifactId>
-      <version>2.11.0</version>
+      <version>2.16.1</version>
     </dependency>
 
     <!-- https://mvnrepository.com/artifact/org.apache.kafka/kafka-clients -->
