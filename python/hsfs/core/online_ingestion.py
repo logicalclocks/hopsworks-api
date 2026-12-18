@@ -297,8 +297,7 @@ class OnlineIngestion:
                     message = f"Timeout of {timeout_delta} was exceeded while waiting for online ingestion completion. "
                     if rows_processed == 0:
                         message += (
-                            "No row was processed yet: the online ingestion service may be down or behind, "
-                            "and writes the rows once it catches up. "
+                            "No row was processed yet: the online ingestion service may be down or behind. "
                             "Contact your administrator if this persists. "
                         )
                     message += (

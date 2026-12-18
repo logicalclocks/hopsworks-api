@@ -36,7 +36,14 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from ._retry import _retrying
-from .evaluators import Evaluator, Trace, _verdict, _was_skipped
+from .evaluators import (
+    ONE_CONVERSATION,
+    SKIPPED,
+    Evaluator,
+    Trace,
+    _verdict,
+    _was_skipped,
+)
 from .models import PassPolicy, Task, TraceStatus, Trial, TrialStatus
 from .run_fields import _run_trials
 from .runner import RunnerConfig, RunResult, _cost, _transcript
@@ -402,6 +409,19 @@ def _grade_trace(
     return trial
 
 
+def _check_failure(trial: Trial) -> str | None:
+    """Why a check could not run on this trial, or None when every check could.
+
+    A check that ran but could not grade this one conversation is not counted.
+    """
+    for result in trial.evaluator_results:
+        if result.assertions.get(SKIPPED) and not result.assertions.get(
+            ONE_CONVERSATION
+        ):
+            return str(result.reason or "a check could not run")
+    return None
+
+
 def _graded_through(sampled: Sequence[dict[str, Any]], window_end_ms: float) -> float:
     """Where this run actually got to, which is where the next one starts.
 
@@ -656,14 +676,13 @@ def _run_sample(
         error_message = (
             f"none of the {len(sampled)} conversations in the window could be read"
         )
-    # Every conversation read and none graded, because a check could not run -- a judge without a key, or one that
-    # never returned a full scorecard -- is the harness failing too. Reported SUCCEEDED it read as a run with nothing
-    # to grade, and the watermark moved over traffic that is to be graded once the judge works. A check that ran and
-    # had nothing to judge, such as one scoped to a tool a conversation did not call, is no such failure.
-    elif trials and all(t.error_type == "EVALUATOR_SKIPPED" for t in trials):
-        reason = trials[0].error_message or "a check could not run"
+    # Every conversation read and none graded because a check could not run, such as a judge without a key, is the harness failing too.
+    # Reported SUCCEEDED, the watermark moved over traffic that is to be graded once the judge works.
+    # A check that had nothing to judge, or could not grade one conversation, is no such failure: failing for it would offer the same conversations again on every run.
+    elif trials and all(_check_failure(t) for t in trials):
         error_message = (
-            f"none of the {len(trials)} conversations could be graded: {reason}"
+            f"none of the {len(trials)} conversations could be graded: "
+            f"{_check_failure(trials[0])}"
         )
     if error_message:
         processed_through = None
