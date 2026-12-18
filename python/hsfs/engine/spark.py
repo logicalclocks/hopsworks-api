@@ -1130,6 +1130,7 @@ class Engine:
                 feature_view_obj,
                 dataset,
                 transformation_context=transformation_context,
+                is_read=to_df and training_dataset_version is not None,
             )
 
             if training_dataset.coalesce:

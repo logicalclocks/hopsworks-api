@@ -239,6 +239,7 @@ class FeatureViewEngine:
         self,
         feature_view: feature_view.FeatureView,
         training_dataset_version: int | None = None,
+        fitted: bool = False,
     ) -> list[training_dataset_feature.TrainingDatasetFeature]:
         """Function that returns the schema of the training dataset generated using the feature view.
 
@@ -249,6 +250,7 @@ class FeatureViewEngine:
                 By default, this is set to `None`.
                 However, if the `one_hot_encoder` transformation function is used, the training dataset version must be provided.
                 This is because the schema will then depend on the statistics of the training data used.
+            fitted: Whether the feature view's transformation functions already hold the statistics the data was transformed with, so the stored ones are not read.
 
         Returns:
             List of training dataset features objects.
@@ -269,7 +271,7 @@ class FeatureViewEngine:
             for tf in feature_view.transformation_functions
         )
 
-        if statistics_required:
+        if statistics_required and not fitted:
             if not training_dataset_version:
                 raise FeatureStoreException(
                     "The feature view includes the one_hot_encoder transformation function. As a result, the schema of the generated training dataset depends on its statistics. Please specify the version of the training dataset for which the schema should be generated."
@@ -585,16 +587,22 @@ class FeatureViewEngine:
                 transformation_context=transformation_context,
                 n_processes=n_processes,
             )
-            self._compute_training_dataset_statistics(
-                feature_view_obj, td_updated, split_df
-            )
+            if training_dataset_version:
+                self._compute_read_statistics(feature_view_obj, td_updated, split_df)
+            else:
+                self._compute_training_dataset_statistics(
+                    feature_view_obj, td_updated, split_df
+                )
 
         # Getting transformed label names
+        # The stored statistics can differ from the ones an in-memory read just fitted, when the
+        # caller's role may not save them.
         transformed_labels = [
             feature.name
             for feature in self._get_training_dataset_schema(
                 feature_view=feature_view_obj,
                 training_dataset_version=td_updated.version,
+                fitted=td_updated.training_dataset_type == td_updated.IN_MEMORY,
             )
             if feature.label
         ]
@@ -930,6 +938,19 @@ class FeatureViewEngine:
                 feature_view_obj=feature_view_obj,
             )
         return None
+
+    def _compute_read_statistics(self, feature_view_obj, training_dataset_obj, td_df):
+        """Compute and save the statistics of an existing in-memory training dataset version after reading it.
+
+        When the caller's project role may not save statistics, warns and returns instead of raising, so the read still returns its data.
+        Every other error is raised.
+        """
+        with statistics_engine._warn_if_role_may_not_save(
+            statistics_engine._statistics_not_saved(training_dataset_obj.version)
+        ):
+            self._compute_training_dataset_statistics(
+                feature_view_obj, training_dataset_obj, td_df
+            )
 
     def _get_training_dataset_metadata(
         self, feature_view_obj: feature_view.FeatureView, training_dataset_version

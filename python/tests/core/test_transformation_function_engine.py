@@ -14,13 +14,16 @@
 #   limitations under the License.
 #
 
+import json
 from types import SimpleNamespace
 
 import hopsworks_common
 import pandas as pd
 import pytest
+import requests
 from hopsworks_common.client import exceptions
 from hopsworks_common.core.constants import HAS_POLARS
+from hopsworks_common.util import StatisticsWarning
 from hsfs import (
     engine,
     feature,
@@ -407,7 +410,10 @@ class TestTransformationFunctionEngine:
         saved = []
 
         def fake_save(
-            feature_descriptive_statistics, td_metadata_instance, feature_view_obj
+            feature_descriptive_statistics,
+            td_metadata_instance,
+            feature_view_obj,
+            is_read=False,
         ):
             saved.append(list(feature_descriptive_statistics))
             return SimpleNamespace(
@@ -436,6 +442,111 @@ class TestTransformationFunctionEngine:
         # fitted ones.
         assert persisted["imputed_feature_1"].mean == 3.0
 
+    def _fit_with_failing_save(self, mocker, chained, status, code, **kwargs):
+        # A fit of the mean of a raw feature, and with chained of the range of the
+        # imputed one too, whose save the backend answers with the given error.
+        mocker.patch("hopsworks_common.client._get_instance")
+        engine._set_instance(engine=python.Engine(), engine_type="python")
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps({"errorCode": code}).encode()
+        save = mocker.patch(
+            "hsfs.core.statistics_api.StatisticsApi._post",
+            side_effect=exceptions.RestAPIError("statistics", response),
+        )
+        udfs = [impute_mean("feature_1").alias("imputed")]
+        if chained:
+            udfs.append(min_max_scaler("imputed").alias("scaled"))
+        fg = feature_group.FeatureGroup(
+            name="t",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            features=[feature.Feature("feature_1"), feature.Feature("other")],
+            id=11,
+            stream=False,
+        )
+        fv = feature_view.FeatureView(
+            name="t",
+            featurestore_id=99,
+            query=fg.select_all(),
+            transformation_functions=[
+                transformation_function.TransformationFunction(
+                    99,
+                    hopsworks_udf=udf_,
+                    transformation_type=TransformationType.MODEL_DEPENDENT,
+                )
+                for udf_ in udfs
+            ],
+        )
+        td = training_dataset.TrainingDataset(
+            name="t",
+            version=3,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={},
+            id=10,
+        )
+        frame = pd.DataFrame({"feature_1": [1.0, None, 5.0], "other": [10, 20, 30]})
+        fit = transformation_function_engine.TransformationFunctionEngine._fit_and_transform
+        return save, lambda dataset=frame: fit(
+            training_dataset=td, feature_view_obj=fv, dataset=dataset, **kwargs
+        )
+
+    @pytest.mark.parametrize("chained", [False, True])
+    def test_a_read_uses_fitted_statistics_its_role_may_not_save(self, mocker, chained):
+        save, fit = self._fit_with_failing_save(
+            mocker, chained, 403, 150068, is_read=True
+        )
+
+        with pytest.warns(
+            StatisticsWarning, match="version 3 was transformed with statistics fitted"
+        ):
+            result = fit()
+
+        save.assert_called_once()
+        if chained:
+            assert result["scaled"].tolist() == [0.0, 0.5, 1.0]
+        else:
+            assert result["imputed"].tolist() == [1.0, 3.0, 5.0]
+
+    def test_a_split_read_uses_fitted_statistics_its_role_may_not_save(self, mocker):
+        save, fit = self._fit_with_failing_save(
+            mocker, False, 403, 150068, is_read=True
+        )
+        mocker.patch.object(
+            training_dataset.TrainingDataset,
+            "train_split",
+            new_callable=mocker.PropertyMock,
+            return_value="train",
+        )
+
+        with pytest.warns(StatisticsWarning):
+            result = fit(
+                {
+                    "train": pd.DataFrame({"feature_1": [1.0, 5.0], "other": [1, 2]}),
+                    "test": pd.DataFrame({"feature_1": [None, 9.0], "other": [3, 4]}),
+                }
+            )
+
+        save.assert_called_once()
+        assert result["test"]["imputed"].tolist() == [3.0, 9.0]
+
+    @pytest.mark.parametrize("chained", [False, True])
+    @pytest.mark.parametrize(
+        ("is_read", "status", "code"), [(False, 403, 150068), (True, 500, 120000)]
+    )
+    def test_other_failed_saves_of_fitted_statistics_raise(
+        self, mocker, chained, is_read, status, code
+    ):
+        _, fit = self._fit_with_failing_save(
+            mocker, chained, status, code, is_read=is_read
+        )
+
+        with pytest.raises(exceptions.RestAPIError):
+            fit()
+
     @staticmethod
     def _fake_persisting_statistics(mocker):
         # Skip the backend save in both persisting paths. The raw-feature fit
@@ -449,6 +560,7 @@ class TestTransformationFunctionEngine:
             label_encoder_features,
             feature_dataframe,
             feature_view_obj,
+            is_read=False,
         ):
             descriptive = [
                 FeatureDescriptiveStatistics(
@@ -468,7 +580,10 @@ class TestTransformationFunctionEngine:
         )
 
         def fake_save(
-            feature_descriptive_statistics, td_metadata_instance, feature_view_obj
+            feature_descriptive_statistics,
+            td_metadata_instance,
+            feature_view_obj,
+            is_read=False,
         ):
             return SimpleNamespace(
                 feature_descriptive_statistics=feature_descriptive_statistics
@@ -811,6 +926,7 @@ class TestTransformationFunctionEngine:
             label_encoder_features,
             feature_dataframe,
             feature_view_obj,
+            is_read=False,
         ):
             profiled_frames.append(feature_dataframe.copy())
             descriptive = [

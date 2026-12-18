@@ -1244,6 +1244,7 @@ class Engine:
             df,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            is_read=training_dataset_version is not None,
         )
 
     def _split_labels(
@@ -1381,6 +1382,7 @@ class Engine:
             result_dfs,
             transformation_context=transformation_context,
             n_processes=n_processes,
+            is_read=training_dataset_version is not None,
         )
 
     def _random_split(
