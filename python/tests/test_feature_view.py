@@ -1230,6 +1230,51 @@ class TestFeatureView:
         assert call_args_list[0][0][2] is False  # (name, version, force)
         assert call_args_list[1][0][2] is True
 
+    def test_clean_deletes_the_feature_view_version(self, mocker):
+        mock_delete = mocker.patch(
+            "hsfs.core.feature_view_api.FeatureViewApi._delete_by_name_version",
+            autospec=True,
+        )
+
+        feature_view.FeatureView.clean(
+            feature_store_id=99,
+            feature_view_name="fv_name",
+            feature_view_version=1,
+        )
+
+        mock_delete.assert_called_once_with(mocker.ANY, "fv_name", 1, False)
+        assert mock_delete.call_args.args[0]._feature_store_id == 99
+
+    def test_clean_passes_force(self, mocker):
+        mock_delete = mocker.patch(
+            "hsfs.core.feature_view_api.FeatureViewApi._delete_by_name_version",
+            autospec=True,
+        )
+
+        feature_view.FeatureView.clean(
+            feature_store_id=99,
+            feature_view_name="fv_name",
+            feature_view_version=1,
+            force=True,
+        )
+
+        mock_delete.assert_called_once_with(mocker.ANY, "fv_name", 1, True)
+
+    def test_clean_rejects_a_non_integer_feature_store_id(self, mocker):
+        mock_delete = mocker.patch(
+            "hsfs.core.feature_view_api.FeatureViewApi._delete_by_name_version",
+            autospec=True,
+        )
+
+        with pytest.raises(ValueError, match="`feature_store_id` should be an integer"):
+            feature_view.FeatureView.clean(
+                feature_store_id="99",
+                feature_view_name="fv_name",
+                feature_view_version=1,
+            )
+
+        mock_delete.assert_not_called()
+
     def test_training_data_passes_normalized_tags(self, mocker):
         # Arrange
         from hopsworks_common.tag import Tag

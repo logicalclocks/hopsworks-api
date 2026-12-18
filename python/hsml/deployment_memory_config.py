@@ -113,7 +113,7 @@ class DeploymentMemoryConfig:
     @public
     def describe(self):
         """Print a JSON description of the memory configuration."""
-        util.pretty_print(self)
+        util._pretty_print(self)
 
     @classmethod
     def _validate_summarize(cls, summarize):

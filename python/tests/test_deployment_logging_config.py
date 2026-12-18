@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+import json
+
 import pytest
 from hsml.deployment_logging_config import DeploymentLoggingConfig
 
@@ -106,6 +108,11 @@ class TestDeploymentLoggingConfig:
         assert config.batch_seconds == 1
         assert config.flush_interval_seconds is None
         assert config.batch_rows is None
+
+    def test_describe_prints_the_config_as_json(self, capsys):
+        DeploymentLoggingConfig(flush_interval_seconds=600).describe()
+
+        assert json.loads(capsys.readouterr().out) == {"flush_interval_seconds": 600}
 
     def test_repr_lists_every_field(self):
         text = repr(DeploymentLoggingConfig(queue_size=5))

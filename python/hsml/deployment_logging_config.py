@@ -121,7 +121,7 @@ class DeploymentLoggingConfig:
     @public
     def describe(self):
         """Print a JSON description of the logging configuration."""
-        util.pretty_print(self)
+        util._pretty_print(self)
 
     def _validate(self):
         for name in self._INTEGER_FIELDS:
