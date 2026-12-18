@@ -351,6 +351,18 @@ class TestPython:
         assert mock_python_engine_sql_offline.call_count == 0
         assert mock_python_engine_jdbc.call_count == 1
 
+    def test_sql_offline_plain_sql_says_to_use_spark(self):
+        # Act
+        with pytest.raises(ValueError) as e_info:
+            python.Engine()._sql_offline("SELECT * FROM fg_1", dataframe_type="default")
+
+        # Assert
+        assert "Hopsworks Query Service, which cannot run this query" in str(
+            e_info.value
+        )
+        assert "Spark engine" in str(e_info.value)
+        assert "Hive" not in str(e_info.value)
+
     def test_jdbc(self, mocker):
         # Arrange
         mock_util_create_mysql_engine = mocker.patch(
@@ -10519,6 +10531,40 @@ class TestPython:
             # Assert
             assert len(result) == 1
             assert (result["val"][0] if use_polars else result["val"].iloc[0]) == "new"
+
+        @pytest.mark.parametrize(
+            "use_polars",
+            [
+                False,
+                pytest.param(
+                    True,
+                    marks=pytest.mark.skipif(
+                        not HAS_POLARS, reason="polars not installed"
+                    ),
+                ),
+            ],
+        )
+        def test_event_time_without_values_keeps_one_row_per_primary_key(
+            self, use_polars
+        ):
+            # Arrange: id=1 has no event times at all, id=2 has one missing next to a set one
+            fg = self._make_fg(primary_key=["id"], event_time="ts")
+            pdf, pld = self._make_df(
+                {
+                    "id": [1, 1, 2, 2],
+                    "val": ["a", "b", "set", "missing"],
+                    "ts": [None, None, datetime(2024, 1, 1), None],
+                }
+            )
+            df = pld if use_polars else pdf
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+            result = self._apply_flags(df, flags)
+
+            # Assert
+            assert len(result) == 2
+            assert self._get_val(result, "id", 2, "val") == "set"
 
         @pytest.mark.parametrize(
             "use_polars",

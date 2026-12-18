@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import importlib.util
 from typing import TypeVar
 
 import hopsworks_common.connection
@@ -29,12 +30,18 @@ _engine_type = None
 def _init(engine_type: str) -> None:
     global _engine, _engine_type
     python_types = ["python", "training"]
+    spark_types = ["spark", "spark-no-metastore", "spark-delta"]
     if _engine_type != engine_type:
         if engine_type in python_types and _engine_type in python_types:
             _engine_type = engine_type
         else:
             _stop()
     if not _engine:
+        if engine_type in spark_types and importlib.util.find_spec("pyspark") is None:
+            raise exceptions.FeatureStoreException(
+                f"The '{engine_type}' engine needs PySpark, which is not installed. "
+                "Install PySpark, or log in with engine='python'."
+            )
         if engine_type == "spark":
             _engine = spark.Engine()
         elif engine_type == "hive":

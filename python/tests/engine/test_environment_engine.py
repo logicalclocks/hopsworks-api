@@ -145,6 +145,29 @@ class TestEnvironmentEngine:
         with pytest.raises(EnvironmentException):
             engine._await_library_command("myenv", "matplotlib")
 
+    def test_an_earlier_failure_does_not_fail_the_wait_before_an_operation(
+        self, mocker
+    ):
+        engine = environment_engine.EnvironmentEngine()
+        mocker.patch.object(environment_engine.time, "sleep")
+        poll = mocker.patch.object(
+            engine, "_poll_commands_environment", return_value=Artifact("FAILED")
+        )
+
+        engine._await_environment_command("myenv", raise_on_failure=False)
+
+        assert poll.call_count == 1
+
+    def test_a_failed_environment_command_raises_by_default(self, mocker):
+        engine = environment_engine.EnvironmentEngine()
+        mocker.patch.object(environment_engine.time, "sleep")
+        mocker.patch.object(
+            engine, "_poll_commands_environment", return_value=Artifact("FAILED")
+        )
+
+        with pytest.raises(EnvironmentException):
+            engine._await_environment_command("myenv")
+
     def test_returns_when_the_artifact_is_gone(self, mocker):
         """A missing artifact ends the wait rather than failing it.
 

@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+import json
+
 import pytest
 from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.project import Project
@@ -194,3 +196,22 @@ class TestProject:
         )
 
         assert project.project_namespace == "my-project-ns"
+
+    def test_str_shows_the_project_as_json(self):
+        project = Project.from_response_json(
+            {
+                "projectId": 119,
+                "projectName": "my_project",
+                "owner": "alice",
+                "description": "Fraud models",
+                "created": "2026-12-17T10:00:00.000Z",
+            }
+        )
+
+        assert json.loads(str(project)) == {
+            "projectId": 119,
+            "projectName": "my_project",
+            "owner": "alice",
+            "description": "Fraud models",
+            "created": "2026-12-17T10:00:00.000Z",
+        }

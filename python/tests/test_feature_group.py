@@ -1396,6 +1396,31 @@ class TestComputeStatistics:
         commit_details.assert_called_once_with(fg, None, 1)
         compute.assert_called_once_with(fg, feature_group_commit_id=1700000000000)
 
+    def test_a_feature_group_without_offline_commits_says_it_has_no_data(self, mocker):
+        fg = feature_group.FeatureGroup(
+            name="test_fg",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            time_travel_format="HUDI",
+            statistics_config=statistics_config.StatisticsConfig(),
+        )
+        mocker.patch.object(
+            fg._feature_group_engine, "_commit_details", return_value={}
+        )
+        compute = mocker.patch.object(
+            fg._statistics_engine, "_compute_and_save_statistics"
+        )
+
+        with pytest.raises(
+            FeatureStoreException,
+            match="Feature group test_fg version 1 has no data in the offline storage, ",
+        ):
+            fg.compute_statistics()
+
+        compute.assert_not_called()
+
 
 class TestExternalFeatureGroup:
     def test_from_response_json(self, backend_fixtures):
@@ -1566,6 +1591,65 @@ class TestExternalFeatureGroup:
             == "Attached expectation suite to Feature Group, edit it at"
         )
 
+    @pytest.mark.skipif(
+        not HAS_GREAT_EXPECTATIONS, reason="great_expectations not installed"
+    )
+    def test_feature_group_save_expectation_suite_refuses_a_broken_suite_before_saving(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        json = backend_fixtures["expectation_suite"]["get"]["response"]
+        es = expectation_suite.ExpectationSuite.from_response_json(json)
+        json = backend_fixtures["feature_group"]["get_stream_basic_info"]["response"]
+        fg = feature_group.FeatureGroup.from_response_json(json)
+        mocker.patch(
+            "hsfs.expectation_suite.ExpectationSuite.to_ge_type",
+            side_effect=ValueError("min_value must be a number"),
+        )
+        mock_update_expectation_suite_api = mocker.patch(
+            "hsfs.core.expectation_suite_api.ExpectationSuiteApi._update"
+        )
+        mock_create_expectation_suite_api = mocker.patch(
+            "hsfs.core.expectation_suite_api.ExpectationSuiteApi._create"
+        )
+
+        # Act
+        with pytest.raises(ValueError, match="min_value must be a number"):
+            fg.save_expectation_suite(es)
+
+        # Assert
+        assert mock_update_expectation_suite_api.call_count == 0
+        assert mock_create_expectation_suite_api.call_count == 0
+
+    def test_feature_group_delete_expectation_suite_deletes_a_broken_suite(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        json = backend_fixtures["expectation_suite"]["get"]["response"]
+        es = expectation_suite.ExpectationSuite.from_response_json(json)
+        json = backend_fixtures["feature_group"]["get_stream_basic_info"]["response"]
+        fg = feature_group.FeatureGroup.from_response_json(json)
+        mocker.patch(
+            "hsfs.core.expectation_suite_api.ExpectationSuiteApi._get",
+            return_value=es,
+        )
+        mocker.patch(
+            "hsfs.expectation_suite.ExpectationSuite.to_ge_type",
+            side_effect=ValueError("min_value must be a number"),
+        )
+        mock_delete_expectation_suite_api = mocker.patch(
+            "hsfs.core.expectation_suite_api.ExpectationSuiteApi._delete"
+        )
+
+        # Act
+        fg.delete_expectation_suite()
+
+        # Assert
+        mock_delete_expectation_suite_api.assert_called_once_with(
+            expectation_suite_id=es.id
+        )
+        assert fg.expectation_suite is None
+
     def test_feature_group_save_expectation_suite_from_hopsworks_type(
         self, mocker, backend_fixtures
     ):
@@ -1578,6 +1662,8 @@ class TestExternalFeatureGroup:
         mock_update_expectation_suite_api = mocker.patch(
             "hsfs.core.expectation_suite_api.ExpectationSuiteApi._update"
         )
+        # The fixture's placeholder expectation type is not one Great Expectations knows.
+        mocker.patch("hsfs.expectation_suite.ExpectationSuite.to_ge_type")
 
         version_api = mocker.patch("hsfs.core.variable_api.VariableApi._get_version")
         version_api.return_value = hsfs.__version__

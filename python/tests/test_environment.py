@@ -34,7 +34,7 @@ class TestEnvironment:
         env.uninstall("matplotlib")
 
         # Assert: in-flight env operations are awaited first, then DELETE, then await uninstall.
-        mock_await_env.assert_called_once_with("myenv", None)
+        mock_await_env.assert_called_once_with("myenv", None, raise_on_failure=False)
         mock_uninstall.assert_called_once_with("matplotlib", "myenv", None)
         mock_await_lib.assert_called_once_with(
             "myenv", "matplotlib", None, package_source=None
@@ -71,7 +71,7 @@ class TestEnvironment:
         env.uninstall("matplotlib", timeout=42)
 
         # Assert: both the preflight wait and the uninstall wait are bounded by what the caller asked for.
-        mock_await_env.assert_called_once_with("myenv", 42)
+        mock_await_env.assert_called_once_with("myenv", 42, raise_on_failure=False)
         mock_await_lib.assert_called_once_with(
             "myenv", "matplotlib", 42, package_source=None
         )
@@ -104,7 +104,7 @@ class TestEnvironment:
         getattr(env, method)(f"/Projects/myproj/Resources/{library_name}", timeout=42)
 
         # Assert
-        mock_await_env.assert_called_once_with("myenv", 42)
+        mock_await_env.assert_called_once_with("myenv", 42, raise_on_failure=False)
         mock_await_lib.assert_called_once_with("myenv", library_name, 42)
 
     def test_install_defaults_the_timeout_to_none(self, mocker):
@@ -128,7 +128,7 @@ class TestEnvironment:
         env.install_requirements("/Projects/myproj/Resources/requirements.txt")
 
         # Assert
-        mock_await_env.assert_called_once_with("myenv", None)
+        mock_await_env.assert_called_once_with("myenv", None, raise_on_failure=False)
         mock_await_lib.assert_called_once_with("myenv", "requirements.txt", None)
 
     def test_the_preflight_wait_is_bounded_even_without_awaiting(self, mocker):
@@ -159,5 +159,5 @@ class TestEnvironment:
         )
 
         # Assert
-        mock_await_env.assert_called_once_with("myenv", 42)
+        mock_await_env.assert_called_once_with("myenv", 42, raise_on_failure=False)
         mock_await_lib.assert_not_called()

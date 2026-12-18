@@ -526,7 +526,10 @@ class Connection:
                     # istio client, default resources,...
                     self._model_serving_api._load_default_configuration()
                 except RestAPIError as e:
-                    if e.response.error_code == 403 and e.error_code == 320004:
+                    if (
+                        e.response.status_code == RestAPIError.STATUS_CODE_FORBIDDEN
+                        and e.error_code == 320004
+                    ):
                         print(
                             'The used API key does not include "SERVING" scope, the related functionality will be disabled.'
                         )

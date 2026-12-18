@@ -107,11 +107,15 @@ class TestJob:
     def test_wait_for_job_final_status_failed(self, mocker, backend_fixtures):
         # Arrange
         mocker.patch("hopsworks_common.client._get_instance")
-        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mocker.patch(
+            "hopsworks_common.execution.Execution.get_url",
+            return_value="https://hopsworks/p/1/jobs/named/test_name/executions",
+        )
         mock_execution_api = mocker.patch(
             "hopsworks_common.core.execution_api.ExecutionApi",
         )
         pyspark_job_mock = mocker.Mock()
+        pyspark_job_mock.name = "test_name"
         pyspark_job_mock.job_type = "PYSPARK"
         mock_execution_api.return_value._start.return_value = execution.Execution(
             job=pyspark_job_mock
@@ -132,7 +136,9 @@ class TestJob:
         assert mock_execution_api.return_value._get.call_count == 1
         assert (
             str(e_info.value)
-            == "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+            == "Execution 1 of job test_name failed. Its logs say why: open them at "
+            "https://hopsworks/p/1/jobs/named/test_name/executions, "
+            "or download them with the execution's download_logs()."
         )
 
     def test_wait_for_job_final_status_killed(self, mocker, backend_fixtures):
@@ -189,11 +195,16 @@ class TestJob:
     def test_wait_for_job_internal_raises_on_failed(self, mocker, backend_fixtures):
         # Arrange — _wait_for_job is used by feature store ingestion jobs
         mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch(
+            "hopsworks_common.execution.Execution.get_url",
+            return_value="https://hopsworks/p/1/jobs/named/test_name/executions",
+        )
         mock_execution_api = mocker.patch(
             "hopsworks_common.core.execution_api.ExecutionApi",
         )
         mock_job_api = mocker.patch("hopsworks_common.core.job_api.JobApi")
         pyspark_job_mock = mocker.Mock()
+        pyspark_job_mock.name = "test_name"
         pyspark_job_mock.job_type = "PYSPARK"
         failed_execution = execution.Execution(
             id=1, state="FINISHED", final_status="FAILED", job=pyspark_job_mock
@@ -217,7 +228,9 @@ class TestJob:
         # Assert
         assert (
             str(e_info.value)
-            == "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+            == "Execution 1 of job test_name failed. Its logs say why: open them at "
+            "https://hopsworks/p/1/jobs/named/test_name/executions, "
+            "or download them with the execution's download_logs()."
         )
 
     def test_wait_for_job_internal_no_raise_when_await_false(
@@ -243,11 +256,15 @@ class TestJob:
     ):
         # Arrange — PYSPARK jobs report failure via final_status, state stays FINISHED
         mocker.patch("hopsworks_common.client._get_instance")
-        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mocker.patch(
+            "hopsworks_common.execution.Execution.get_url",
+            return_value="https://hopsworks/p/1/jobs/named/test_name/executions",
+        )
         mock_execution_api = mocker.patch(
             "hopsworks_common.core.execution_api.ExecutionApi",
         )
         pyspark_job_mock = mocker.Mock()
+        pyspark_job_mock.name = "test_name"
         pyspark_job_mock.job_type = "PYSPARK"
         mock_execution_api.return_value._start.return_value = execution.Execution(
             job=pyspark_job_mock
@@ -272,7 +289,9 @@ class TestJob:
         # Assert
         assert (
             str(e_info.value)
-            == "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+            == "Execution 1 of job test_name failed. Its logs say why: open them at "
+            "https://hopsworks/p/1/jobs/named/test_name/executions, "
+            "or download them with the execution's download_logs()."
         )
 
     def test_run_await_termination_pyspark_raises_on_framework_failure(
@@ -354,11 +373,15 @@ class TestJob:
     ):
         # Arrange — PYTHON jobs report failure via state
         mocker.patch("hopsworks_common.client._get_instance")
-        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mocker.patch(
+            "hopsworks_common.execution.Execution.get_url",
+            return_value="https://hopsworks/p/1/jobs/named/test_name/executions",
+        )
         mock_execution_api = mocker.patch(
             "hopsworks_common.core.execution_api.ExecutionApi",
         )
         python_job_mock = mocker.Mock()
+        python_job_mock.name = "test_name"
         python_job_mock.job_type = "PYTHON"
         mock_execution_api.return_value._start.return_value = execution.Execution(
             job=python_job_mock
@@ -383,7 +406,9 @@ class TestJob:
         # Assert
         assert (
             str(e_info.value)
-            == "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+            == "Execution 1 of job test_name failed. Its logs say why: open them at "
+            "https://hopsworks/p/1/jobs/named/test_name/executions, "
+            "or download them with the execution's download_logs()."
         )
 
     def test_run_await_termination_python_raises_on_killed(

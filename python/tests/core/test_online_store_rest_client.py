@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 import pytest
+import requests
 from furl import furl
 from hopsworks_common.client import exceptions, online_store_rest_client
 
@@ -86,3 +87,44 @@ class TestOnlineStoreRestClient:
         )
         assert online_store_rest_client_instance._auth._token == "provided_api_key"
         assert ping_rdrs_mock.call_count == 1
+
+
+class TestPing:
+    def _client(self, mocker, ping_error):
+        rest_client = online_store_rest_client.OnlineStoreRestClientSingleton.__new__(
+            online_store_rest_client.OnlineStoreRestClientSingleton
+        )
+        rest_client._pool = mocker.Mock()
+        mocker.patch.object(rest_client, "_send_request", side_effect=ping_error)
+        return rest_client
+
+    def test_an_unverified_certificate_says_how_to_trust_it(self, mocker):
+        rest_client = self._client(
+            mocker, requests.exceptions.SSLError("hostname mismatch")
+        )
+
+        with pytest.raises(exceptions.HopsworksSSLClientError) as e_info:
+            rest_client._is_connected()
+
+        assert "'ca_certs'" in str(e_info.value)
+        assert "'verify_certs': False" in str(e_info.value)
+
+    def test_an_unreachable_server_names_the_sql_client(self, mocker):
+        rest_client = self._client(
+            mocker, requests.exceptions.ConnectionError("Connection refused")
+        )
+
+        with pytest.raises(requests.exceptions.ConnectionError) as e_info:
+            rest_client._is_connected()
+
+        assert "online feature store REST server" in str(e_info.value)
+        assert "force_sql_client=True" in str(e_info.value)
+
+    def test_a_connect_timeout_keeps_its_own_error(self, mocker):
+        timeout = requests.exceptions.ConnectTimeout("no answer within 2 seconds")
+        rest_client = self._client(mocker, timeout)
+
+        with pytest.raises(requests.exceptions.ConnectTimeout) as e_info:
+            rest_client._is_connected()
+
+        assert e_info.value is timeout

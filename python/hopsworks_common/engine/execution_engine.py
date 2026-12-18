@@ -262,7 +262,9 @@ class ExecutionEngine:
                 raise JobExecutionException("The Hopsworks Job was stopped")
             if status == "FAILED":
                 raise JobExecutionException(
-                    "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+                    f"Execution {updated_execution.id} of job {job.name} failed. "
+                    f"Its logs say why: open them at {updated_execution.get_url()}, "
+                    "or download them with the execution's download_logs()."
                 )
             if status == "FRAMEWORK_FAILURE":
                 raise JobExecutionException(
