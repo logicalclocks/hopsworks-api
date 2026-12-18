@@ -229,7 +229,10 @@ def test_docker_is_not_a_job_type(job_api, command):
     args = ["--app-path", "a.py"] if command == "create" else ["Resources/a.py"]
     result = _invoke(command, "ingest", *args, "--type", "docker")
     assert result.exit_code == 2
-    assert "'docker' is not one of 'python', 'pyspark', 'spark'" in result.output
+    # Click before 8.2 lists the choices in capitals
+    assert "'docker' is not one of 'python', 'pyspark', 'spark'" in (
+        result.output.casefold()
+    )
     job_api.get_configuration.assert_not_called()
 
 
