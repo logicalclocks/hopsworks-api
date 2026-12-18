@@ -634,7 +634,7 @@ class FeatureStore:
         Each entry has at least ``sharedWithProject`` (with ``name`` and
         ``id``), ``sharedBy``, ``sharedOn``, and ``sharedEntirely`` (true
         when the whole feature store was shared rather than an individual
-        feature group). Requires the Data Owner role in the source project.
+        feature group).
 
         Example:
             ```python
@@ -647,8 +647,7 @@ class FeatureStore:
             feature store has not been shared.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the source
-                project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         from hsfs.core import share_api
 
