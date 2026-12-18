@@ -976,9 +976,13 @@ class FeatureStore:
             sink_enabled:
                 Enable automatic ingestion from the configured data source using a sink job.
                 A SQL data source names either a table or a SQL query to ingest, not both.
+                With `online_enabled=True` the job writes every row to the online and the offline store; to write the online store only, pass a `sink_job_conf` with `storage="ONLINE"`.
+                Online rows are removed once they are `ttl` older than their `event_time`.
+                A full load replaces the offline table and upserts the online rows by primary key, so a row the source no longer has stays online until `ttl` removes it.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
                 Accepts either a job configuration object or a dictionary.
+                Its [`storage`][hopsworks_common.core.sink_job_configuration.SinkJobConfiguration.storage] chooses the store the job writes to.
             sink_job:
                 Optional shared multi-table ingestion job from [`DataSource.new_ingestion_job`][hsfs.core.data_source.DataSource.new_ingestion_job].
                 When set, this feature group is registered as a target of that job instead of getting its own sink job, and `sink_job_conf` supplies its per-target overrides.
@@ -1268,8 +1272,12 @@ class FeatureStore:
             sink_enabled:
                 Enable copying data from the configured data source to the feature group.
                 A SQL data source names either a table or a SQL query to ingest, not both.
+                With `online_enabled=True` the job writes every row to the online and the offline store; to write the online store only, pass a `sink_job_conf` with `storage="ONLINE"`.
+                Online rows are removed once they are `ttl` older than their `event_time`.
+                A full load replaces the offline table and upserts the online rows by primary key, so a row the source no longer has stays online until `ttl` removes it.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
+                Its [`storage`][hopsworks_common.core.sink_job_configuration.SinkJobConfiguration.storage] chooses the store the job writes to.
             sink_job:
                 Optional shared multi-table ingestion job from [`DataSource.new_ingestion_job`][hsfs.core.data_source.DataSource.new_ingestion_job].
                 When set, this feature group is registered as a target of that job instead of getting its own sink job, and `sink_job_conf` supplies its per-target overrides.
