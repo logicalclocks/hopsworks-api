@@ -373,7 +373,9 @@ impl RowProducer {
                                  (via the 'kafka_producer_config' write option).",
                                 returned.payload.map_or(0, <[u8]>::len)
                             ),
-                            Some(RDKafkaErrorCode::QueueFull as i32),
+                            // No code: hsfs raises it as confluent-kafka's path raises the same
+                            // refusal, a FeatureStoreException.
+                            None,
                         ));
                     }
                     record = returned;
@@ -659,7 +661,7 @@ mod tests {
             message.contains("a row of 4096 bytes: the queue is empty"),
             "{message}"
         );
-        assert_eq!(code, Some(RDKafkaErrorCode::QueueFull as i32));
+        assert_eq!(code, None);
     }
 
     #[test]

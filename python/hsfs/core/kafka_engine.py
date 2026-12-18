@@ -434,6 +434,10 @@ def _kafka_get_offsets_for_times(
 
 # librdkafka's message.max.bytes default, used to size the queue when the config does not set it.
 _LIBRDKAFKA_MESSAGE_MAX_BYTES = 1000000
+# The producer's message.timeout.ms unless the caller sets it.
+_MESSAGE_TIMEOUT_MS = 600000
+# librdkafka reads both names as one setting, the one set last winning.
+_MESSAGE_TIMEOUT_KEYS = ("message.timeout.ms", "delivery.timeout.ms")
 
 
 def _producer_queue_bounds(config: dict[str, Any]) -> dict[str, Any]:
@@ -442,18 +446,28 @@ def _producer_queue_bounds(config: dict[str, Any]) -> dict[str, Any]:
     `message.timeout.ms` runs from `produce()`, so a row that waits in the queue longer than it is lost.
     A queue of at most 10,000 messages and 4 MiB (or one largest accepted row plus 64 KiB) holds at most
     about 6.2 MB on the wire, which drains in half of the 600 s timeout at 20.6 KB/s (HABLE-445).
-    Values the caller set in `kafka_producer_config` stay as they are.
+    Values the caller set in `kafka_producer_config` stay as they are, the timeout under either of its
+    names. A caller that sets `transactional.id` also sets a timeout within `transaction.timeout.ms`:
+    hsfs produces without transactions.
     """
     message_max_bytes = int(
         config.get("message.max.bytes", _LIBRDKAFKA_MESSAGE_MAX_BYTES)
     )
-    config.setdefault("message.timeout.ms", 600000)
+    if not any(key in config for key in _MESSAGE_TIMEOUT_KEYS):
+        config["message.timeout.ms"] = _MESSAGE_TIMEOUT_MS
     config.setdefault(
         "queue.buffering.max.kbytes",
         max(4096, -(-(message_max_bytes + 65536) // 1024)),
     )
     config.setdefault("queue.buffering.max.messages", 10000)
     return config
+
+
+def _queue_stall_s(producer_config: dict[str, Any] | None) -> float | None:
+    """How long a full queue may take no row: the producer's message timeout, `None` for none (0)."""
+    keys = [key for key in (producer_config or {}) if key in _MESSAGE_TIMEOUT_KEYS]
+    timeout_ms = int(producer_config[keys[-1]]) if keys else _MESSAGE_TIMEOUT_MS
+    return timeout_ms / 1000 if timeout_ms > 0 else None
 
 
 def _kafka_produce(
@@ -464,7 +478,12 @@ def _kafka_produce(
     headers: dict[str, bytes],
     acked: callable,
     debug_kafka: bool = False,
+    producer_config: dict[str, Any] | None = None,
 ) -> None:
+    """Produce one row, waiting while the queue is full.
+
+    `producer_config` is the caller's `kafka_producer_config`: its message timeout bounds that wait.
+    """
     if _is_native_producer(producer):
         # It produces to the topic it was created for, `topic_name`, and counts deliveries itself.
         with _native_delivery_errors(), native._bug_report("produce"):
@@ -495,16 +514,13 @@ def _kafka_produce(
                 raise _queue_refused(encoded_row, "the queue is empty") from e
             if waiting_since is None:
                 waiting_since = time.monotonic()
-            elif time.monotonic() - waiting_since > _QUEUE_STALL_S:
+                stall_s = _queue_stall_s(producer_config)
+            elif stall_s is not None and time.monotonic() - waiting_since > stall_s:
                 raise _queue_refused(
-                    encoded_row, f"the queue did not drain for {_QUEUE_STALL_S} s"
+                    encoded_row, f"the queue did not drain for {stall_s:g} s"
                 ) from e
             # backoff for 1 second
             producer.poll(1)
-
-
-# The default message.timeout.ms: past it a queued row would time out anyway.
-_QUEUE_STALL_S = 600
 
 
 def _queue_refused(encoded_row: bytes | None, reason: str) -> FeatureStoreException:
@@ -989,8 +1005,20 @@ def _get_kafka_config(
         config = storage_connector.spark_options()
         # A 4 MiB buffer drains well inside a 600 s delivery timeout under a throttle, so a throttled
         # task waits instead of failing its batch (HABLE-445). Write options still override both.
-        config["kafka.buffer.memory"] = "4194304"
-        config["kafka.delivery.timeout.ms"] = "600000"
+        set_ = {**config, **write_options}
+        # The Java producer refuses a record larger than buffer.memory, so the buffer holds the
+        # largest request and the largest batch the options allow.
+        config["kafka.buffer.memory"] = str(
+            max(
+                4194304,
+                int(set_.get("kafka.max.request.size", 1048576)) + 65536,
+                int(set_.get("kafka.batch.size", 16384)),
+            )
+        )
+        # delivery.timeout.ms must be at least linger.ms plus request.timeout.ms: a caller who sets
+        # either keeps the Java producer's own default, which it raises to their sum when it is less.
+        if not any(k in set_ for k in ("kafka.request.timeout.ms", "kafka.linger.ms")):
+            config["kafka.delivery.timeout.ms"] = "600000"
         config.update(write_options)
     elif engine == "confluent":
         config = storage_connector.confluent_options()
