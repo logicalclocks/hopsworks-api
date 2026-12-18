@@ -1247,7 +1247,7 @@ class TestMergeDispatch:
         assert resolve_mock.called
         assert result == [synthetic_fds]
         # compute_and_save must NOT have been called when merge succeeds.
-        stats_engine_mock.compute_and_save_monitoring_statistics.assert_not_called()
+        stats_engine_mock._compute_and_save_monitoring_statistics.assert_not_called()
 
     def test_event_time_feature_set_skips_merge_path_even_when_eligible(self, mocker):
         """An event_time_feature skips the merge path even when eligible.
