@@ -72,6 +72,7 @@ class Execution:
         self._app_id = app_id
         self._hdfs_user = hdfs_user
         self._job = job
+        self._reason = kwargs.get("reason")
 
         self._execution_engine = execution_engine.ExecutionEngine()
         self._execution_api = execution_api.ExecutionApi()

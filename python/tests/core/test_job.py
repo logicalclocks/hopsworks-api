@@ -386,6 +386,49 @@ class TestJob:
             == "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
         )
 
+    def test_run_await_termination_python_failure_says_why(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        python_job_mock = mocker.Mock()
+        python_job_mock.job_type = "PYTHON"
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            job=python_job_mock
+        )
+        mock_execution_api.return_value._get.return_value = execution.Execution.from_response_json(
+            {
+                "id": 1,
+                "state": "FAILED",
+                "finalStatus": "UNDEFINED",
+                "reason": "Crashed: The job was killed for running out of memory. Increase its memory.",
+            },
+            python_job_mock,
+        )
+
+        j = job.Job(
+            id="test_id",
+            name="test_name",
+            creation_time=None,
+            config={},
+            job_type="PYTHON",
+            creator=None,
+        )
+
+        # Act
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            j.run(await_termination=True)
+
+        # Assert
+        assert str(e_info.value) == (
+            "The Hopsworks Job failed, use the Hopsworks UI to access the job logs."
+            " Crashed: The job was killed for running out of memory. Increase its memory."
+        )
+
     def test_run_await_termination_python_raises_on_killed(
         self, mocker, backend_fixtures
     ):
