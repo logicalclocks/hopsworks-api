@@ -1156,6 +1156,7 @@ class Engine:
                     if training_dataset.coalesce
                     else None
                 ),
+                is_read=to_df and training_dataset_version is not None,
             )
 
             path = training_dataset.location + "/" + training_dataset.name
