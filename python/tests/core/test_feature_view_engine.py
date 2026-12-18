@@ -14,10 +14,13 @@
 #   limitations under the License.
 #
 
+import contextlib
+import json
 from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
+import requests
 from hopsworks_common import constants
 from hopsworks_common.core.type_systems import _create_extended_type
 from hsfs import (
@@ -29,7 +32,7 @@ from hsfs import (
     training_dataset,
 )
 from hsfs.builtin_transformations import one_hot_encoder
-from hsfs.client.exceptions import FeatureStoreException
+from hsfs.client.exceptions import FeatureStoreException, RestAPIError
 from hsfs.constructor import fs_query
 from hsfs.constructor.query import Query
 from hsfs.core import (
@@ -39,11 +42,14 @@ from hsfs.core import (
 from hsfs.core import data_source as ds
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.core.feature_logging import LoggingMetaData
+from hsfs.engine import python
 from hsfs.hopsworks_udf import udf
 from hsfs.serving_key import ServingKey
+from hsfs.statistics import Statistics
 from hsfs.storage_connector import BigQueryConnector, StorageConnector
 from hsfs.training_dataset_feature import TrainingDatasetFeature
 from hsfs.transformation_function import TransformationFunction, TransformationType
+from hsfs.util import StatisticsWarning
 
 
 engine._init("python")
@@ -5103,3 +5109,223 @@ class TestTrainingSpine:
         with self._engine()._staged_spine(spine):
             pass
         dataset_api.remove.assert_called_once()
+
+
+def _rest_error(status, code):
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps({"errorCode": code, "errorMsg": "refused"}).encode()
+    return RestAPIError(
+        "featurestores/99/featureview/fv/version/1/statistics", response
+    )
+
+
+class TestReadStatistics:
+    """Statistics saved after reading an existing in-memory training dataset version."""
+
+    def _engine(self, mocker):
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        mocker.patch("hsfs.core.statistics_engine.StatisticsEngine")
+        return feature_view_engine.FeatureViewEngine(feature_store_id=99)
+
+    def _td(self, splits=None, enabled=True):
+        return training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits=splits or {},
+            statistics_config=enabled,
+        )
+
+    def test_role_refusal_of_unsplit_statistics_warns(self, mocker):
+        fv_engine = self._engine(mocker)
+        save = fv_engine._statistics_engine._compute_and_save_statistics
+        save.side_effect = _rest_error(403, 150068)
+
+        with pytest.warns(StatisticsWarning, match="version 1 were not saved"):
+            fv_engine._compute_read_statistics(MagicMock(), self._td(), pd.DataFrame())
+
+        save.assert_called_once()
+
+    def test_role_refusal_of_split_statistics_warns(self, mocker):
+        fv_engine = self._engine(mocker)
+        save = fv_engine._statistics_engine._compute_and_save_split_statistics
+        save.side_effect = _rest_error(403, 150068)
+        td = self._td(splits={"train": 0.8, "test": 0.2})
+
+        with pytest.warns(StatisticsWarning):
+            fv_engine._compute_read_statistics(
+                MagicMock(), td, {"train": pd.DataFrame(), "test": pd.DataFrame()}
+            )
+
+        save.assert_called_once()
+
+    def test_disabled_statistics_are_not_saved(self, mocker, recwarn):
+        fv_engine = self._engine(mocker)
+
+        fv_engine._compute_read_statistics(
+            MagicMock(), self._td(enabled=False), pd.DataFrame()
+        )
+
+        fv_engine._statistics_engine._compute_and_save_statistics.assert_not_called()
+        assert not [w for w in recwarn if issubclass(w.category, StatisticsWarning)]
+
+    @pytest.mark.parametrize(
+        ("status", "code"), [(403, 320004), (400, 150068), (500, 150068)]
+    )
+    def test_other_errors_raise(self, mocker, status, code):
+        fv_engine = self._engine(mocker)
+        error = _rest_error(status, code)
+        fv_engine._statistics_engine._compute_and_save_statistics.side_effect = error
+
+        with pytest.raises(RestAPIError) as raised:
+            fv_engine._compute_read_statistics(MagicMock(), self._td(), pd.DataFrame())
+
+        assert raised.value is error
+
+    def test_a_non_rest_error_raises(self, mocker):
+        fv_engine = self._engine(mocker)
+        fv_engine._statistics_engine._compute_and_save_statistics.side_effect = (
+            ValueError("bad frame")
+        )
+
+        with pytest.raises(ValueError, match="bad frame"):
+            fv_engine._compute_read_statistics(MagicMock(), self._td(), pd.DataFrame())
+
+    def _in_memory(self, mocker, fv_engine, version):
+        td = MagicMock()
+        td.training_dataset_type = training_dataset.TrainingDataset.IN_MEMORY
+        td.IN_MEMORY = training_dataset.TrainingDataset.IN_MEMORY
+        td.splits = []
+        td.version = version
+        mocker.patch.object(
+            fv_engine, "_get_training_dataset_metadata", return_value=td
+        )
+        mocker.patch.object(
+            fv_engine, "_create_training_data_metadata", return_value=td
+        )
+        mocker.patch.object(fv_engine, "_check_spine_matches")
+        mocker.patch.object(fv_engine, "_set_event_time")
+        mocker.patch.object(fv_engine, "_check_feature_group_accessibility")
+        mocker.patch.object(fv_engine, "_get_batch_query")
+        mocker.patch("hsfs.engine._get_instance")
+        return mocker.patch.object(
+            fv_engine,
+            "_compute_training_dataset_statistics",
+            side_effect=_rest_error(403, 150068),
+        )
+
+    def test_reading_an_existing_version_returns_despite_the_refusal(self, mocker):
+        fv_engine = self._engine(mocker)
+        compute = self._in_memory(mocker, fv_engine, version=1)
+        fv = feature_view.FeatureView(
+            name="fv_name", version=1, query=query, featurestore_id=99, labels=[]
+        )
+
+        with pytest.warns(StatisticsWarning):
+            fv_engine._get_training_data(
+                feature_view_obj=fv, training_dataset_version=1
+            )
+
+        compute.assert_called_once()
+
+    @pytest.mark.parametrize("role_may_save", [True, False])
+    @pytest.mark.parametrize("stored", [["a", "b"], ["a", "b", "c", "d"]])
+    def test_labels_are_the_columns_the_read_encoded(
+        self, mocker, stored, role_may_save
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
+        python_engine = python.Engine()
+        engine._set_instance(engine=python_engine, engine_type="python")
+        saved = [
+            Statistics(
+                computation_time=1,
+                before_transformation=True,
+                feature_descriptive_statistics=[
+                    FeatureDescriptiveStatistics(
+                        feature_name="label",
+                        extended_statistics={"unique_values": stored},
+                    )
+                ],
+            )
+        ]
+
+        def save(*args, stats, **kwargs):
+            if not role_may_save:
+                raise _rest_error(403, 150068)
+            saved.append(stats)
+            return stats
+
+        mocker.patch("hsfs.core.statistics_api.StatisticsApi._post", side_effect=save)
+        mocker.patch(
+            "hsfs.core.statistics_engine.StatisticsEngine._get",
+            side_effect=lambda *args, **kwargs: saved[-1],
+        )
+        fv_engine = feature_view_engine.FeatureViewEngine(feature_store_id=99)
+        fg = feature_group.FeatureGroup(
+            name="t",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            features=[feature.Feature("amount"), feature.Feature("label")],
+            id=11,
+            stream=False,
+        )
+        fv = feature_view.FeatureView(
+            name="fv_name",
+            version=1,
+            query=fg.select_all(),
+            featurestore_id=99,
+            labels=["label"],
+            transformation_functions=[one_hot_encoder("label")],
+            features=[
+                TrainingDatasetFeature("amount", "double"),
+                TrainingDatasetFeature("label", "string", label=True),
+            ],
+        )
+        td = training_dataset.TrainingDataset(
+            name="fv_name",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={},
+            statistics_config=False,
+            training_dataset_type=training_dataset.TrainingDataset.IN_MEMORY,
+        )
+        mocker.patch.object(
+            fv_engine, "_get_training_dataset_metadata", return_value=td
+        )
+        mocker.patch.object(fv_engine, "_check_feature_group_accessibility")
+        mocker.patch.object(
+            fv_engine, "_get_batch_query"
+        ).return_value.read.return_value = pd.DataFrame(
+            {"amount": [1.0, 2.0, 3.0], "label": ["a", "b", "c"]}
+        )
+
+        with (
+            contextlib.nullcontext()
+            if role_may_save
+            else pytest.warns(StatisticsWarning)
+        ):
+            _, (features, labels) = fv_engine._get_training_data(
+                feature_view_obj=fv, training_dataset_version=1
+            )
+
+        encoded = [f"one_hot_encoder_label_{i}" for i in range(3)]
+        assert list(features.columns) == ["amount"]
+        assert list(labels.columns) == encoded
+
+    def test_creating_a_version_raises_the_refusal(self, mocker):
+        fv_engine = self._engine(mocker)
+        self._in_memory(mocker, fv_engine, version=2)
+        fv = feature_view.FeatureView(
+            name="fv_name", version=1, query=query, featurestore_id=99, labels=[]
+        )
+
+        with pytest.raises(RestAPIError):
+            fv_engine._get_training_data(
+                feature_view_obj=fv, training_dataset_obj=MagicMock()
+            )
