@@ -247,6 +247,49 @@ class TestSupersetApi:
 
         assert api._session_token == "rotated-sess"
 
+    def test_create_dataset_refuses_an_unquoted_digit_schema_before_the_post(
+        self, authed_api
+    ):
+        """Trino reads `.17eb...` as a number; Superset answers that POST with a bare 500."""
+        authed_api._request = Mock()
+
+        with pytest.raises(ValueError) as refused:
+            authed_api.create_dataset(
+                95,
+                "orders",
+                schema="17eb6uxl2o9f_featurestore",
+                sql="SELECT * FROM delta.17eb6uxl2o9f_featurestore.orders_1",
+            )
+
+        assert 'delta."17eb6uxl2o9f_featurestore".orders_1' in str(refused.value)
+        authed_api._request.assert_not_called()
+
+    def test_update_dataset_refuses_an_unquoted_digit_schema_before_the_put(
+        self, authed_api
+    ):
+        authed_api._request = Mock()
+
+        with pytest.raises(ValueError, match='hudi."1ab_featurestore".t_2'):
+            authed_api.update_dataset(7, sql="SELECT 1 FROM hudi.1ab_featurestore.t_2")
+
+        authed_api._request.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT * FROM delta."17eb6uxl2o9f_featurestore".orders_1',
+            "SELECT * FROM delta.af_featurestore.orders_1",
+            "SELECT 1 AS x",
+            "SELECT 'delta.17eb6uxl2o9f_featurestore.orders_1' AS s, 1.5 AS y",
+        ],
+    )
+    def test_create_dataset_sends_other_sql_unchanged(self, authed_api, sql):
+        authed_api._request = Mock(return_value={"id": 7})
+
+        authed_api.create_dataset(95, "orders", sql=sql)
+
+        assert authed_api._request.call_args.kwargs["json_data"]["sql"] == sql
+
     # ------------------------------------------------------------------ #
     #  204 No Content handling                                            #
     # ------------------------------------------------------------------ #

@@ -650,6 +650,51 @@ def test_superset_dataset_list(mock_project):
     assert "txn" in result.output
 
 
+@pytest.fixture
+def superset_api(mocker, mock_project):
+    """A real SupersetApi behind the CLI, with its HTTP layer recorded."""
+    from hopsworks_common.core.superset_api import SupersetApi
+
+    mocker.patch("hopsworks_common.core.superset_api.VariableApi")
+    mocker.patch(
+        "hopsworks_common.core.superset_api.client._is_external", return_value=False
+    )
+    api = SupersetApi(project=mock_project)
+    api._request = mock.MagicMock(return_value={"id": 12})
+    mock_project.get_superset_api.return_value = api
+    return api
+
+
+def test_superset_dataset_create_refuses_an_unquoted_digit_schema(superset_api):
+    sql = "SELECT * FROM delta.17eb6uxl2o9f_featurestore.hn_stories_1"
+    result = CliRunner().invoke(
+        cli,
+        ["superset", "dataset", "create", "--database-id", "95"]
+        + ["--table-name", "hn", "--schema", "17eb6uxl2o9f_featurestore", "--sql", sql],
+    )
+    assert result.exit_code != 0
+    assert 'delta."17eb6uxl2o9f_featurestore".hn_stories_1' in result.output
+    superset_api._request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'SELECT * FROM delta."17eb6uxl2o9f_featurestore".hn_stories_1',
+        "SELECT * FROM delta.demo_featurestore.hn_stories_1",
+        "SELECT 1 AS x",
+    ],
+)
+def test_superset_dataset_create_sends_other_sql_unchanged(superset_api, sql):
+    result = CliRunner().invoke(
+        cli,
+        ["superset", "dataset", "create", "--database-id", "95"]
+        + ["--table-name", "hn", "--sql", sql],
+    )
+    assert result.exit_code == 0, result.output
+    assert superset_api._request.call_args.kwargs["json_data"]["sql"] == sql
+
+
 def test_superset_chart_create(mock_project):
     api = mock.MagicMock()
     api.create_chart.return_value = {"id": 7, "slice_name": "Bar"}
