@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import json
 import logging
 import re
@@ -750,20 +751,20 @@ class OnlineStoreSqlClient:
                 _logger.debug(
                     f"Add partial results to batch results: {statement_results}"
                 )
+            # The rows carry each key as the database returns it (a timestamp as a naive UTC datetime);
+            # an entry carries it as the caller sent it (a deployment's JSON: an ISO string or epoch ms).
+            like = next(iter(statement_results), None)
             for i, entry in enumerate(entries):
+                key = self._get_result_key_serving_key(serving_keys, entry)
+                if like is not None:
+                    key = tuple(map(self._key_as, key, like))
                 if _logger.isEnabledFor(logging.DEBUG):
                     _logger.debug(
                         "Processing entry %s : %s",
                         entry,
-                        statement_results.get(
-                            self._get_result_key_serving_key(serving_keys, entry), {}
-                        ),
+                        statement_results.get(key, {}),
                     )
-                batch_results[i].update(
-                    statement_results.get(
-                        self._get_result_key_serving_key(serving_keys, entry), {}
-                    )
-                )
+                batch_results[i].update(statement_results.get(key, {}))
         return batch_results, serving_keys_all_fg
 
     def _batch_vector_results(
@@ -968,6 +969,36 @@ class OnlineStoreSqlClient:
         for pk in primary_keys:
             result_key.append(result_dict.get(pk))
         return tuple(result_key)
+
+    @staticmethod
+    def _key_as(value: Any, like: Any) -> Any:
+        """A serving key value in the type the online database returns for its column (``like``).
+
+        A timestamp column comes back as a naive UTC datetime: an ISO string, epoch milliseconds or a
+        timezone-aware datetime is converted to that. A date column takes an ISO date string. Any other
+        value, or one that does not parse, is returned as is.
+        """
+        if isinstance(like, datetime.datetime):
+            if isinstance(value, str):
+                try:
+                    value = datetime.datetime.fromisoformat(
+                        value.strip().replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    return value
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                value = datetime.datetime.fromtimestamp(
+                    value / 1000, tz=datetime.timezone.utc
+                )
+            if isinstance(value, datetime.datetime) and value.tzinfo is not None:
+                value = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            return value
+        if isinstance(like, datetime.date) and isinstance(value, str):
+            try:
+                return datetime.date.fromisoformat(value.strip())
+            except ValueError:
+                return value
+        return value
 
     @staticmethod
     def _get_result_key_serving_key(

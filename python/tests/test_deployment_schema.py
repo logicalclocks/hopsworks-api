@@ -235,6 +235,47 @@ class TestValidation:
             "extra_logging_features": {"channel": "web"},
         }
 
+    @pytest.mark.parametrize(
+        "observed_at, day",
+        [
+            ("2026-12-04T13:17:00Z", "2026-12-04"),
+            ("2026-12-04T14:17:00+01:00", "2026-12-04"),
+            (1796390220000, 20791),
+        ],
+    )
+    def test_split_row_gives_timestamp_and_date_keys_as_the_store_holds_them(
+        self, observed_at, day
+    ):
+        # A request sends a timestamp key as RFC 3339 or epoch ms, a date as a string or
+        # days since epoch; the online lookup binds and matches the stored types (HABLE-385).
+        schema = DeploymentSchema(
+            serving_keys=[
+                {"name": "departure_id", "type": "string"},
+                {"name": "observed_at", "type": "timestamp"},
+                {"name": "day", "type": "date"},
+            ],
+            passed_features=[{"name": "note", "type": "timestamp"}],
+        )
+        row = schema.rows(
+            [
+                {
+                    "departure_id": "d1",
+                    "observed_at": observed_at,
+                    "day": day,
+                    "note": "2026-12-04T13:17:00Z",
+                }
+            ]
+        )[0]
+
+        split = schema.split_row(row)
+
+        assert split["serving_keys"] == {
+            "departure_id": "d1",
+            "observed_at": datetime.datetime(2026, 12, 4, 13, 17),
+            "day": datetime.date(2026, 12, 4),
+        }
+        assert split["passed_features"] == {"note": "2026-12-04T13:17:00Z"}
+
 
 class TestEncoding:
     def test_encodes_python_values_to_wire_form(self):
