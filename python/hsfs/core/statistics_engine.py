@@ -39,9 +39,28 @@ if TYPE_CHECKING:
 _PROJECT_ROLE_FORBIDDEN = 150068
 
 
+def _statistics_not_saved(training_dataset_version: int) -> str:
+    return (
+        f"The statistics of training dataset version {training_dataset_version} were not saved: "
+        "your project role does not allow saving them."
+    )
+
+
+def _fitted_statistics_not_saved(training_dataset_version: int) -> str:
+    return (
+        f"The data read from training dataset version {training_dataset_version} was transformed with "
+        "statistics fitted on this read, which were not saved: your project role does not allow saving them. "
+        "Serving and batch scoring with this version use the statistics stored for it."
+    )
+
+
+def _warn_role_may_not_save(message: str) -> None:
+    warnings.warn(message, util.StatisticsWarning, stacklevel=1)
+
+
 @contextlib.contextmanager
-def _warn_if_role_may_not_save(training_dataset_version: int):
-    """Warn instead of raising when the caller's project role may not save the version's statistics.
+def _warn_if_role_may_not_save(message: str):
+    """Warn with `message` instead of raising when the caller's project role may not save statistics.
 
     Every other error is raised.
     """
@@ -54,12 +73,7 @@ def _warn_if_role_may_not_save(training_dataset_version: int):
             and getattr(e, "error_code", None) == _PROJECT_ROLE_FORBIDDEN
         ):
             raise
-        warnings.warn(
-            f"The statistics of training dataset version {training_dataset_version} were not saved: "
-            "your project role does not allow saving them.",
-            util.StatisticsWarning,
-            stacklevel=1,
-        )
+        _warn_role_may_not_save(message)
 
 
 class StatisticsEngine:
@@ -503,7 +517,9 @@ class StatisticsEngine:
         With `is_read`, a project role that may not save them gets a warning and the unsaved statistics, which the transformations can use as they are.
         """
         if is_read:
-            with _warn_if_role_may_not_save(td_metadata_instance.version):
+            with _warn_if_role_may_not_save(
+                _fitted_statistics_not_saved(td_metadata_instance.version)
+            ):
                 return self._save_statistics(
                     stats, td_metadata_instance, feature_view_obj
                 )

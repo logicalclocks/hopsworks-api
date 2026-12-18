@@ -5543,9 +5543,13 @@ def _rest_error(status, code):
 class TestReadStatistics:
     """Statistics saved after reading an existing in-memory training dataset version."""
 
-    def _engine(self, mocker):
+    def _engine(self, mocker, role="Data scientist"):
         mocker.patch("hsfs.core.feature_view_api.FeatureViewApi")
         mocker.patch("hsfs.core.statistics_engine.StatisticsEngine")
+        self.my_role = mocker.patch(
+            "hopsworks_common.core.project_members_api._my_team_role",
+            return_value=role,
+        )
         return feature_view_engine.FeatureViewEngine(feature_store_id=99)
 
     def _td(self, splits=None, enabled=True):
@@ -5590,6 +5594,33 @@ class TestReadStatistics:
 
         fv_engine._statistics_engine._compute_and_save_statistics.assert_not_called()
         assert not [w for w in recwarn if issubclass(w.category, StatisticsWarning)]
+
+    def test_an_observer_gets_the_warning_without_the_statistics_computed(self, mocker):
+        fv_engine = self._engine(mocker, role="Observer")
+
+        with pytest.warns(StatisticsWarning, match="version 1 were not saved"):
+            fv_engine._compute_read_statistics(MagicMock(), self._td(), pd.DataFrame())
+
+        fv_engine._statistics_engine._compute_and_save_statistics.assert_not_called()
+
+    def test_disabled_statistics_do_not_ask_for_the_role(self, mocker):
+        fv_engine = self._engine(mocker)
+
+        fv_engine._compute_read_statistics(
+            MagicMock(), self._td(enabled=False), pd.DataFrame()
+        )
+
+        self.my_role.assert_not_called()
+
+    def test_an_unknown_role_computes_and_warns_on_the_refusal(self, mocker):
+        fv_engine = self._engine(mocker, role=None)
+        save = fv_engine._statistics_engine._compute_and_save_statistics
+        save.side_effect = _rest_error(403, 150068)
+
+        with pytest.warns(StatisticsWarning, match="version 1 were not saved"):
+            fv_engine._compute_read_statistics(MagicMock(), self._td(), pd.DataFrame())
+
+        save.assert_called_once()
 
     @pytest.mark.parametrize(
         ("status", "code"), [(403, 320004), (400, 150068), (500, 150068)]

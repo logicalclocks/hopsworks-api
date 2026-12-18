@@ -18,6 +18,8 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.core import project_members_api
 from hopsworks_common.core.project_members_api import ProjectMembersApi
 from hopsworks_common.project_member import ProjectMember
 
@@ -366,3 +368,23 @@ class TestProjectMember:
             delete_home_dir=False,
             new_file_owner="carol@example.com",
         )
+
+
+class TestMyTeamRole:
+    def test_reads_the_callers_base_role(self, mocker):
+        client_instance = _patch_client(
+            mocker, {"teamRole": "Observer", "customRole": "Auditor"}
+        )
+
+        assert project_members_api._my_team_role() == "Observer"
+        client_instance._send_request.assert_called_once_with(
+            "GET", ["project", 119, "roles", "mine"]
+        )
+
+    def test_a_server_without_the_answer_gives_none(self, mocker):
+        client_instance = _patch_client(mocker, None)
+        response = MagicMock(status_code=404)
+        response.json.return_value = {"errorCode": 0, "errorMsg": "Not Found"}
+        client_instance._send_request.side_effect = RestAPIError("url", response)
+
+        assert project_members_api._my_team_role() is None
