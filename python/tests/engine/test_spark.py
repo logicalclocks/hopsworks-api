@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import io
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ import sys
 import threading
 from unittest.mock import MagicMock, PropertyMock, call, mock_open
 
+import fastavro
 import hopsworks_common
 import numpy
 import pandas as pd
@@ -59,7 +61,7 @@ from hsfs.serving_key import ServingKey
 from hsfs.training_dataset_feature import TrainingDatasetFeature
 from hsfs.transformation_function import TransformationType
 from hsfs.transformation_statistics import TransformationStatistics
-from pyspark.sql import DataFrame, Window
+from pyspark.sql import DataFrame, Row, Window
 from pyspark.sql import functions as F
 from pyspark.sql.functions import (
     lit,
@@ -2628,7 +2630,7 @@ class TestSpark:
         expected_schema = json.loads("""{
             "fields": [
                 {"metadata": {}, "name": "key", "nullable": true, "type": "binary"},
-                {"metadata": {}, "name": "value", "nullable": false, "type": {
+                {"metadata": {}, "name": "value", "nullable": true, "type": {
                     "fields": [
                         {"metadata": {}, "name": "account_id", "nullable": true, "type": "string"},
                         {"metadata": {}, "name": "last_played_games", "nullable": true, "type": {
@@ -2771,6 +2773,145 @@ class TestSpark:
         )
         assert df.schema == deserialized_df.schema["value"].dataType
         assert df.collect() == deserialized_df.select("value.*").collect()
+
+    def test_deserialize_from_avro_gives_records_that_cannot_be_deserialized_a_null_value(
+        self, spark_engine
+    ):
+        # Arrange
+        features = [
+            feature.Feature(name="account_id", type="str"),
+            feature.Feature(name="last_played_games", type="array"),
+            feature.Feature(name="struct_feature", type="struct<value:string>"),
+        ]
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            id=10,
+            features=features,
+        )
+        fg._subject = {
+            "id": 1025,
+            "subject": "fg_1",
+            "version": 1,
+            "schema": '{"type":"record","name":"fg_1","namespace":"test_featurestore.db","fields":[{"name":"account_id","type":["null","string"]},{"name":"last_played_games","type":["null",{"type":"array","items":["null","string"]}]},{"name":"struct_feature","type":["null",{"type":"record","name":"S_struct_feature","fields":[{"name":"value","type":["null","string"]}]}]}]}',
+        }
+
+        def encode(schema, datum):
+            out = io.BytesIO()
+            fastavro.schemaless_writer(
+                out, fastavro.parse_schema(json.loads(schema)), datum
+            )
+            return out.getvalue()
+
+        encoded_schema = fg._get_encoded_avro_schema()
+        games = encode(fg._get_feature_avro_schema("last_played_games"), ["NBA 2K"])
+        struct_value = encode(
+            fg._get_feature_avro_schema("struct_feature"), {"value": "test"}
+        )
+        # Not a value of the schema
+        bad = b"\x0a"
+        records = [
+            (
+                "valid",
+                encode(
+                    encoded_schema,
+                    {
+                        "account_id": "ekarson",
+                        "last_played_games": games,
+                        "struct_feature": struct_value,
+                    },
+                ),
+            ),
+            (
+                "all null",
+                encode(
+                    encoded_schema,
+                    {
+                        "account_id": None,
+                        "last_played_games": None,
+                        "struct_feature": None,
+                    },
+                ),
+            ),
+            (
+                "encoded nulls",
+                encode(
+                    encoded_schema,
+                    {
+                        "account_id": "x",
+                        "last_played_games": b"\x00",
+                        "struct_feature": b"\x00",
+                    },
+                ),
+            ),
+            ("bad value", bad),
+            (
+                "null array with more bytes",
+                encode(
+                    encoded_schema,
+                    {
+                        "account_id": "x",
+                        "last_played_games": b"\x00\x02",
+                        "struct_feature": struct_value,
+                    },
+                ),
+            ),
+            (
+                "bad array",
+                encode(
+                    encoded_schema,
+                    {
+                        "account_id": "x",
+                        "last_played_games": bad,
+                        "struct_feature": struct_value,
+                    },
+                ),
+            ),
+            (
+                "bad struct",
+                encode(
+                    encoded_schema,
+                    {
+                        "account_id": "x",
+                        "last_played_games": games,
+                        "struct_feature": bad,
+                    },
+                ),
+            ),
+            ("no value", None),
+        ]
+        df = spark_engine._spark_session.createDataFrame(
+            records, "key string, value binary"
+        )
+
+        # Act
+        values = {
+            row.key: row.value
+            for row in spark_engine._deserialize_from_avro(fg, df).collect()
+        }
+
+        # Assert
+        assert values == {
+            "valid": Row(
+                account_id="ekarson",
+                last_played_games=["NBA 2K"],
+                struct_feature=Row(value="test"),
+            ),
+            "all null": Row(
+                account_id=None, last_played_games=None, struct_feature=None
+            ),
+            "encoded nulls": Row(
+                account_id="x", last_played_games=None, struct_feature=None
+            ),
+            "bad value": None,
+            "null array with more bytes": None,
+            "bad array": None,
+            "bad struct": None,
+            "no value": None,
+        }
 
     def test_get_training_data(self, mocker):
         # Arrange

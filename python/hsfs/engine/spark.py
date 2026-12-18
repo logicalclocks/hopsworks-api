@@ -1044,72 +1044,92 @@ class Engine:
         dataframe: RDD | DataFrame,
         serialized_column: str = "value",
     ):
-        """Step 1: Deserializes 'value' column from binary using avro schema."""
-        decoded_dataframe = dataframe.withColumn(
-            serialized_column,
-            from_avro(serialized_column, feature_group._get_encoded_avro_schema()),
+        """Deserialize the Avro encoded column of records read from the online topic of a feature group.
+
+        A record whose encoded column or any of its complex features cannot be deserialized gets a null value, as does a record without one.
+
+        Parameters:
+            feature_group: The feature group the records belong to.
+            dataframe: The records.
+            serialized_column: The Avro encoded column.
+
+        Returns:
+            The records with the encoded column replaced by a struct of the feature values.
+        """
+        permissive = {"mode": "PERMISSIVE"}
+        encoded_column = f"_{serialized_column}_encoded"
+        other_columns = [col(c) for c in dataframe.columns if c != serialized_column]
+
+        # In PERMISSIVE mode a value that cannot be deserialized into a struct gives a struct whose fields are all null.
+        # Wrapping the record in a record of one field, which adds no bytes to the encoding, makes that field null exactly when deserialization failed.
+        wrapped_schema = json.dumps(
+            {
+                "type": "record",
+                "name": "Wrapper",
+                "fields": [
+                    {
+                        "name": "record",
+                        "type": json.loads(feature_group._get_encoded_avro_schema()),
+                    }
+                ],
+            }
+        )
+        decoded_dataframe = dataframe.select(
+            *other_columns,
+            from_avro(col(serialized_column), wrapped_schema, permissive)
+            .getField("record")
+            .alias(encoded_column),
         )
 
-        """
-        Step 2: Replace complex fields in the 'value' column
-        """
-        new_value_fields = []
-        unwrapped_field_names = []
-        needs_unwrapping = False
+        complex_features = feature_group.get_complex_features()
+        decoded_fields = []
         for field in json.loads(feature_group.avro_schema)["fields"]:
             field_name = field["name"]
-            field_path = f"{serialized_column}.{field_name}"
-
-            if field_name in feature_group.get_complex_features():
-                # If the feature is a struct, use a wrapper record avro schema to deserialize it.
-                is_stuct = feature_group.get_feature(field_name).type.startswith(
-                    "struct<"
+            encoded_field = col(encoded_column).getField(field_name)
+            if field_name not in complex_features:
+                decoded_fields.append(encoded_field.alias(field_name))
+            elif feature_group.get_feature(field_name).type.startswith("struct<"):
+                decoded_fields.append(
+                    from_avro(
+                        encoded_field,
+                        self._generate_wrapper_record_avro_schema(
+                            field_name, feature_group
+                        ),
+                        permissive,
+                    )
+                    .getField(field_name)
+                    .alias(field_name)
                 )
-
-                if is_stuct:
-                    avro_schema = self._generate_wrapper_record_avro_schema(
-                        field_name, feature_group
-                    )
-                    unwrapped_field_name = col(f"{field_path}.{field_name}").alias(
-                        field_name
-                    )
-                    # We need to unwrap the struct field after deserialization to get the actual struct values.
-                    needs_unwrapping = True
-                else:
-                    avro_schema = feature_group._get_feature_avro_schema(field_name)
-                    unwrapped_field_name = col(field_path).alias(field_name)
-
-                # re-apply from_avro on the nested field
-                decoded_field = from_avro(
-                    col(field_path),
-                    avro_schema,
-                ).alias(field_name)
             else:
-                decoded_field = col(field_path).alias(field_name)
-                unwrapped_field_name = decoded_field
-            new_value_fields.append(decoded_field)
-            unwrapped_field_names.append(unwrapped_field_name)
-        """
-        Step 3: Rebuild the "value" struct
-        """
-        updated_value_col = struct(*new_value_fields).alias(serialized_column)
-
+                decoded_fields.append(
+                    from_avro(
+                        encoded_field,
+                        feature_group._get_feature_avro_schema(field_name),
+                        permissive,
+                    ).alias(field_name)
+                )
         decoded_dataframe = decoded_dataframe.select(
-            *[col(c) for c in decoded_dataframe.columns if c != serialized_column],
-            updated_value_col,
+            *other_columns,
+            col(encoded_column),
+            struct(*decoded_fields).alias(serialized_column),
         )
 
-        if needs_unwrapping:
-            # Unwrap the struct field after deserialization to get the actual struct values.
-            unwrapped_value_col = struct(*unwrapped_field_names).alias(
-                serialized_column
+        # A complex feature decodes to null from both of its null encodings: no bytes, and the single byte of the union's null branch.
+        null_branch = lit(bytearray(b"\x00"))
+        failed = col(encoded_column).isNull()
+        for field_name in complex_features:
+            encoded_field = col(encoded_column).getField(field_name)
+            failed = failed | (
+                encoded_field.isNotNull()
+                & (encoded_field != null_branch)
+                & col(serialized_column).getField(field_name).isNull()
             )
-            decoded_dataframe = decoded_dataframe.select(
-                *[col(c) for c in decoded_dataframe.columns if c != serialized_column],
-                unwrapped_value_col,
-            )
-
-        return decoded_dataframe
+        return decoded_dataframe.select(
+            *other_columns,
+            when(failed, lit(None))
+            .otherwise(col(serialized_column))
+            .alias(serialized_column),
+        )
 
     def _get_training_data(
         self,

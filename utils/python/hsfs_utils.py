@@ -24,10 +24,11 @@ from hsfs.core import (
 )
 from hsfs.statistics_config import StatisticsConfig
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, expr, row_number
+from pyspark.sql.functions import col, count, expr, lit, row_number, when
 
 # Transformation functions run with the globals of __main__, which is this script, so a name bound here must not shadow a builtin they call.
 from pyspark.sql.functions import max as spark_max
+from pyspark.sql.functions import min as spark_min
 from pyspark.sql.types import StructField, StructType, _parse_datatype_string
 from pyspark.sql.window import Window
 
@@ -471,6 +472,9 @@ def offline_fg_materialization(
 
     # deserialize dataframe so that it can be properly saved
     deserialized_df = engine._get_instance()._deserialize_from_avro(entity, filtered_df)
+    # A record that cannot be deserialized has a null value: it is skipped and reported, and its offset consumed.
+    undecodable = col("value").isNull()
+    decodable_df = deserialized_df.filter(~undecodable)
 
     # de-duplicate records
     # timestamp cannot be relied on to order the records in case of duplicates, if they are produced together they would have the same timestamp.
@@ -483,23 +487,40 @@ def offline_fg_materialization(
             partition_columns.extend([f"value.{key}" for key in entity.partition_key])
         window = Window.partitionBy(partition_columns).orderBy(col("offset").desc())
         deduped_df = (
-            deserialized_df.withColumn("row_num", row_number().over(window))
+            decodable_df.withColumn("row_num", row_number().over(window))
             .filter("row_num = 1")
             .drop("row_num")
         )
     else:
-        deduped_df = deserialized_df
+        deduped_df = decodable_df
 
     # get only the feature values (remove kafka metadata)
     deduped_df = deduped_df.select("value.*")
 
     # get offsets (do it before inserting to avoid skipping records if data was deleted during the job execution)
-    filtered_count = filtered_df.count()
-    df_offsets = (
-        (df if limit > filtered_count else filtered_df)
-        .groupBy("partition")
-        .agg(spark_max("offset").alias("offset"))
+    partition_stats = (
+        deserialized_df.groupBy("partition")
+        .agg(
+            count(lit(1)).alias("records"),
+            spark_max("offset").alias("offset"),
+            count(when(undecodable, 1)).alias("skipped"),
+            spark_min(when(undecodable, col("offset"))).alias("first_skipped"),
+            spark_max(when(undecodable, col("offset"))).alias("last_skipped"),
+        )
         .collect()
+    )
+    filtered_count = sum(row.records for row in partition_stats)
+    skipped_count = sum(row.skipped for row in partition_stats)
+    for row in partition_stats:
+        if row.skipped:
+            print(
+                f"Skipped {row.skipped} records that cannot be deserialized in partition {row.partition}, "
+                f"offsets {row.first_skipped} to {row.last_skipped}"
+            )
+    df_offsets = (
+        df.groupBy("partition").agg(spark_max("offset").alias("offset")).collect()
+        if limit > filtered_count
+        else partition_stats
     )
     offset_dict = json.loads(starting_offset_string)
     for offset_row in df_offsets:
@@ -520,7 +541,9 @@ def offline_fg_materialization(
         write_options["txnVersion"] = str(
             sum(int(v) for v in offset_dict[f"{entity._online_topic_name}"].values())
         )
-    if filtered_count == 0 and _offline_table_exists(spark, entity, location):
+    if filtered_count == skipped_count and _offline_table_exists(
+        spark, entity, location
+    ):
         print("No records for the offline table in this range, skipping the insert")
     else:
         entity.insert(
