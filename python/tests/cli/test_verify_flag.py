@@ -150,7 +150,8 @@ def _refusal(url: str, status: int, code: int) -> Exception:
 def test_get_project_logs_an_observer_in_without_the_project_certificates():
     """An Observer's login is made again with the training engine.
 
-    Hopsworks refuses an Observer the project's certificates, which the python engine fetches at login.
+    A server that predates Observer certificates refuses an Observer the project's certificates, which the python
+    engine fetches at login.
     """
     ctx = click.Context(cli)
     ctx.obj = {"config": config.HopsConfig(host="https://h", api_key="k", project="p")}

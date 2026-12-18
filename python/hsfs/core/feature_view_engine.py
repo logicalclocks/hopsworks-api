@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from hopsworks_common import client, constants
 from hopsworks_common.client import exceptions
 from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.core import project_members_api
 from hopsworks_common.core.constants import HAS_NUMPY
 from hsfs import (
     engine,
@@ -1116,9 +1117,16 @@ class FeatureViewEngine:
         """Compute and save the statistics of an existing in-memory training dataset version after reading it.
 
         When the caller's project role may not save statistics, warns and returns instead of raising, so the read still returns its data.
+        An Observer, whose role never may, gets the warning without the statistics being computed.
         Every other error is raised.
         """
-        with statistics_engine._warn_if_role_may_not_save(training_dataset_obj.version):
+        if not training_dataset_obj.statistics_config.enabled:
+            return
+        message = statistics_engine._statistics_not_saved(training_dataset_obj.version)
+        if project_members_api._my_team_role() == "Observer":
+            statistics_engine._warn_role_may_not_save(message)
+            return
+        with statistics_engine._warn_if_role_may_not_save(message):
             self._compute_training_dataset_statistics(
                 feature_view_obj, training_dataset_obj, td_df
             )
