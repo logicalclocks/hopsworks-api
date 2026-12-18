@@ -851,6 +851,36 @@ class TestTheWindowIsTheServersJob:
         assert result.error_message == ""
         assert result.processed_through_ms is not None
 
+    def test_a_conversation_the_judge_cannot_grade_does_not_hold_the_window(self):
+        # The judge answers, but never with a verdict on the oldest conversation; failing the run for it kept the
+        # watermark, and a monitor sampling one conversation graded the same one on every run.
+        class NoVerdictOnThePoem:
+            def __call__(self, prompt: str) -> str:
+                if "a poem" in prompt:
+                    return "I cannot grade this."
+                return StubJudge(criterion="supported")(prompt)
+
+        summaries = [summary("p", 3), summary("b", 1)]
+        traces = {
+            trace_id: {"trace_id": trace_id, "tool_calls": [], "tool_error_count": 0}
+            for trace_id in ("p", "b")
+        }
+        session = FakeSession(
+            summaries, {"p": detail(answer="a poem"), "b": detail()}, count=2
+        )
+        result = _run_sample(
+            FakeClient(traces),
+            session,
+            "https://h",
+            1,
+            sample_run(nTrials=1),
+            with_judge(NoVerdictOnThePoem()),
+        )
+
+        assert [t.status for t in result.trials] == [TrialStatus.EVALUATOR_ERROR]
+        assert result.status == "SUCCEEDED"
+        assert result.processed_through_ms is not None
+
     def test_a_window_the_checks_graded_in_part_is_a_success(self):
         # the judge failing on one conversation is that trial's error, not the run's
         class FailsOnUb40:
