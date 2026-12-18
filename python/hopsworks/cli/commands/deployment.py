@@ -31,11 +31,12 @@ def deployment_list(ctx: click.Context) -> None:
         ctx: Click context.
     """
     project = session.get_project(ctx)
-    ms = project.get_model_serving()
     try:
-        deployments = ms.get_deployments()
+        deployments = project.get_model_serving().get_deployments()
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not list deployments: {exc}") from exc
+        if not session.no_models_dataset(exc):
+            raise click.ClickException(f"Could not list deployments: {exc}") from exc
+        deployments = []
 
     rows = []
     for d in deployments or []:
