@@ -348,8 +348,8 @@ def login(
             api_key = Path(api_key_file).read_text()
         else:
             raise OSError(f"Could not find api key file on path: {api_key_file}")
-    # If user connected to Hopsworks SaaS, and the cached .hw_api_key exists, then use it.
-    elif os.path.exists(api_key_path) and is_saas:
+    # If user connected to Hopsworks SaaS without HOPSWORKS_API_KEY, and the cached .hw_api_key exists, then use it.
+    elif api_key is None and os.path.exists(api_key_path) and is_saas:
         try:
             _hw_connection = _hw_connection(
                 host=host,
@@ -369,10 +369,15 @@ def login(
             )
             _initialize_module_apis()
             return _connected_project
-        except RestAPIError:
+        except RestAPIError as e:
             logout()
-            # API Key may be invalid, have the user supply it again
+            if e.response.status_code != RestAPIError.STATUS_CODE_UNAUTHORIZED:
+                raise
+            # The API key is invalid, have the user supply it again
             os.remove(api_key_path)
+        except ProjectException:
+            logout()
+            raise
         except SSLError as ssl_e:
             logout()
             _handle_ssl_errors(ssl_e)
@@ -389,6 +394,13 @@ def login(
         with open(descriptor, "w") as fh:
             fh.write(api_key.strip())
 
+    if api_key is None:
+        raise ValueError(
+            f"No API key given for {host}. Pass api_key_value or api_key_file to hopsworks.login(), "
+            "or set the HOPSWORKS_API_KEY environment variable. "
+            "You can create an API key in the Hopsworks UI under Account settings > API keys."
+        )
+
     try:
         _hw_connection = _hw_connection(
             host=host,
@@ -402,9 +414,9 @@ def login(
         _connected_project = _prompt_project(_hw_connection, project, is_saas)
         if _connected_project:
             _set_active_project(_connected_project)
-    except RestAPIError as hw_e:
+    except (RestAPIError, ProjectException):
         logout()
-        raise hw_e
+        raise
     except SSLError as ssl_e:
         logout()
         _handle_ssl_errors(ssl_e)
@@ -476,9 +488,16 @@ def _prompt_project(valid_connection, project, is_saas):
             for index in range(len(saas_projects)):
                 print("\t (" + str(index + 1) + ") " + saas_projects[index].name)
             while True:
-                project_index = input(
-                    "\nEnter number corresponding to the project to use: "
-                )
+                try:
+                    project_index = input(
+                        "\nEnter number corresponding to the project to use: "
+                    )
+                except EOFError:
+                    names = ", ".join(p.name for p in saas_projects)
+                    raise ProjectException(
+                        f"Several projects are available ({names}), and there is no terminal to choose one in. "
+                        "Name the project with hopsworks.login(project=...) or the HOPSWORKS_PROJECT environment variable."
+                    ) from None
                 # Handle invalid input type
                 try:
                     project_index = int(project_index)
@@ -501,6 +520,9 @@ def _prompt_project(valid_connection, project, is_saas):
         try:
             return valid_connection._project_api._get_project(project)
         except RestAPIError as x:
+            # Only a 404 means the project does not exist; a refused key or a missing membership must keep the server's reason.
+            if x.response.status_code != RestAPIError.STATUS_CODE_NOT_FOUND:
+                raise
             raise ProjectException(f"Could not find project {project}") from x
 
 
@@ -513,6 +535,7 @@ def logout():
     global _env_vars_api
     global _users_api
     global _costs_api
+    global _connected_project
 
     if _is_connection_active():
         _hw_connection._close()
@@ -523,6 +546,7 @@ def logout():
     _env_vars_api = None
     _users_api = None
     _costs_api = None
+    _connected_project = None
     _hw_connection = _make_connection
 
 

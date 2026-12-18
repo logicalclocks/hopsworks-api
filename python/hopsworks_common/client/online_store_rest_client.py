@@ -31,7 +31,10 @@ import urllib3
 from furl import furl
 from hopsworks_apigen import also_available_as
 from hopsworks_common import client
-from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.client.exceptions import (
+    FeatureStoreException,
+    HopsworksSSLClientError,
+)
 from hopsworks_common.core import native, variable_api
 
 
@@ -78,6 +81,30 @@ def _as_requests_error(
     if isinstance(error, urllib3.exceptions.ProxyError):
         return requests.exceptions.ProxyError(error)
     return requests.exceptions.ConnectionError(error)
+
+
+_UNREACHABLE_SERVER_MESSAGE = (
+    "Could not connect to the online feature store REST server; it may be down. "
+    "Retry later, or read feature vectors through the SQL client: init_serving(init_sql_client=True) and force_sql_client=True."
+)
+
+
+@contextlib.contextmanager
+def _reporting_an_unreachable_server() -> Iterator[None]:
+    """Raise a refused connection or a failed name lookup as a `requests.exceptions.ConnectionError` that says the server may be down and what to do instead.
+
+    Timeouts, TLS and proxy failures keep their own error: a timeout names the deadline, which may be the caller's, and a TLS or proxy failure is a configuration problem.
+    """
+    try:
+        yield
+    except (
+        requests.exceptions.ConnectTimeout,
+        requests.exceptions.SSLError,
+        requests.exceptions.ProxyError,
+    ):
+        raise
+    except requests.exceptions.ConnectionError as e:
+        raise requests.exceptions.ConnectionError(_UNREACHABLE_SERVER_MESSAGE) from e
 
 
 @also_available_as(
@@ -767,7 +794,16 @@ class OnlineStoreRestClientSingleton:
             _logger.debug(
                 "Checking Online Store REST Client is connected. Pinging RonDB Rest Server."
             )
-        if not self._send_request("GET", ["ping"]):
+        try:
+            with _reporting_an_unreachable_server():
+                pinged = self._send_request("GET", ["ping"])
+        except requests.exceptions.SSLError as e:
+            raise HopsworksSSLClientError(
+                "The certificate of the online feature store REST server could not be verified. "
+                f"Pass config_rest_client={{'{self.CA_CERTS}': '<path to its CA bundle>'}} to init_serving to verify it, "
+                f"or config_rest_client={{'{self.VERIFY_CERTS}': False}} to skip the check."
+            ) from e
+        if not pinged:
             warn("Ping failed, RonDB Rest Server is not reachable.", stacklevel=2)
             return False
         return True

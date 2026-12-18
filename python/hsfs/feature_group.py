@@ -2047,6 +2047,10 @@ class FeatureGroupBase:
                 f"The provided expectation suite type `{type(expectation_suite)}` is not supported. Use Great Expectation `ExpectationSuite` or HSFS' own `ExpectationSuite` object."
             )
 
+        # Converting checks the expectations' arguments, which the backend does not, so a broken suite fails before it is saved.
+        if HAS_GREAT_EXPECTATIONS:
+            tmp_expectation_suite.to_ge_type()
+
         if overwrite:
             self.delete_expectation_suite()
 
@@ -2054,7 +2058,6 @@ class FeatureGroupBase:
             self._expectation_suite = self._expectation_suite_engine._save(
                 tmp_expectation_suite
             )
-            expectation_suite = self._expectation_suite.to_ge_type()
         else:
             # Added to avoid throwing an error if Feature Group is not initialised with the backend
             self._expectation_suite = tmp_expectation_suite
@@ -2077,7 +2080,7 @@ class FeatureGroupBase:
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self.get_expectation_suite() is not None:
+        if self.get_expectation_suite(ge_type=False) is not None:
             self._expectation_suite_engine._delete(self._expectation_suite.id)
         self._expectation_suite = None
 
@@ -5887,6 +5890,7 @@ class FeatureGroup(FeatureGroupBase):
                 Strings should be formatted in one of the following formats `%Y-%m-%d`, `%Y-%m-%d %H`, `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`, or `%Y-%m-%d %H:%M:%S.%f`.
 
         Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the feature group has no data in the offline storage at that time.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         if self.statistics_config.enabled and (
@@ -5895,11 +5899,17 @@ class FeatureGroup(FeatureGroupBase):
             # Retrieve fg commit id related to this wall clock time and recompute statistics. It will throw
             # exception if its not time travel enabled feature group.
             # Without a wallclock time this is the latest commit, whatever the client's clock and time zone.
-            fg_commit_id = list(
-                self._feature_group_engine._commit_details(
-                    self, wallclock_time, 1
-                ).keys()
-            )[0]
+            commit_details = self._feature_group_engine._commit_details(
+                self, wallclock_time, 1
+            )
+            if not commit_details:
+                raise FeatureStoreException(
+                    f"Feature group {self.name} version {self.version} has no data in the offline storage"
+                    + (f" at {wallclock_time}" if wallclock_time is not None else "")
+                    + ", so there are no statistics to compute. "
+                    "Insert data, or wait for the offline materialization job to finish."
+                )
+            fg_commit_id = list(commit_details.keys())[0]
             registered_stats = self.get_statistics_by_commit_window(
                 to_commit_time=fg_commit_id
             )

@@ -1169,6 +1169,7 @@ class TestQueryServiceSnapshots:
         ).return_value
         instance._should_be_used.return_value = True
         instance._reads_snapshots = False
+        instance._health_check_failed = False
         mocker.patch("hopsworks_common.client._get_instance")
         with pytest.raises(FeatureStoreException, match="Upgrade Hopsworks"):
             arrow_flight_client._is_query_supported(self._query(1000, 1000), {})
@@ -1176,6 +1177,21 @@ class TestQueryServiceSnapshots:
         assert arrow_flight_client._is_query_supported(self._query(1000, 1000), {})
         instance._reads_snapshots = False
         assert arrow_flight_client._is_query_supported(self._query(), {})
+
+    def test_an_unreachable_query_service_is_not_reported_as_too_old(self, mocker):
+        instance = mocker.patch(
+            "hsfs.core.arrow_flight_client._get_instance"
+        ).return_value
+        instance._should_be_used.return_value = True
+        instance._reads_snapshots = False
+        instance._health_check_failed = True
+        mocker.patch("hopsworks_common.client._get_instance")
+
+        with pytest.raises(FeatureStoreException) as e_info:
+            arrow_flight_client._is_query_supported(self._query(1000, 1000), {})
+
+        assert "could not be reached" in str(e_info.value)
+        assert "Upgrade Hopsworks" not in str(e_info.value)
 
     def test_a_failed_training_dataset_write_is_raised(self):
         client = object.__new__(arrow_flight_client.ArrowFlightClient)
