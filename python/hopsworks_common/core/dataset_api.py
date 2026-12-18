@@ -1033,11 +1033,7 @@ class DatasetApi:
         return _client._send_request("GET", path_params, query_params, stream=True)
 
     @public
-    def chmod(
-        self,
-        remote_path: str,
-        permissions: Literal["EDITABLE", "READ_ONLY", "EDITABLE_BY_OWNERS"],
-    ) -> dict:
+    def chmod(self, remote_path: str, permissions: str) -> dict:
         """Change who in the project may edit the dataset the path belongs to.
 
         Parameters:

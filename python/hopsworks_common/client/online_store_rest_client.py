@@ -93,11 +93,15 @@ _UNREACHABLE_SERVER_MESSAGE = (
 def _reporting_an_unreachable_server() -> Iterator[None]:
     """Raise a refused connection or a failed name lookup as a `requests.exceptions.ConnectionError` that says the server may be down and what to do instead.
 
-    Timeouts and TLS failures keep their own error: a timeout names the deadline, which may be the caller's, and a TLS failure is a configuration problem.
+    Timeouts, TLS and proxy failures keep their own error: a timeout names the deadline, which may be the caller's, and a TLS or proxy failure is a configuration problem.
     """
     try:
         yield
-    except (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError):
+    except (
+        requests.exceptions.ConnectTimeout,
+        requests.exceptions.SSLError,
+        requests.exceptions.ProxyError,
+    ):
         raise
     except requests.exceptions.ConnectionError as e:
         raise requests.exceptions.ConnectionError(_UNREACHABLE_SERVER_MESSAGE) from e
