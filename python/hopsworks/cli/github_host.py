@@ -120,7 +120,7 @@ def credential_for(name: str, path: Path | None = None) -> str | None:
 def account_credential(
     name: str, mount: Path | None = None
 ) -> tuple[bool, tuple[str, str] | None]:
-    """The GitHub credential the account holds now for exactly the host `name`, as a Hopsworks Terminal has it mounted.
+    """The GitHub credential the account holds now for exactly the host `name`, as a Hopsworks Terminal or Jupyter server has it mounted.
 
     Hopsworks keeps the mounted file current: it follows a credential saved, replaced or removed
     under Account settings > Git providers while the Terminal runs, which ~/.git-credentials,
@@ -136,13 +136,20 @@ def account_credential(
     mount = mount or MOUNT
     if not mount.is_dir():
         return False, None
-    try:
-        text = (mount / "github").read_text(encoding="utf-8")
-    except OSError:
-        # Mounted: the file is left out while the account has no GitHub credential. One that cannot be read is
-        # not the account's either, and ~/.git-credentials, a copy that may be stale, must not stand in for it.
-        return True, None
-    return True, _credential_in(text, name)
+    # A Terminal mounts the GitHub entries as `github`, kept while empty; a Jupyter server mounts every provider's
+    # entries as one `data` file, which the host match below reads just as well.
+    for file in ("github", "data"):
+        if not (mount / file).exists():
+            continue
+        try:
+            text = (mount / file).read_text(encoding="utf-8")
+        except OSError:
+            # One that cannot be read is not the account's either, and ~/.git-credentials, a copy that may be
+            # stale, must not stand in for it.
+            return True, None
+        return True, _credential_in(text, name)
+    # Mounted without either file: the account has no GitHub credential.
+    return True, None
 
 
 def sync(

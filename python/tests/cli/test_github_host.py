@@ -70,6 +70,24 @@ def test_credential_for_takes_only_the_exact_host(tmp_path):
     assert github_host.credential_for("github.com", tmp_path / "missing") is None
 
 
+def test_account_credential_reads_a_jupyter_servers_combined_mount(tmp_path):
+    (tmp_path / "data").write_text(
+        "https://gl:lab@gitlab.com https://me:jupyter-token@github.com",
+        encoding="utf-8",
+    )
+    assert github_host.account_credential("github.com", tmp_path) == (
+        True,
+        ("me", "jupyter-token"),
+    )
+
+
+def test_account_credential_prefers_a_terminals_github_file_even_when_empty(tmp_path):
+    # A Terminal keeps an empty `github` file once the GitHub credential is removed.
+    (tmp_path / "github").write_text("", encoding="utf-8")
+    (tmp_path / "data").write_text("https://me:old@github.com", encoding="utf-8")
+    assert github_host.account_credential("github.com", tmp_path) == (True, None)
+
+
 def test_account_credential_reads_the_mount_for_the_exact_host(tmp_path):
     assert github_host.account_credential("github.com", tmp_path / "absent") == (
         False,
