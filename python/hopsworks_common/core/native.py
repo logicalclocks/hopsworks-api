@@ -63,14 +63,14 @@ def _disabled_parts() -> frozenset[str]:
     if parts <= set(_PARTS):
         return parts
     if value not in ("1", "true", "yes", "all"):
-        _warn_unknown_value(value)
+        _warn_unknown_value()
     return frozenset(_PARTS)
 
 
 @functools.cache
-def _warn_unknown_value(value: str) -> None:
+def _warn_unknown_value() -> None:
     warnings.warn(
-        f"{_DISABLE_ENV}={value!r} names no part of hopsworks-native, so every part is turned off. "
+        f"{_DISABLE_ENV} contains an unrecognized value, so every part of hopsworks-native is turned off. "
         f"Set it to 1 for every part, or to a comma-separated list of {', '.join(_PARTS)}.",
         stacklevel=4,
     )

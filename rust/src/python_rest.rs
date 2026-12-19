@@ -16,7 +16,7 @@
 //! back as the Python values, or the Arrow columns, the Python engine would build from them.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arrow::array::{
@@ -69,7 +69,7 @@ fn signal_raised() -> bool {
 /// A RonDB REST server connection pool.
 #[pyclass(module = "hopsworks_common._native", frozen)]
 pub struct RestClient {
-    client: Client,
+    client: Mutex<Option<Arc<Client>>>,
 }
 
 /// What a read gives back once the GIL is released and the body parsed.
@@ -113,7 +113,14 @@ impl RestClient {
             signal_raised,
         )
         .map_err(PyValueError::new_err)?;
-        Ok(RestClient { client })
+        Ok(RestClient {
+            client: Mutex::new(Some(Arc::new(client))),
+        })
+    }
+
+    /// Release the pool. A read already in flight keeps its client until it finishes.
+    fn close(&self) {
+        self.client.lock().unwrap().take();
     }
 
     /// Read the feature vectors of `entries`, a list of key dictionaries, or one key dictionary for a single vector.
@@ -195,7 +202,12 @@ impl RestClient {
         // A negative or NaN timeout is spent already.
         let deadline = timeout.map(|t| Duration::try_from_secs_f64(t).unwrap_or(Duration::ZERO));
 
-        let client = &self.client;
+        let client = self
+            .client
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PyConnectionError::new_err("RonDB REST client is closed"))?;
         SIGNALLED.with_borrow_mut(|signalled| *signalled = None);
         let read = py.detach(|| -> Result<Read, RestError> {
             let remaining = match deadline {
