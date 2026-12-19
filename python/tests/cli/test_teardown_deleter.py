@@ -293,6 +293,20 @@ def test_a_dashboard_keeps_the_tables_it_reads_and_deletes_what_it_made():
     assert ("job", "sales-overview-generate", None, None) in found
     assert ("feature group", "pipeworks_order_lines", 1, None) in found
     assert not [f for f in found if f[0] == "feature group" and f[1] == "orders"]
+    # Nothing by name alone: a `sales-overview-...` job or Resources/sales-overview may be someone else's.
+    assert not [f for f in found if "*" in f[1] or f[1] == "Resources/sales-overview"]
+
+
+def test_a_dashboard_never_deletes_a_job_it_did_not_record():
+    doc = {
+        "requirements": {"system_type": "dashboard"},
+        "dashboard": {"kind": "superset", "dashboards": [{"name": "Sales", "id": 7}]},
+        "outputs": {"dashboards": [{"name": "Sales", "id": 7}]},
+    }
+
+    planned, _ = teardown.plan(doc, "sales", {})
+
+    assert not [a for a in planned if a.kind in ("job", "environment", "directory")]
 
 
 def test_an_output_whose_name_does_not_carry_the_slug_goes_only_if_the_system_made_it():

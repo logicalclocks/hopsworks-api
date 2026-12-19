@@ -547,13 +547,16 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             add(Asset(kind, *named))
     for path in _pipeline_paths(doc, "writes"):
         add(Asset("directory", path))
-    # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
-    add(Asset("job", f"{slug}-*"))
-    # So do the environments cloned for the system (<slug>-jobs-env, <slug>-app-env),
-    # which a build may record as a plain name or not at all.
-    add(Asset("environment", f"{slug}-*-env"))
-    if f"Resources/{slug}" != _ONTOLOGY_COPIES:
-        add(Asset("directory", f"Resources/{slug}", keep_roots=keeps_roots(doc)))
+    # A dashboard records every job and file it makes, so nothing of it is found by name alone:
+    # a `<slug>-...` job or Resources/<slug> may be another system's or the user's own.
+    if not _dashboard(doc):
+        # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
+        add(Asset("job", f"{slug}-*"))
+        # So do the environments cloned for the system (<slug>-jobs-env, <slug>-app-env),
+        # which a build may record as a plain name or not at all.
+        add(Asset("environment", f"{slug}-*-env"))
+        if f"Resources/{slug}" != _ONTOLOGY_COPIES:
+            add(Asset("directory", f"Resources/{slug}", keep_roots=keeps_roots(doc)))
     if _ontology(doc):
         # The project's copy of an ontology system's graph, which its jobs
         # write, and the root of its semantic project.
@@ -596,6 +599,15 @@ def keeps_roots(doc: dict) -> bool:
         _ontology(doc)
         or "semantic_project" in doc
         or "semantic_project" in requirements
+    )
+
+
+def _dashboard(doc: dict) -> bool:
+    """Whether `doc` is a Dashboard factory system's: its build records `system_type: dashboard`, which a clone of the factory keeps."""
+    requirements = doc.get("requirements") or {}
+    return (
+        requirements.get("system_type") == "dashboard"
+        or (doc.get("factory") or {}).get("name") == "analytics-dashboard"
     )
 
 
