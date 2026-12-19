@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+import json
+import math
 from datetime import date, datetime, timedelta
 
 import dateutil
@@ -232,11 +234,19 @@ class TestFeatureMonitoringResultEngine:
         inf_diff = result_engine._compute_difference_between_specific_values(
             detection_value=5, reference_value=0, relative=True
         )
+        zero_over_zero_diff = result_engine._compute_difference_between_specific_values(
+            detection_value=0, reference_value=0, relative=True
+        )
+        negative_ref_diff = result_engine._compute_difference_between_specific_values(
+            detection_value=-20, reference_value=-10, relative=True
+        )
 
         # Assert
         assert abs_diff == 25
         assert rel_diff == 0.5
         assert inf_diff == float("inf")
+        assert zero_over_zero_diff == 0
+        assert negative_ref_diff == 1.0
 
     def test_compute_difference_between_stats(self, backend_fixtures):
         # Arrange
@@ -350,6 +360,242 @@ class TestFeatureMonitoringResultEngine:
         assert no_shift is False
         assert diff_with_shift == 5.0
         assert with_shift is True
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("specific_value", [0.0, None])
+    def test_compute_difference_and_shift_relative_zero_reference(
+        self, strict, specific_value
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount", feature_type="Fractional", count=10, mean=5.0
+        )
+        ref_stats = FeatureDescriptiveStatistics(
+            feature_name="amount", feature_type="Fractional", count=10, mean=0.0
+        )
+        sc_config = StatisticsComparisonConfig(
+            metric="mean",
+            threshold=1.0,
+            relative=True,
+            strict=strict,
+            specific_value=specific_value,
+            id=1,
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config,
+            detection_statistics=det_stats,
+            reference_statistics=ref_stats,
+        )
+
+        # Assert
+        assert difference is None
+        assert shift_detected is True
+
+    @pytest.mark.parametrize(
+        "threshold, strict, expected_shift",
+        [(0.0, False, True), (0.0, True, False), (1.0, False, False)],
+    )
+    def test_compute_difference_and_shift_relative_zero_over_zero(
+        self, threshold, strict, expected_shift
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount", feature_type="Fractional", count=10, mean=0.0
+        )
+        sc_config = StatisticsComparisonConfig(
+            metric="mean",
+            threshold=threshold,
+            relative=True,
+            strict=strict,
+            specific_value=0.0,
+            id=1,
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config, detection_statistics=det_stats
+        )
+
+        # Assert
+        assert difference == 0
+        assert shift_detected is expected_shift
+
+    @pytest.mark.parametrize(
+        "detection_mean, relative, specific_value",
+        [(float("inf"), False, 1.0), (5.0, True, 1e-310)],
+    )
+    def test_compute_difference_and_shift_infinite_scalar_difference(
+        self, detection_mean, relative, specific_value
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount",
+            feature_type="Fractional",
+            count=10,
+            mean=detection_mean,
+        )
+        sc_config = StatisticsComparisonConfig(
+            metric="mean",
+            threshold=1.0,
+            relative=relative,
+            strict=True,
+            specific_value=specific_value,
+            id=1,
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config, detection_statistics=det_stats
+        )
+
+        # Assert
+        assert difference is None
+        assert shift_detected is True
+
+    def test_compute_difference_and_shift_relative_zero_reference_nan_detection(
+        self,
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount",
+            feature_type="Fractional",
+            count=10,
+            mean=float("nan"),
+        )
+        sc_config = StatisticsComparisonConfig(
+            metric="mean",
+            threshold=1.0,
+            relative=True,
+            strict=True,
+            specific_value=0.0,
+            id=1,
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config, detection_statistics=det_stats
+        )
+
+        # Assert
+        assert math.isnan(difference)
+        assert shift_detected is False
+
+    @pytest.mark.parametrize(
+        "detection_mean, strict, expected_difference, expected_shift",
+        [
+            (-10.0, False, 0.0, False),
+            (-15.0, False, 0.5, True),
+            (-15.0, True, 0.5, False),
+            (-20.0, True, 1.0, True),
+            (-5.0, True, 0.5, False),
+        ],
+    )
+    def test_compute_difference_and_shift_relative_negative_reference(
+        self, detection_mean, strict, expected_difference, expected_shift
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount",
+            feature_type="Fractional",
+            count=10,
+            mean=detection_mean,
+        )
+        sc_config = StatisticsComparisonConfig(
+            metric="mean",
+            threshold=0.5,
+            relative=True,
+            strict=strict,
+            specific_value=-10.0,
+            id=1,
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config, detection_statistics=det_stats
+        )
+
+        # Assert
+        assert difference == expected_difference
+        assert shift_detected is expected_shift
+
+    def test_relative_zero_reference_result_is_kept_and_serialisable(self):
+        # Arrange
+        from hsfs.core.feature_statistics_config import FeatureStatisticsConfig
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            id=7, feature_name="amount", feature_type="Fractional", count=10, mean=5.0
+        )
+        fs_config = FeatureStatisticsConfig(
+            feature_name="amount",
+            statistics_comparison_configs=[
+                StatisticsComparisonConfig(
+                    metric="mean",
+                    threshold=1.0,
+                    relative=True,
+                    specific_value=0.0,
+                    id=301,
+                )
+            ],
+        )
+
+        # Act
+        fs_result = result_engine._run_feature_statistics_comparisons(
+            fs_config=fs_config,
+            detection_statistics=det_stats,
+            reference_statistics=None,
+        )
+        result = result_engine._build_feature_monitoring_result(
+            feature_monitoring_config_id=DEFAULT_CONFIG_ID,
+            feature_statistics_results=[fs_result],
+        )
+        result_json = result.json()
+
+        # Assert
+        assert "Infinity" not in result_json
+        (fs_result_dict,) = json.loads(result_json)["featureStatisticsResults"]
+        assert fs_result_dict["shiftedMetricNames"] == ["MEAN"]
+        (sc_result_dict,) = fs_result_dict["statisticsComparisonResults"]
+        assert sc_result_dict["statisticsComparisonConfigId"] == 301
+        assert sc_result_dict["shiftDetected"] is True
+        assert sc_result_dict["difference"] is None
+        assert result.shifted_feature_names == {"amount"}
 
     # Helper methods
 
