@@ -16,7 +16,8 @@
 """Hopsworks Semantic Layer client.
 
 Semantic projects and their builds live on the Hopsworks REST API.
-Discovery and queries go to the semantic gateway with the same credential and TLS settings as the Hopsworks client: at `/semantic-layer/v1` on the Hopsworks host from outside the cluster, and at the gateway's consul name from inside it.
+Discovery and queries go to the semantic gateway with the same credential and TLS settings as the Hopsworks client: at `/semantic-layer/v2` on the Hopsworks host from outside the cluster, and at the gateway's consul name from inside it.
+A request made for a project member, with that member's token, carries the token instead of the client's credential.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import json
 import logging
 import os
 import re
-import secrets
+import time
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
@@ -42,11 +43,9 @@ from hopsworks_common.decorators import _uses_pyarrow
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    import pandas as pd
     import pyarrow as pa
     import requests
     from hopsworks_common import execution, project
-    from hsfs.feature_group import FeatureGroup
 
 
 _logger = logging.getLogger(__name__)
@@ -55,9 +54,12 @@ _logger = logging.getLogger(__name__)
 _GATEWAY_URL_ENV = "HOPSWORKS_SEMANTIC_LAYER_URL"
 _GATEWAY_SERVICE_NAME = "semantic-gateway.service"
 _GATEWAY_PORT = 18443
-_GATEWAY_PATH = "semantic-layer/v1"
+_GATEWAY_PATH = "semantic-layer/v2"
 _JSON = "application/json"
 _YAML = "application/yaml"
+_TEXT = "text/plain"
+# What a definition file may be: MetricFlow YAML, a saved query, or a page.
+_FILE_EXTENSIONS = (".yml", ".yaml", ".sql", ".md")
 _PRECONDITION_FAILED = 412
 # The most query history records the control plane answers in one page.
 _HISTORY_PAGE = 1000
@@ -72,43 +74,43 @@ _SQL_METADATA = b"hopsworks.semantic.sql"
 _GATEWAY_TIMEOUT = (30, 330)
 # Seconds to connect and to read the semantic project listing, which every lookup by name runs.
 _CONTROL_PLANE_TIMEOUT = (30, 120)
-_GROUP_BY_KEYS = {
-    "dimensions": "dimensions",
-    "entities": "entities",
-    "group-bys": "groupBys",
-}
 _HINTS = {
     "SEMANTIC_LAYER_NO_VALID_BUILD": "Compile the semantic project and fix its errors: queries need one valid build.",
     "SEMANTIC_LAYER_FORBIDDEN": "The caller must be a member of the project, with an API key that has the FEATURESTORE and TRINO scopes.",
 }
-_SPINE_GRAINS = ("second", "minute", "hour", "day", "week", "month", "quarter", "year")
-_SUB_DAY_GRAINS = frozenset({"second", "minute", "hour"})
+# The units of an export's lookback, as a build accepts them.
+_LOOKBACK_UNITS = ("hour", "day", "week", "month")
 # Export statuses of a run that wrote nothing on purpose; any other failure is FAILED.
 _EXPORT_REFUSALS = frozenset({"TRUNCATED", "TARGET_EXISTS"})
-_SOURCE_VERSIONS_HEADER = "X-Semantic-Source-Versions"
-_DEFINITION_HEADER = "X-Semantic-Definition"
 # The width of semantic_export.last_message.
 _EXPORT_MESSAGE_CHARS = 1000
+
+# How long an export run waits for the gateway to serve the definition the run is of. The gateway keeps the build it serves a caller for a minute after a promotion.
+_EXPORT_SERVING_SECONDS = 120
+_EXPORT_SERVING_POLL_SECONDS = 5
 
 
 @public("hopsworks.core.semantic_layer_api.SemanticLayerApi")
 class SemanticLayerApi:
-    """The semantic projects of a Hopsworks project: metric definitions compiled from YAML and queried as metrics.
+    """The semantic projects of a Hopsworks project: MetricFlow definitions over feature groups, queried with MetricFlow SQL.
 
-    A semantic project reads dbt or MetricFlow semantic YAML from a HopsFS directory, usually a dbt project in a Hopsworks git repository.
-    Its semantic models are feature groups, and its queries run on Trino as the caller, so members see only the data they can already read.
-    Each [`SemanticProject`][hopsworks_common.semantic_layer.SemanticProject] compiles, lists its metrics and dimensions, and turns metric queries into SQL or rows.
+    A semantic project reads MetricFlow definitions from a HopsFS directory, usually in a Hopsworks git repository: YAML files with a top-level `knowledge:` key, and saved queries as `.sql` files.
+    Its datasets are feature groups, and its queries run on Trino as the caller, so members see only the data they can already read.
+    Each [`SemanticProject`][hopsworks_common.semantic_layer.SemanticProject] compiles, lists its tables and metrics, and turns MetricFlow SQL into Trino SQL or rows.
 
-    Example: Register and query a dbt project
+    Example: Register and query a semantic project
         ```python
         import hopsworks
 
         project = hopsworks.login()
         sl = project.get_semantic_layer_api()
 
-        sales = sl.create_project("sales", "Jupyter/analytics/dbt")
+        sales = sl.create_project("sales", "Jupyter/analytics/semantic")
         sales.compile()
-        df = sales.query(metrics=["revenue"], group_by=["metric_time__month"])
+        df = sales.query(
+            "SELECT DATE_TRUNC('month', ordered_at) AS month, AGG(revenue) AS revenue "
+            "FROM orders GROUP BY 1"
+        )
         ```
     """
 
@@ -168,7 +170,6 @@ class SemanticLayerApi:
         name: str,
         root_path: str,
         git_repository_id: int | None = None,
-        format: Literal["AUTO", "DBT", "NATIVE", "MANIFEST_JSON"] = "AUTO",
         deployment_mode: Literal["FOLLOW", "PINNED"] = "FOLLOW",
         tags: dict[str, Any] | None = None,
     ) -> semantic_layer.SemanticProject:
@@ -178,9 +179,8 @@ class SemanticLayerApi:
             name: Name of the semantic project, unique in the Hopsworks project, lowercase letters, digits and underscores starting with a letter.
             root_path:
                 Directory of the definitions, relative to the project root, under `/hopsfs/` in a Hopsworks terminal, or an absolute `/Projects/<project>/...` path.
-                For a dbt project it is the directory holding `dbt_project.yml`.
+                A compile reads the `knowledge:` YAML files, the saved-query `.sql` files and the pages under it, and no other file.
             git_repository_id: Hopsworks git repository holding `root_path`, or `None` to detect it from the path.
-            format: `DBT` for dbt project YAML, `NATIVE` for MetricFlow YAML, `MANIFEST_JSON` for a `semantic_manifest.json`, or `AUTO` to detect it from the files.
             deployment_mode: `FOLLOW` to serve every new valid build, or `PINNED` to serve a build until another is promoted.
             tags:
                 Schematised tags to attach in the same request, tag schema name to value, such as `{"ownership": {"owner": "finance"}}`.
@@ -195,7 +195,6 @@ class SemanticLayerApi:
         body: dict[str, Any] = {
             "name": name,
             "rootPath": self._absolute_path(root_path),
-            "format": format.upper(),
             "deploymentMode": deployment_mode.upper(),
         }
         if git_repository_id is not None:
@@ -234,73 +233,6 @@ class SemanticLayerApi:
                 error_code="SEMANTIC_LAYER_NOT_FOUND",
             )
         self._delete_by_id(sp.id)
-
-    # endregion
-
-    # region Time spines
-
-    @public
-    @usage._method_logger
-    def create_time_spine(
-        self,
-        start: str | datetime.date,
-        end: str | datetime.date,
-        granularity: Literal[
-            "second", "minute", "hour", "day", "week", "month", "quarter", "year"
-        ] = "day",
-        custom_granularities: Mapping[str, str | Callable[[Any], Any]] | None = None,
-    ) -> FeatureGroup:
-        """Write the time spine that cumulative metrics, offsets, `join_to_timespine` and custom granularities join to.
-
-        The spine is the offline feature group `time_spine_<granularity>`, version 1, with one row per period from `start` through `end`.
-        Its primary key `date_<granularity>` holds the start of each period: a date for a day or a coarser grain, a timestamp below a day.
-        A semantic project's time spine model at that grain binds the feature group by this name, unless its `config.meta.hopsworks.feature_group` names another.
-        When the feature group exists the rows are inserted into it, so a wider range extends the spine, as long as the custom granularities are the ones it already has.
-        The spine holds one row per period, so a fine grain over a long range is large: ten years are 3,653 days but 315 million seconds.
-
-        Example: A daily spine with a fiscal quarter and a fiscal year
-            ```python
-            sl = project.get_semantic_layer_api()
-            sl.create_time_spine(
-                "2020-01-01",
-                "2030-12-31",
-                custom_granularities={
-                    "fiscal_quarter": "Q-JAN",
-                    "fiscal_year": lambda day: f"FY{day.year + (day.month > 1)}",
-                },
-            )
-            ```
-
-        Parameters:
-            start: First day or instant of the spine, as an ISO-8601 string, a date or a datetime; it is moved back to the start of its period.
-            end: Last day or instant of the spine, included.
-            granularity: Grain of the spine; weeks start on Monday.
-            custom_granularities:
-                One column per custom granularity the time spine model declares, column name to definition.
-                A string is a pandas period frequency, such as `"Q-JAN"` for the quarters of a fiscal year that ends in January, and each row holds the start of its period at that frequency, typed like `date_<granularity>`.
-                A callable takes each row's `date_<granularity>` value and returns that row's value of the column.
-
-        Returns:
-            The feature group, with the rows written.
-
-        Raises:
-            ValueError: For a granularity not listed, a `start` or `end` that is not a date, an `end` before `start`, or a string that is not a pandas period frequency.
-            hopsworks.client.exceptions.RestAPIError: If the backend fails to create or write the feature group, for example when an existing spine has other columns.
-        """
-        df = _time_spine_frame(start, end, granularity, custom_granularities or {})
-        fs = client._get_connection()._get_feature_store(self._project_name)
-        fg = fs.get_or_create_feature_group(
-            name=f"time_spine_{granularity}",
-            version=1,
-            description=f"Time spine, one row per {granularity}, for the semantic layer.",
-            primary_key=[f"date_{granularity}"],
-            # The compiler binds a time spine without a declared column to its feature group's event time.
-            event_time=f"date_{granularity}",
-            online_enabled=False,
-            statistics_config=False,
-        )
-        fg.insert(df, wait=True)
-        return fg
 
     # endregion
 
@@ -382,7 +314,12 @@ class SemanticLayerApi:
             "PUT",
             path,
             "saved",
-            headers={"content-type": _YAML, **_precondition(etag)},
+            headers={
+                "content-type": _YAML
+                if path.lower().endswith((".yml", ".yaml"))
+                else _TEXT,
+                **_precondition(etag),
+            },
             data=content.encode("utf-8"),
         )
         file = semantic_layer.SemanticFile.from_response_json(saved)
@@ -465,14 +402,11 @@ class SemanticLayerApi:
         self,
         sp: semantic_layer.SemanticProject,
         root_path: str | None,
-        format: str | None,
         deployment_mode: str | None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if root_path is not None:
             body["rootPath"] = self._absolute_path(root_path)
-        if format is not None:
-            body["format"] = format.upper()
         if deployment_mode is not None:
             body["deploymentMode"] = deployment_mode.upper()
         _client = client._get_instance()
@@ -582,17 +516,14 @@ class SemanticLayerApi:
 
     # region Exports and clients
 
-    def _export_listing(self, sp: semantic_layer.SemanticProject) -> dict[str, Any]:
-        """The control plane's exports listing: `items`, and `rulesRevision`, the Trino rules revision under which an item that has a row carries `policyFree`."""
-        _client = client._get_instance()
-        return _client._send_request("GET", self._path(sp.id, "exports")) or {}
-
     def _exports(
         self, sp: semantic_layer.SemanticProject
     ) -> list[semantic_layer.SemanticExport]:
+        _client = client._get_instance()
+        listing = _client._send_request("GET", self._path(sp.id, "exports")) or {}
         return [
             semantic_layer.SemanticExport.from_response_json(item)
-            for item in self._export_listing(sp).get("items") or []
+            for item in listing.get("items") or []
         ]
 
     def _start_export(
@@ -610,14 +541,19 @@ class SemanticLayerApi:
 
     def _report_export(
         self, sp: semantic_layer.SemanticProject, name: str, report: dict[str, Any]
-    ) -> None:
+    ) -> bool:
+        """Report the status of a run of an export's job, and say whether the control plane applied it.
+
+        It applies a report only from the export's current generation; anything but an explicit `applied: true` counts as not applied.
+        """
         _client = client._get_instance()
-        _client._send_request(
+        answer = _client._send_request(
             "PUT",
             self._path(sp.id, "exports", name, "status"),
             headers={"content-type": _JSON},
             data=json.dumps(report),
         )
+        return isinstance(answer, dict) and answer.get("applied") is True
 
     def _query_history(
         self,
@@ -694,7 +630,13 @@ class SemanticLayerApi:
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         accept: str = _JSON,
+        as_member: str | None = None,
     ) -> requests.Response:
+        """Send a request to the gateway as the process login, or with `as_member` as the member that token names.
+
+        The member token goes on this one request and is held nowhere else: not on the client, whose own login later requests keep using.
+        A 401 on a request sent with it is raised, never retried under the process login, which would answer with another member's access.
+        """
         _client = client._get_instance()
         url = f"{self._gateway_base_url()}/{_GATEWAY_PATH}/projects/{sp.id}/{resource}"
         headers = {"Accept": accept}
@@ -702,14 +644,14 @@ class SemanticLayerApi:
             headers["Content-Type"] = _JSON
         data = None if body is None else json.dumps(body)
 
-        def send() -> requests.Response:
+        def send(credential: requests.auth.AuthBase) -> requests.Response:
             return _client._session.request(
                 method,
                 url,
                 params=params,
                 data=data,
                 headers=headers,
-                auth=_client._auth,
+                auth=credential,
                 verify=_client._verify,
                 timeout=_GATEWAY_TIMEOUT,
                 # The body of an Arrow answer is read by _read_arrow_stream, which tells
@@ -717,16 +659,19 @@ class SemanticLayerApi:
                 stream=accept == _ARROW_STREAM,
             )
 
-        response = send()
-        if (
-            response.status_code == 401
-            and isinstance(_client._auth, auth.BearerAuth)
-            and not _client._is_external()
-        ):
-            # A pod's JWT is rotated on disk; base.Client._retry_token_expired re-reads it the same way.
-            _client._auth = auth.BearerAuth(_client._read_jwt())
-            response.close()
-            response = send()
+        if as_member is not None:
+            response = send(auth.BearerAuth(as_member))
+        else:
+            response = send(_client._auth)
+            if (
+                response.status_code == 401
+                and isinstance(_client._auth, auth.BearerAuth)
+                and not _client._is_external()
+            ):
+                # A pod's JWT is rotated on disk; base.Client._retry_token_expired re-reads it the same way.
+                _client._auth = auth.BearerAuth(_client._read_jwt())
+                response.close()
+                response = send(_client._auth)
         if response.status_code // 100 != 2:
             raise _semantic_layer_error(sp, response)
         return response
@@ -738,97 +683,111 @@ class SemanticLayerApi:
         resource: str,
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
+        as_member: str | None = None,
     ) -> dict[str, Any]:
-        return _json_of(sp, self._gateway_request(method, sp, resource, params, body))
+        return _json_of(
+            sp,
+            self._gateway_request(
+                method, sp, resource, params, body, as_member=as_member
+            ),
+        )
 
     def _serving(
         self, sp: semantic_layer.SemanticProject
     ) -> semantic_layer.SemanticServing:
         # Not _gateway_json: asking whether the build is stale should not also warn that it is.
-        result = self._gateway_request("GET", sp, "metrics").json() or {}
+        result = self._gateway_request("GET", sp, "catalog").json() or {}
         return semantic_layer.SemanticServing(
             build_id=result.get("buildId"), stale=result.get("stale") is True
         )
 
-    def _metrics(
-        self, sp: semantic_layer.SemanticProject, tags: list[str] | None = None
-    ) -> list[semantic_layer.SemanticMetric]:
-        params = {"tag": tags} if tags else None
-        result = self._gateway_json("GET", sp, "metrics", params=params)
-        return [
-            semantic_layer.SemanticMetric.from_response_json(metric)
-            for metric in result.get("metrics") or []
-        ]
-
-    def _saved_queries(
-        self, sp: semantic_layer.SemanticProject
-    ) -> list[semantic_layer.SemanticSavedQuery]:
-        result = self._gateway_json("GET", sp, "saved-queries")
-        return [
-            semantic_layer.SemanticSavedQuery.from_response_json(saved_query)
-            for saved_query in result.get("savedQueries") or []
-        ]
-
-    def _group_bys(
+    def _catalog(
         self,
         sp: semantic_layer.SemanticProject,
-        resource: str,
-        metrics: list[str] | None,
-    ) -> list[semantic_layer.SemanticGroupBy]:
-        params = {"metrics": ",".join(metrics)} if metrics else None
-        result = self._gateway_json("GET", sp, resource, params=params)
-        return [
-            semantic_layer.SemanticGroupBy.from_response_json(group_by)
-            for group_by in result.get(_GROUP_BY_KEYS[resource]) or []
-        ]
-
-    def _compatible_metrics(
-        self, sp: semantic_layer.SemanticProject, group_by: list[dict[str, Any]]
-    ) -> list[str]:
-        result = self._gateway_json(
-            "POST", sp, "compatible-metrics", body={"groupBy": group_by}
+        table: str | None = None,
+        as_member: str | None = None,
+    ) -> dict[str, Any]:
+        params = {"table": table} if table else None
+        return self._gateway_json(
+            "GET", sp, "catalog", params=params, as_member=as_member
         )
-        return result.get("metrics") or []
 
-    def _dimension_values(
-        self, sp: semantic_layer.SemanticProject, request: dict[str, Any]
-    ) -> list[Any]:
-        result = self._gateway_json("POST", sp, "dimension-values", body=request)
-        return result.get("values") or []
+    def _saved_queries(
+        self, sp: semantic_layer.SemanticProject, as_member: str | None = None
+    ) -> list[dict[str, Any]]:
+        result = self._gateway_json("GET", sp, "saved-queries", as_member=as_member)
+        return result.get("savedQueries") or []
 
-    def _sql(self, sp: semantic_layer.SemanticProject, request: dict[str, Any]) -> str:
-        return self._gateway_json("POST", sp, "sql", body=request)["sql"]
+    def _search(
+        self,
+        sp: semantic_layer.SemanticProject,
+        query: str,
+        limit: int,
+        offset: int,
+        types: list[str] | None,
+        as_member: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"q": query, "limit": limit, "offset": offset}
+        if types:
+            # requests repeats a parameter for each value of a list.
+            params["type"] = types
+        return self._gateway_json(
+            "GET", sp, "search", params=params, as_member=as_member
+        )
+
+    def _objects(
+        self,
+        sp: semantic_layer.SemanticProject,
+        ids: list[str],
+        as_member: str | None = None,
+    ) -> dict[str, Any]:
+        result = self._gateway_json(
+            "GET", sp, "objects", params={"id": ids}, as_member=as_member
+        )
+        return result.get("objects") or {}
+
+    def _sql(
+        self,
+        sp: semantic_layer.SemanticProject,
+        request: dict[str, Any],
+        as_member: str | None = None,
+    ) -> str:
+        return self._gateway_json("POST", sp, "sql", body=request, as_member=as_member)[
+            "sql"
+        ]
 
     def _execute(
         self,
         sp: semantic_layer.SemanticProject,
         request: dict[str, Any],
         arrow: bool,
+        as_member: str | None = None,
     ) -> tuple[pa.Table | dict[str, Any], dict[str, Any]]:
         """Run a query, returning an Arrow table, or the JSON result when the gateway answers in JSON, and what the gateway said about the run.
 
-        The second value has `sql`, `build_id`, `stale`, `truncated`, `cache` and `served_from`, as [`SemanticQueryResult`][hopsworks_common.semantic_layer.SemanticQueryResult] documents them; one the gateway did not send is `None`.
+        The second value has `sql`, `build_id`, `stale`, `truncated` and `cache`, as [`SemanticQueryResult`][hopsworks_common.semantic_layer.SemanticQueryResult] documents them; one the gateway did not send is `None`.
         """
         response = self._gateway_request(
-            "POST", sp, "query", body=request, accept=_ARROW_STREAM if arrow else _JSON
+            "POST",
+            sp,
+            "query",
+            body=request,
+            accept=_ARROW_STREAM if arrow else _JSON,
+            as_member=as_member,
         )
         headers = response.headers
-        answered = {
-            "cache": headers.get("X-Semantic-Cache"),
-            "served_from": headers.get("X-Semantic-Served-From"),
-        }
+        answered = {"cache": headers.get("X-Semantic-Cache")}
         if headers.get("Content-Type", "").startswith(_ARROW_STREAM):
             build_id = headers.get("X-Semantic-Build")
             _warn_if_stale(sp, headers.get("X-Semantic-Stale"), build_id)
             table, sql = _read_arrow_stream(sp, response)
             # An Arrow stream cannot flag truncation, so a result that fills the cap may have been cut.
-            # An older gateway sends no cap.
             max_rows = headers.get("X-Semantic-Max-Rows")
             at_cap = bool(max_rows) and table.num_rows >= int(max_rows)
             if at_cap:
                 _logger.warning(
                     "The result of the query on semantic project '%s' may be cut at the "
-                    "gateway's row limit of %s rows; add a limit, filters or fewer group-bys.",
+                    "gateway's row limit of %s rows; add a LIMIT or a WHERE clause, or group by less.",
                     sp.name,
                     max_rows,
                 )
@@ -849,7 +808,7 @@ class SemanticLayerApi:
         if result.get("truncated"):
             _logger.warning(
                 "The result of the query on semantic project '%s' was cut at %s rows "
-                "by the gateway's row cap; add a limit or narrow the query.",
+                "by the gateway's row cap; add a LIMIT or narrow the query.",
                 sp.name,
                 result.get("rowCount"),
             )
@@ -907,7 +866,7 @@ def _file_path_segments(path: str) -> list[str]:
     """The URL segments of a definition file's path.
 
     Raises:
-        ValueError: Unless `path` is relative, names a `.yml` or `.yaml` file, has no empty, `.` or `..` component, and has none of `:`, a backslash, `%`, `;` and control characters.
+        ValueError: Unless `path` is relative, names a `.yml`, `.yaml`, `.sql` or `.md` file, has no empty, `.` or `..` component, and has none of `:`, a backslash, `%`, `;` and control characters.
     """
     problem = None
     if not isinstance(path, str) or not path:
@@ -918,8 +877,8 @@ def _file_path_segments(path: str) -> list[str]:
         problem = "must not contain ':', '\\', '%', ';' or a control character"
     elif any(part in ("", ".", "..") for part in path.split("/")):
         problem = "must not have an empty, '.' or '..' component"
-    elif not path.lower().endswith((".yml", ".yaml")):
-        problem = "must name a .yml or .yaml file"
+    elif not path.lower().endswith(_FILE_EXTENSIONS):
+        problem = "must name a .yml, .yaml, .sql or .md file"
     if problem is not None:
         raise ValueError(f"File path {path!r} {problem}.")
     return path.split("/")
@@ -1003,59 +962,6 @@ def _file_conflict(
     )
 
 
-def _time_spine_frame(
-    start: str | datetime.date,
-    end: str | datetime.date,
-    granularity: str,
-    custom_granularities: Mapping[str, str | Callable[[Any], Any]],
-) -> pd.DataFrame:
-    import pandas as pd
-
-    # Offsets, not frequency strings, since the strings differ between pandas 1 and 2.
-    periods = {
-        "second": pd.offsets.Second(),
-        "minute": pd.offsets.Minute(),
-        "hour": pd.offsets.Hour(),
-        "day": pd.offsets.Day(),
-        # Weeks ending on Sunday start on Monday, as MetricFlow's do.
-        "week": pd.offsets.Week(weekday=6),
-        "month": pd.offsets.MonthEnd(),
-        "quarter": pd.offsets.QuarterEnd(startingMonth=12),
-        "year": pd.offsets.YearEnd(),
-    }
-    if granularity not in periods:
-        raise ValueError(
-            f"Granularity {granularity!r} is not one of {', '.join(_SPINE_GRAINS)}."
-        )
-    if pd.Timestamp(end) < pd.Timestamp(start):
-        raise ValueError(
-            f"The end of the time spine, {end}, is before its start, {start}."
-        )
-    starts = pd.Series(
-        pd.period_range(
-            pd.Timestamp(start), pd.Timestamp(end), freq=periods[granularity]
-        ).start_time
-    )
-
-    def typed(instants: pd.Series) -> pd.Series:
-        return instants if granularity in _SUB_DAY_GRAINS else instants.dt.date
-
-    column = f"date_{granularity}"
-    df = pd.DataFrame({column: typed(starts)})
-    for name, definition in custom_granularities.items():
-        if callable(definition):
-            df[name] = df[column].map(definition)
-            continue
-        try:
-            df[name] = typed(starts.dt.to_period(definition).dt.start_time)
-        except ValueError as err:
-            raise ValueError(
-                f"Custom granularity '{name}': {definition!r} is not a pandas period "
-                "frequency, such as 'Q-JAN'."
-            ) from err
-    return df
-
-
 @_uses_pyarrow
 def _read_arrow_stream(
     sp: semantic_layer.SemanticProject, response: requests.Response
@@ -1124,30 +1030,32 @@ def _run_export(
 ) -> dict[str, Any]:
     """Run one export of a semantic project: the body of the export's job, which calls it after `hopsworks.login()`.
 
-    The saved query runs in full, past the gateway's result cache.
+    The run first reports `RUNNING` with `generation`, and stops there, before any query or write, unless the control plane applies that report: it does not when the export's definition has changed since the job was started, so the run would write what a newer generation replaces.
+    It reports `RUNNING` again just before it writes, and writes nothing when that report is not applied.
+    The saved query runs by name, in full, past the gateway's result cache, once the gateway serves the definition the control plane lists for the export, with every source read at one Delta version when every source is a Delta feature group.
+    Rows are written only from an answer carrying the hash of that definition; a definition listed or answered without a hash counts as another one.
+    Its `primary_key`, `event_time` and `lookback` are those of the `export` config the gateway lists with the saved query; the feature group, its version and the id of the one the export created come from the control plane's export.
     A result the gateway's row cap cut ends the run as `TRUNCATED`, and a target feature group the export did not create as `TARGET_EXISTS`, both before anything is written.
     A result that stops before its end fails the run, also before anything is written.
-    Otherwise the first run creates the Delta feature group and fills it; a later run replaces every row, or with a lookback the rows from the window start on, in one commit that keeps the feature group's id.
-    The window starts at the execution's logical date, `HOPS_LOGICAL_DATE` (the start of a scheduled run's interval, now for a run without one), minus the lookback, truncated to the `metric_time` grain.
+    Otherwise the first run creates the Delta feature group, with that primary key and event time, and fills it; a later run replaces every row, or with a lookback the rows from the window start on, in one commit that keeps the feature group's id.
+    The window starts at the execution's logical date, `HOPS_LOGICAL_DATE` (the start of a scheduled run's interval, now for a run without one), minus the lookback, truncated to the lookback's unit.
 
-    The outcome is reported to the export's status with `generation` and the execution id from `HOPSWORKS_JOB_EXECUTION_ID`; a run that wrote nothing raises after reporting, so the job execution fails.
-    A successful run of an export without a lookback also reports what it materialised, so that the gateway can answer queries of exactly its saved query from the feature group (see `_materialization`).
+    The outcome is reported to the export's status with `generation` and the execution id from `HOPSWORKS_JOB_EXECUTION_ID`; a run that wrote nothing raises, so the job execution fails.
 
     Returns:
         The status reported.
+
+    Raises:
+        hopsworks.client.exceptions.SemanticLayerException: With `error_code` `SUPERSEDED` when a report was not applied, `TRUNCATED` or `TARGET_EXISTS` for a run that refused to write, and for an unknown export.
     """
     api = SemanticLayerApi()
     sp = api._get_by_id(semantic_project_id)
-    listing = api._export_listing(sp)
-    item = next(
-        (i for i in listing.get("items") or [] if i.get("name") == export_name), None
-    )
-    if item is None:
+    export = next((e for e in api._exports(sp) if e.name == export_name), None)
+    if export is None:
         raise SemanticLayerException(
             f"Semantic project '{sp.name}' has no export '{export_name}'.",
             error_code="SEMANTIC_LAYER_NOT_FOUND",
         )
-    export = semantic_layer.SemanticExport.from_response_json(item)
     logical_time = _logical_time()
     execution_id = os.environ.get("HOPSWORKS_JOB_EXECUTION_ID")
     report: dict[str, Any] = {
@@ -1157,17 +1065,12 @@ def _run_export(
         "featureGroupId": export.feature_group_id,
         "rows": None,
     }
-    api._report_export(sp, export_name, {**report, "status": "RUNNING"})
+    _report_running(api, sp, export_name, report)
     try:
-        _write_export(
-            api,
-            sp,
-            export,
-            logical_time,
-            report,
-            listing.get("rulesRevision") if item.get("policyFree") is True else None,
-        )
+        _write_export(api, sp, export, logical_time, report)
     except Exception as err:
+        if getattr(err, "error_code", None) == "SUPERSEDED":
+            raise
         refused = (
             isinstance(err, SemanticLayerException)
             and err.error_code in _EXPORT_REFUSALS
@@ -1177,9 +1080,89 @@ def _run_export(
         api._report_export(sp, export_name, report)
         raise
     report["status"] = "SUCCEEDED"
-    api._report_export(sp, export_name, report)
+    if not api._report_export(sp, export_name, report):
+        raise SemanticLayerException(
+            f"The definition of export '{export_name}' of semantic project '{sp.name}' changed "
+            f"while this run of generation {generation} wrote its rows, so feature group "
+            f"{export.feature_group} holds those of the earlier definition until the export runs again.",
+            error_code="SUPERSEDED",
+        )
     _logger.info("Export %s of %s: %s", export_name, sp.name, report["message"])
     return report
+
+
+def _report_running(
+    api: SemanticLayerApi,
+    sp: semantic_layer.SemanticProject,
+    export_name: str,
+    report: dict[str, Any],
+) -> None:
+    """Report `RUNNING`, and stop the run unless the control plane applies it: the export then has a newer generation."""
+    if not api._report_export(sp, export_name, {**report, "status": "RUNNING"}):
+        raise SemanticLayerException(
+            f"Export '{export_name}' of semantic project '{sp.name}' did not accept this "
+            f"run of generation {report['generation']}, so nothing was written: its definition "
+            "changed after the run was started, and a run of the new one replaces this.",
+            error_code="SUPERSEDED",
+        )
+
+
+def _served_query(
+    api: SemanticLayerApi,
+    sp: semantic_layer.SemanticProject,
+    export: semantic_layer.SemanticExport,
+    deadline: float,
+) -> dict[str, Any]:
+    """The export's saved query as the gateway lists it, once that is the definition the control plane lists for the export.
+
+    After a promotion each gateway replica can answer from the build before it for a minute.
+    """
+    saved_query = export.saved_query or export.name
+    while True:
+        defined = next(
+            (q for q in api._saved_queries(sp) if q.get("name") == saved_query), {}
+        )
+        if export.definition and defined.get("definition") == export.definition:
+            break
+        _await_gateway(export, deadline)
+    if defined.get("export") is None:
+        raise SemanticLayerException(
+            f"Saved query '{saved_query}' of semantic project '{sp.name}' is not served "
+            f"with an export config, so export '{export.name}' has nothing to write."
+        )
+    return defined
+
+
+def _await_gateway(export: semantic_layer.SemanticExport, deadline: float) -> None:
+    """Pause before asking the gateway again, or raise once `deadline` has passed."""
+    if time.monotonic() >= deadline:
+        raise SemanticLayerException(
+            f"The gateway still serves another definition of export '{export.name}' than this "
+            f"run is of after {_EXPORT_SERVING_SECONDS} s, so nothing was written: run the "
+            "export again."
+        )
+    time.sleep(_EXPORT_SERVING_POLL_SECONDS)
+
+
+def _check_target(
+    export: semantic_layer.SemanticExport,
+    fg: Any,
+    primary_key: list[str],
+    event_time: str | None,
+) -> None:
+    """Refuse to write `fg`, which an earlier run created, when its primary key or event time is no longer the export's.
+
+    The feature group keeps those it was created with, and a run with a lookback would replace rows by one event time and write them by another.
+    """
+    has = (sorted(key.lower() for key in fg.primary_key), (fg.event_time or "").lower())
+    wants = (sorted(key.lower() for key in primary_key), (event_time or "").lower())
+    if has != wants:
+        raise SemanticLayerException(
+            f"Feature group {export.feature_group} version {fg.version} was created with primary key "
+            f"{', '.join(fg.primary_key)} and event time {fg.event_time or 'none'}, and export "
+            f"'{export.name}' now has {', '.join(primary_key)} and {event_time or 'none'}, so nothing "
+            "was written. Give the export another version."
+        )
 
 
 def _write_export(
@@ -1188,36 +1171,43 @@ def _write_export(
     export: semantic_layer.SemanticExport,
     logical_time: datetime.datetime,
     report: dict[str, Any],
-    rules_revision: str | None = None,
 ) -> None:
-    """Query the export's saved query and write its rows, setting `rows`, `featureGroupId`, `message` and, when one may be recorded, `materialization` in `report`.
-
-    `rules_revision` is the Trino rules revision at the run's start, `None` unless the exports listing then marked the export policy-free.
-    """
+    """Query the export's saved query and write its rows, setting `rows`, `featureGroupId`, `parentFeatureGroupIds` and `message` in `report`."""
     import pandas as pd
 
-    saved_query = next(
-        (q for q in api._saved_queries(sp) if q.name == export.saved_query), None
-    )
-    if saved_query is None:
-        raise SemanticLayerException(
-            f"Semantic project '{sp.name}' has no saved query '{export.saved_query}'."
-        )
-    table, parents, headers = _complete_result(api, sp, export.saved_query)
+    saved_query = export.saved_query or export.name
+    deadline = time.monotonic() + _EXPORT_SERVING_SECONDS
+    while True:
+        defined = _served_query(api, sp, export, deadline)
+        config = defined["export"]
+        primary_key = list(config.get("primaryKey") or [])
+        event_time = config.get("eventTime")
+        lookback = config.get("lookback")
+        if lookback and not event_time:
+            raise SemanticLayerException(
+                f"Export '{export.name}' has a lookback, which needs an event_time column to apply to."
+            )
+        table, parents, ran, pinned = _complete_result(api, sp, saved_query)
+        if ran == defined["definition"]:
+            break
+        # Another replica ran it, from another build, or the answer carried no hash.
+        _await_gateway(export, deadline)
     report["parentFeatureGroupIds"] = parents
-    group_bys = [c for c in table.column_names if c not in saved_query.metrics]
-    event_time, grain = _metric_time(group_bys)
-    if export.lookback and event_time is None:
+    keys = [*primary_key, *([event_time] if event_time else [])]
+    missing = [column for column in keys if column not in table.column_names]
+    if missing:
         raise SemanticLayerException(
-            f"Export '{export.name}' has a lookback, which needs the saved query to group by metric_time."
+            f"Export '{export.name}' names {', '.join(missing)} as primary key or event time, "
+            f"which saved query '{saved_query}' does not return: its columns are "
+            f"{', '.join(table.column_names)}."
         )
     fs = client._get_connection()._get_feature_store(api._project_name)
     fg = fs.get_or_create_feature_group(
         name=export.feature_group,
         version=export.version or 1,
-        description=saved_query.description
-        or f"Export {export.name} of saved query {saved_query.name} of semantic project {sp.name}.",
-        primary_key=[c for c in group_bys if c != event_time] or group_bys,
+        description=defined.get("description")
+        or f"Export of saved query {saved_query} of semantic project {sp.name}.",
+        primary_key=primary_key,
         event_time=event_time,
         time_travel_format="DELTA",
         online_enabled=False,
@@ -1227,135 +1217,52 @@ def _write_export(
         raise SemanticLayerException(
             f"Feature group {export.feature_group} version {fg.version} exists and export "
             f"'{export.name}' did not create it, so nothing was written. Delete it, or give "
-            "the export another alias or version.",
+            "the export another feature_group or version.",
             error_code="TARGET_EXISTS",
         )
+    if fg.id is not None:
+        _check_target(export, fg, primary_key, event_time)
     replace: bool | datetime.datetime = True
     if fg.id is None:
         message = f"Created feature group {export.feature_group} version {fg.version}."
-    elif not export.lookback:
+    elif not lookback:
         message = "Replaced every row."
-    elif grain not in semantic_layer._GRAINS:
-        message = (
-            f"Replaced every row: {event_time} has a custom granularity, which a "
-            "lookback window cannot be truncated to."
-        )
     elif not fg._delta_has_data():
         # A first run that failed after it had reported the feature group wrote no history.
         message = "Wrote every row: the feature group held none."
     else:
-        replace = _window_start(logical_time, export.lookback, grain)
+        replace = _window_start(logical_time, lookback)
         table = _rows_from(table, event_time, replace)
         message = f"Replaced the rows from {replace.isoformat()}Z on."
-    write_options: dict[str, Any] = {"replace": replace}
-    execution_id = report.get("executionId")
-    app_id = f"semantic-export-{sp.id}-{export.name}"
-    attempt = _transaction_version() if execution_id is not None else None
-    if attempt is not None:
-        write_options["commit_properties"] = {"app_id": app_id, "version": attempt}
+    frame = table.to_pandas(types_mapper=pd.ArrowDtype)
+    # Last before the insert, so a promotion can supersede this run unnoticed only while it writes.
+    # get_or_create_feature_group creates nothing before the insert, so a refusal leaves no feature group.
+    _report_running(api, sp, export.name, report)
     try:
-        fg.insert(
-            table.to_pandas(types_mapper=pd.ArrowDtype), write_options=write_options
-        )
+        fg.insert(frame, write_options={"replace": replace})
     finally:
         # A first run that fails after creating the feature group still owns it;
         # unrecorded, it would make every later run TARGET_EXISTS.
         report["featureGroupId"] = fg.id
     report["rows"] = table.num_rows
+    if not pinned and parents:
+        message += " Its sources were not read at one version each, so a write to one during the query may show in part."
     report["message"] = message
-    materialization = _materialization(
-        export, fg, table, parents, headers, rules_revision, app_id, attempt
-    )
-    if materialization is not None:
-        report["materialization"] = materialization
-
-
-def _materialization(
-    export: semantic_layer.SemanticExport,
-    fg: FeatureGroup,
-    table: pa.Table,
-    parents: list[int],
-    headers: Mapping[str, str],
-    rules_revision: str | None,
-    app_id: str,
-    attempt: int | None,
-) -> dict[str, Any] | None:
-    """What a run wrote that the gateway may answer queries from, or `None` when any condition fails.
-
-    Every condition of the contract must hold: the export has no lookback, so the run replaced every row; the exports listing marked the export policy-free at the run's start, under `rules_revision`; the gateway pinned every relation the query scanned (`X-Semantic-Source-Versions`, covering the feature groups it read) and named the build and the saved query's definition; and the Delta version of the run's own commit is found by its application transaction.
-    """
-    try:
-        source_versions = json.loads(headers.get(_SOURCE_VERSIONS_HEADER) or "null")
-        build_id = int(headers.get("X-Semantic-Build") or "")
-    except ValueError:
-        return None
-    definition = headers.get(_DEFINITION_HEADER)
-    if (
-        export.lookback
-        or not rules_revision
-        or not isinstance(source_versions, dict)
-        or not source_versions
-        or not set(map(str, parents)) <= set(source_versions)
-        or not definition
-        or attempt is None
-        or fg.id is None
-    ):
-        return None
-    output_version = _output_version(fg, app_id, attempt)
-    if output_version is None:
-        return None
-    return {
-        "buildId": build_id,
-        "definition": definition,
-        "sourceVersions": {str(k): int(v) for k, v in source_versions.items()},
-        "featureGroupId": fg.id,
-        "outputVersion": output_version,
-        "outputColumns": table.column_names,
-        "rulesRevision": rules_revision,
-    }
-
-
-_OUTPUT_VERSION_SEARCH = 100
-
-
-def _transaction_version() -> int:
-    """The version of this write's application transaction: a random 63-bit number, so each attempt marks one commit.
-
-    A re-run of an execution keeps its id, so the id would mark two commits, and a clock can repeat a reading.
-    Delta does not require application transaction versions to grow.
-    """
-    return secrets.randbits(63)
-
-
-def _output_version(fg: FeatureGroup, app_id: str, attempt: int) -> int | None:
-    """The Delta version of the commit that carries the run's application transaction `(app_id, attempt)`, `None` when it is not found.
-
-    Another writer may have committed after the run, so up to `_OUTPUT_VERSION_SEARCH` versions are read.
-    """
-    try:
-        return fg._delta_transaction_commit(app_id, attempt, _OUTPUT_VERSION_SEARCH)
-    except Exception as err:
-        _logger.warning("The Delta log of %s cannot be read: %s", fg.name, err)
-    return None
 
 
 def _complete_result(
     api: SemanticLayerApi, sp: semantic_layer.SemanticProject, saved_query: str
-) -> tuple[pa.Table, list[int], Mapping[str, str]]:
-    """The saved query's full result, the ids of the feature groups it read, which become the export's lineage parents, and the gateway's response headers.
+) -> tuple[pa.Table, list[int], str | None, bool]:
+    """The saved query's full result, the ids of the feature groups it read, which become the export's lineage parents, the hash of the definition that ran, and whether its sources were pinned.
 
-    The query reads its sources, never an export, each at the head of its Delta log when the gateway can pin it.
+    `pinVersions` makes the gateway read each source at the head of its Delta log, so a commit during the query cannot mix two versions of a source into the rows.
+    The gateway answers unpinned when a source is not a Delta feature group or its log cannot be read.
     """
     response = api._gateway_request(
         "POST",
         sp,
         "query",
-        body={
-            "savedQuery": saved_query,
-            "cache": False,
-            "useExports": False,
-            "pinVersions": True,
-        },
+        body={"savedQuery": saved_query, "cache": False, "pinVersions": True},
         accept=_ARROW_STREAM,
     )
     if not response.headers.get("Content-Type", "").startswith(_ARROW_STREAM):
@@ -1379,17 +1286,9 @@ def _complete_result(
     return (
         table,
         [int(fg_id) for fg_id in read.split(",") if fg_id.strip()],
-        response.headers,
+        response.headers.get("X-Semantic-Definition"),
+        "X-Semantic-Source-Versions" in response.headers,
     )
-
-
-def _metric_time(group_bys: list[str]) -> tuple[str | None, str | None]:
-    """The `metric_time` column of an export and its grain, `None` without a suffix; a date part such as `metric_time__extract_dow` is a key column instead."""
-    for column in group_bys:
-        name, _, suffix = column.partition("__")
-        if name == "metric_time" and not suffix.startswith("extract_"):
-            return column, suffix.lower() or None
-    return None, None
 
 
 def _logical_time() -> datetime.datetime:
@@ -1405,49 +1304,34 @@ def _logical_time() -> datetime.datetime:
     return instant.to_pydatetime()
 
 
-def _window_start(
-    logical_time: datetime.datetime, lookback: str, grain: str
-) -> datetime.datetime:
-    """`logical_time` minus a lookback such as `7 days`, truncated to `grain`."""
+def _window_start(logical_time: datetime.datetime, lookback: str) -> datetime.datetime:
+    """`logical_time` minus a lookback such as `7 days`, truncated to the lookback's unit, so the window starts on a whole hour, day, week or month.
+
+    Raises:
+        hopsworks.client.exceptions.SemanticLayerException: If `lookback` is not a count and one of the units an export's `lookback` takes.
+    """
     import pandas as pd
 
     match = re.fullmatch(r"\s*(\d+)\s*([A-Za-z]+?)s?\s*", lookback)
     unit = match.group(2).lower() if match else None
-    if unit not in _SPINE_GRAINS:
+    if unit not in _LOOKBACK_UNITS:
         raise SemanticLayerException(
-            f"Lookback {lookback!r} is not a number and a grain from second to year, such as '7 days'."
+            f"Lookback {lookback!r} is not a count of hours, days, weeks or months, such as '7 days'."
         )
-    count = int(match.group(1))
-    offset = (
-        pd.DateOffset(months=3 * count)
-        if unit == "quarter"
-        else pd.DateOffset(**{f"{unit}s": count})
-    )
-    return _truncate((pd.Timestamp(logical_time) - offset).to_pydatetime(), grain)
+    offset = pd.DateOffset(**{f"{unit}s": int(match.group(1))})
+    return _truncate((pd.Timestamp(logical_time) - offset).to_pydatetime(), unit)
 
 
-def _truncate(instant: datetime.datetime, grain: str) -> datetime.datetime:
-    """The start of the period at `grain` that holds `instant`; weeks start on Monday, as MetricFlow's do."""
-    midnight = instant.replace(hour=0, minute=0, second=0, microsecond=0)
-    if grain == "year":
-        return midnight.replace(month=1, day=1)
-    if grain == "quarter":
-        return midnight.replace(month=(instant.month - 1) // 3 * 3 + 1, day=1)
-    if grain == "month":
-        return midnight.replace(day=1)
-    if grain == "week":
-        return midnight - datetime.timedelta(days=instant.weekday())
-    if grain == "day":
-        return midnight
-    if grain == "hour":
+def _truncate(instant: datetime.datetime, unit: str) -> datetime.datetime:
+    """The start of the hour, day, week or month that holds `instant`; weeks start on Monday."""
+    if unit == "hour":
         return instant.replace(minute=0, second=0, microsecond=0)
-    if grain == "minute":
-        return instant.replace(second=0, microsecond=0)
-    if grain == "second":
-        return instant.replace(microsecond=0)
-    if grain == "millisecond":
-        return instant.replace(microsecond=instant.microsecond // 1000 * 1000)
-    return instant
+    midnight = instant.replace(hour=0, minute=0, second=0, microsecond=0)
+    if unit == "month":
+        return midnight.replace(day=1)
+    if unit == "week":
+        return midnight - datetime.timedelta(days=instant.weekday())
+    return midnight
 
 
 @_uses_pyarrow

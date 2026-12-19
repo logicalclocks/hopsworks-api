@@ -8,7 +8,6 @@ from unittest import mock
 import pandas as pd
 import pytest
 from click.testing import CliRunner
-from hopsworks.cli import output
 from hopsworks.cli.main import cli
 from hopsworks_common.client.exceptions import (
     JobExecutionException,
@@ -19,9 +18,12 @@ from hopsworks_common.semantic_layer import (
     SemanticBuild,
     SemanticExport,
     SemanticIssue,
-    SemanticMetric,
     SemanticProject,
-    SemanticSavedQuery,
+)
+
+
+STATEMENT = (
+    "SELECT customer.country AS country, AGG(revenue) AS revenue FROM orders GROUP BY 1"
 )
 
 
@@ -55,8 +57,8 @@ def _invalid_build():
             SemanticIssue(
                 level="ERROR",
                 rule="UNIQUE_NAMES",
-                message="metric revenue is defined twice",
-                file="models/semantic.yml",
+                message="calculation revenue is defined twice",
+                file="models/sales.yml",
                 line=12,
                 column=5,
             )
@@ -64,74 +66,74 @@ def _invalid_build():
     )
 
 
-class TestQueryFlags:
-    def test_sql_parses_lists_repeats_and_descending_order(self, sales):
+def _metric(table, field, **extra):
+    return {
+        "name": f"{table}.{field}",
+        "table": table,
+        "field": field,
+        "label": None,
+        "description": None,
+        "datatype": None,
+        "expr": None,
+        "tags": {},
+        **extra,
+    }
+
+
+class TestStatements:
+    @pytest.mark.parametrize(
+        ("args", "request_"),
+        [
+            ([STATEMENT], {"sql": STATEMENT}),
+            (
+                ["--saved-query", "revenue_by_country"],
+                {"saved_query": "revenue_by_country"},
+            ),
+        ],
+        ids=["statement", "saved-query"],
+    )
+    def test_sql_prints_the_compiled_statement(self, sales, args, request_):
         sales.sql.return_value = "SELECT 1"
 
-        result = _run(
-            "sql",
-            "sales",
-            "--metrics",
-            "revenue,order_count",
-            "--group-by",
-            "metric_time__month,customer__country",
-            "--group-by",
-            "order__status",
-            "--where",
-            "{{ Dimension('customer__country') }} IN ('SE', 'US')",
-            "--where",
-            "{{ Dimension('order__status') }} = 'paid'",
-            "--order-by",
-            "-revenue,metric_time__month",
-            "--limit",
-            "5",
-        )
+        result = _run("sql", "sales", *args)
 
         assert result.exit_code == 0, result.output
         assert result.output.strip() == "SELECT 1"
-        sales.sql.assert_called_once_with(
-            metrics=["revenue", "order_count"],
-            group_by=["metric_time__month", "customer__country", "order__status"],
-            # A comma inside a filter does not split it.
-            where=[
-                "{{ Dimension('customer__country') }} IN ('SE', 'US')",
-                "{{ Dimension('order__status') }} = 'paid'",
-            ],
-            order_by=["-revenue", "metric_time__month"],
-            limit=5,
-            time_range=None,
-        )
+        sales.sql.assert_called_once_with(**request_)
 
-    def test_order_is_an_alias_and_times_become_a_range(self, sales):
-        sales.sql.return_value = "SELECT 1"
-
-        result = _run(
-            "sql",
-            "sales",
-            "--metrics",
-            "revenue",
-            "--order",
-            "-metric_time",
-            "--start-time",
-            "2026-01-01",
-        )
-
-        assert result.exit_code == 0, result.output
-        kwargs = sales.sql.call_args.kwargs
-        assert kwargs["order_by"] == ["-metric_time"]
-        assert kwargs["time_range"] == ("2026-01-01", None)
-        assert kwargs["group_by"] is None and kwargs["where"] is None
-
-    def test_metrics_are_required(self, sales):
-        result = _run("sql", "sales")
+    @pytest.mark.parametrize("command", ["sql", "query"])
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            ([], "Give a MetricFlow SQL statement"),
+            (["  "], "Give a MetricFlow SQL statement"),
+            ([STATEMENT, "--saved-query", "q"], "not both"),
+        ],
+        ids=["neither", "blank", "both"],
+    )
+    def test_exactly_one_of_a_statement_and_a_saved_query(
+        self, sales, command, args, message
+    ):
+        result = _run(command, "sales", *args)
 
         assert result.exit_code == 2
-        assert "--metrics" in result.output
+        assert message in result.output
+        sales.sql.assert_not_called()
+        sales.query.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "flag", ["--metrics", "--group-by", "--where", "--explain", "--limit"]
+    )
+    def test_request_flags_are_not_options(self, sales, flag):
+        result = _run("query", "sales", STATEMENT, flag, "x")
+
+        assert result.exit_code == 2
+        assert "No such option" in result.output
 
     def test_unknown_project_names_the_list_command(self, sl):
         sl.get_project.return_value = None
 
-        result = _run("sql", "nope", "--metrics", "revenue")
+        result = _run("sql", "nope", STATEMENT)
 
         assert result.exit_code == 1
         assert "hops semantic list" in result.output
@@ -141,62 +143,63 @@ class TestQueryOutput:
     @pytest.fixture
     def frame(self, sales):
         sales.query.return_value = pd.DataFrame(
-            {
-                "metric_time__month": ["2026-01-01", "2026-02-01"],
-                "revenue": [10.5, None],
-            }
+            {"country": ["SE", "US"], "revenue": [10.5, None]}
         )
         return sales
 
     def test_table(self, frame):
-        result = _run("query", "sales", "--metrics", "revenue")
+        result = _run("query", "sales", STATEMENT)
 
         assert result.exit_code == 0, result.output
-        assert frame.query.call_args.kwargs["dataframe_type"] == "pandas"
+        frame.query.assert_called_once_with(
+            sql=STATEMENT, cache=True, dataframe_type="pandas"
+        )
         lines = result.output.splitlines()
-        assert lines[0].split() == ["metric_time__month", "revenue"]
-        assert lines[2].split() == ["2026-01-01", "10.5"]
+        assert lines[0].split() == ["country", "revenue"]
+        assert lines[2].split() == ["SE", "10.5"]
+
+    def test_a_saved_query_runs_by_name(self, frame):
+        result = _run("query", "sales", "--saved-query", "revenue_by_country")
+
+        assert result.exit_code == 0, result.output
+        frame.query.assert_called_once_with(
+            saved_query="revenue_by_country", cache=True, dataframe_type="pandas"
+        )
 
     def test_csv(self, frame):
-        result = _run("query", "sales", "--metrics", "revenue", "--output", "csv")
+        result = _run("query", "sales", STATEMENT, "--output", "csv")
 
-        assert result.output.splitlines() == [
-            "metric_time__month,revenue",
-            "2026-01-01,10.5",
-            "2026-02-01,",
-        ]
+        assert result.output.splitlines() == ["country,revenue", "SE,10.5", "US,"]
 
     @pytest.mark.parametrize(
         "flags", [["--output", "json"], ["--json"], ["-o", "json"]]
     )
     def test_json_prints_missing_values_as_null(self, frame, flags):
-        result = _run("query", "sales", "--metrics", "revenue", *flags)
+        result = _run("query", "sales", STATEMENT, *flags)
 
         assert json.loads(result.output) == [
-            {"metric_time__month": "2026-01-01", "revenue": 10.5},
-            {"metric_time__month": "2026-02-01", "revenue": None},
+            {"country": "SE", "revenue": 10.5},
+            {"country": "US", "revenue": None},
         ]
 
     def test_no_cache_skips_the_result_cache(self, frame):
-        result = _run("query", "sales", "--metrics", "revenue", "--no-cache")
+        result = _run("query", "sales", STATEMENT, "--no-cache")
 
         assert result.exit_code == 0, result.output
-        assert frame.query.call_args.kwargs["read_cache"] is False
-        assert _run("query", "sales", "--metrics", "revenue").exit_code == 0
-        assert frame.query.call_args.kwargs["read_cache"] is True
+        assert frame.query.call_args.kwargs["cache"] is False
 
     def test_gateway_errors_print_as_one_line(self, sales):
         sales.query.side_effect = SemanticLayerException(
             "Semantic layer request on 'sales' failed (HTTP 400, "
-            "SEMANTIC_LAYER_INVALID_QUERY): unknown metric 'revnue'",
+            "SEMANTIC_LAYER_INVALID_QUERY): unknown field 'revnue'",
             status_code=400,
             error_code="SEMANTIC_LAYER_INVALID_QUERY",
         )
 
-        result = _run("query", "sales", "--metrics", "revnue")
+        result = _run("query", "sales", "SELECT AGG(revnue) FROM orders")
 
         assert result.exit_code == 1
-        assert "unknown metric 'revnue'" in result.output
+        assert "unknown field 'revnue'" in result.output
         assert "Traceback" not in result.output
 
 
@@ -207,26 +210,32 @@ class TestDashboard:
         "url": "https://h/hopsworks-api/superset/superset/dashboard/12/?projectId=119",
     }
 
-    def test_dashboard_flattens_metrics_and_prints_the_url(self, sales):
+    def test_dashboard_of_a_tables_metrics_prints_the_url(self, sales):
         sales.create_dashboard.return_value = self.DASHBOARD
 
         result = _run(
             "dashboard",
             "sales",
-            "--metrics",
-            "revenue,orders",
-            "--metrics",
-            "average_order_value",
+            "--table",
+            "orders",
+            "--metric",
+            "revenue,order_count",
+            "--metric",
+            "avg_order_value",
             "--group-by",
-            "customer__country",
+            "status",
+            "--time-column",
+            "ordered_at",
             "--title",
             "Sales overview",
         )
 
         assert result.exit_code == 0, result.output
         sales.create_dashboard.assert_called_once_with(
-            ["revenue", "orders", "average_order_value"],
-            group_by=["customer__country"],
+            table="orders",
+            metrics=["revenue", "order_count", "avg_order_value"],
+            group_by=["status"],
+            time_column="ordered_at",
             title="Sales overview",
         )
         assert result.output.strip() == (
@@ -237,19 +246,48 @@ class TestDashboard:
     def test_dashboard_in_json_is_id_title_and_url(self, sales):
         sales.create_dashboard.return_value = self.DASHBOARD
 
-        result = _run("dashboard", "sales", "--metrics", "revenue", "--json")
+        result = _run(
+            "dashboard", "sales", "--table", "orders", "--metric", "revenue", "--json"
+        )
 
         assert result.exit_code == 0, result.output
         sales.create_dashboard.assert_called_once_with(
-            ["revenue"], group_by=None, title=None
+            table="orders",
+            metrics=["revenue"],
+            group_by=None,
+            time_column=None,
+            title=None,
         )
         assert json.loads(result.output) == self.DASHBOARD
 
-    def test_dashboard_needs_metrics(self, sales):
-        result = _run("dashboard", "sales")
+    def test_dashboard_of_a_saved_query(self, sales):
+        sales.create_dashboard.return_value = self.DASHBOARD
+
+        result = _run(
+            "dashboard", "sales", "--saved-query", "revenue_by_country", "--title", "R"
+        )
+
+        assert result.exit_code == 0, result.output
+        sales.create_dashboard.assert_called_once_with(
+            saved_query="revenue_by_country", title="R"
+        )
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            ([], "Give --table and --metric, or --saved-query"),
+            (["--table", "orders"], "Give --table and --metric, or --saved-query"),
+            (["--metric", "revenue"], "Give --table and --metric, or --saved-query"),
+            (["--saved-query", "q", "--table", "orders"], "leave out --table"),
+            (["--saved-query", "q", "--group-by", "status"], "leave out --table"),
+            (["--saved-query", "q", "--time-column", "ordered_at"], "leave out"),
+        ],
+    )
+    def test_a_table_and_its_metrics_or_a_saved_query(self, sales, args, message):
+        result = _run("dashboard", "sales", *args)
 
         assert result.exit_code == 2
-        assert "--metrics" in result.output
+        assert message in result.output
         sales.create_dashboard.assert_not_called()
 
     def test_a_refused_dashboard_prints_one_line(self, sales):
@@ -260,7 +298,7 @@ class TestDashboard:
             error_code=600014,
         )
 
-        result = _run("dashboard", "sales", "--metrics", "revenue")
+        result = _run("dashboard", "sales", "--table", "orders", "--metric", "revenue")
 
         assert result.exit_code == 1
         assert (
@@ -290,7 +328,7 @@ class TestCompile:
         sales.compile.assert_called_once_with(wait=True)
         assert "Build 13: INVALID (1 errors, 0 warnings)" in result.output
         assert "UNIQUE_NAMES" in result.output
-        assert "models/semantic.yml:12:5" in result.output
+        assert "models/sales.yml:12:5" in result.output
 
     def test_a_waited_compile_exits_one_on_a_failed_build(self, sales):
         sales.compile.side_effect = SemanticBuildException(
@@ -318,34 +356,46 @@ class TestCompile:
             id=14,
             status="VALID",
             warning_count=1,
-            issues=[SemanticIssue(level="WARNING", rule="PRIMARY_KEY", message="m")],
+            issues=[SemanticIssue(level="WARNING", rule="DESCRIPTIONS", message="m")],
         )
 
         result = _run("compile", "sales", "--wait", "--json")
 
         assert result.exit_code == 0, result.output
         sales.get_build.assert_called_once_with(14)
-        assert json.loads(result.output)["issues"][0]["rule"] == "PRIMARY_KEY"
+        assert json.loads(result.output)["issues"][0]["rule"] == "DESCRIPTIONS"
+
+    def test_build_shows_its_issues(self, sales):
+        sales.get_build.return_value = _invalid_build()
+
+        result = _run("build", "sales", "13")
+
+        assert result.exit_code == 0, result.output
+        sales.get_build.assert_called_once_with(13)
+        assert "models/sales.yml:12:5" in result.output
 
 
 class TestProjects:
-    def test_create_passes_path_format_and_mode(self, sl):
+    def test_create_passes_path_repository_and_mode(self, sl):
         sl.create_project.return_value = mock.MagicMock(name="sp", id=7)
 
         result = _run(
             "create",
             "sales",
             "--path",
-            "Jupyter/repo/dbt",
-            "--format",
-            "dbt",
+            "Jupyter/repo/semantic",
+            "--git-repository-id",
+            "31",
             "--mode",
             "pinned",
         )
 
         assert result.exit_code == 0, result.output
         sl.create_project.assert_called_once_with(
-            "sales", "Jupyter/repo/dbt", format="DBT", deployment_mode="PINNED"
+            "sales",
+            "Jupyter/repo/semantic",
+            git_repository_id=31,
+            deployment_mode="PINNED",
         )
 
     def test_create_needs_a_path(self, sl):
@@ -353,6 +403,14 @@ class TestProjects:
 
         assert result.exit_code == 2
         assert "--path" in result.output
+
+    @pytest.mark.parametrize("command", ["create", "update"])
+    def test_format_is_not_an_option(self, sales, command):
+        result = _run(command, "sales", "--path", "x", "--format", "DBT")
+
+        assert result.exit_code == 2
+        assert "No such option" in result.output
+        assert "--format" in result.output
 
     def test_delete_with_yes(self, sl):
         result = _run("delete", "sales", "--yes")
@@ -429,57 +487,6 @@ class TestProjects:
             (12, True),
         ]
 
-    def test_dimensions_filters_by_metrics(self, sales):
-        sales.dimensions.return_value = []
-
-        result = _run("dimensions", "sales", "--metrics", "revenue,order_count")
-
-        assert result.exit_code == 0, result.output
-        sales.dimensions.assert_called_once_with(metrics=["revenue", "order_count"])
-
-    def test_metrics_table(self, sales):
-        sales.list_metrics.return_value = [
-            SemanticMetric(
-                name="revenue", type="SIMPLE", agg="SUM", description="Net\nmore"
-            )
-        ]
-
-        result = _run("metrics", "sales")
-
-        assert result.exit_code == 0, result.output
-        assert result.output.splitlines()[0].split() == [
-            "NAME",
-            "TYPE",
-            "AGG",
-            "LABEL",
-            "TAGS",
-            "DESCRIPTION",
-        ]
-        assert result.output.splitlines()[2].split() == [
-            "revenue",
-            "SIMPLE",
-            "SUM",
-            "-",
-            "-",
-            "Net",
-        ]
-        sales.list_metrics.assert_called_once_with(tag=None)
-
-    def test_metrics_tag_filter_repeats_and_the_table_names_each_schema(self, sales):
-        sales.list_metrics.return_value = [
-            SemanticMetric(
-                name="revenue",
-                type="SIMPLE",
-                tags={"ownership": {"owner": "finance"}, "domain": "sales"},
-            )
-        ]
-
-        result = _run("metrics", "sales", "--tag", "ownership", "--tag", "domain")
-
-        assert result.exit_code == 0, result.output
-        sales.list_metrics.assert_called_once_with(tag=["ownership", "domain"])
-        assert result.output.splitlines()[2].split()[4] == "domain,ownership"
-
     def test_create_passes_tags_parsed_as_json(self, sl):
         sl.create_project.return_value = mock.MagicMock(name="sp", id=7)
 
@@ -487,7 +494,7 @@ class TestProjects:
             "create",
             "sales",
             "--path",
-            "dbt",
+            "semantic",
             "--tag",
             'ownership={"owner": "finance"}',
             "--tag",
@@ -501,7 +508,7 @@ class TestProjects:
         }
 
     def test_create_refuses_a_tag_without_a_value(self, sl):
-        result = _run("create", "sales", "--path", "dbt", "--tag", "ownership")
+        result = _run("create", "sales", "--path", "semantic", "--tag", "ownership")
 
         assert result.exit_code == 2
         assert "NAME=VALUE" in result.output
@@ -569,41 +576,262 @@ class TestTags:
         assert "hops semantic list" in result.output
 
 
-class TestDiscovery:
-    def test_metrics_narrowed_to_those_compatible_with_group_bys(self, sales):
-        sales.list_metrics.return_value = [
-            SemanticMetric(name="revenue", type="SIMPLE"),
-            SemanticMetric(name="bookings", type="SIMPLE"),
-        ]
-        sales.compatible_metrics.return_value = ["revenue"]
+class TestCatalog:
+    CATALOG = {
+        "tables": [
+            {
+                "name": "orders",
+                "type": "dataset",
+                "label": "Orders",
+                "fields": [
+                    {"name": "order_id", "kind": "column", "datatype": "bigint"},
+                    {"name": "revenue", "kind": "metric", "datatype": "double"},
+                    {"name": "avg_order_value", "kind": "metric"},
+                    {"name": "customer", "kind": "relationship", "target": "customers"},
+                ],
+            },
+            {"name": "revenue_by_country", "type": "saved_query", "fields": []},
+        ],
+        "buildId": 12,
+        "stale": False,
+    }
 
-        result = _run("--json", "metrics", "sales", "--group-by", "customer__country")
+    def test_one_row_per_field(self, sales):
+        sales.catalog.return_value = self.CATALOG
+
+        result = _run("catalog", "sales")
 
         assert result.exit_code == 0, result.output
-        sales.compatible_metrics.assert_called_once_with(["customer__country"])
-        assert [m["name"] for m in json.loads(result.output)] == ["revenue"]
+        sales.catalog.assert_called_once_with(table=None)
+        lines = [line.split() for line in result.output.splitlines()]
+        assert lines[0] == ["TABLE", "TYPE", "FIELD", "KIND", "DATATYPE", "TARGET"]
+        assert lines[2:] == [
+            ["orders", "dataset", "order_id", "column", "bigint", "-"],
+            ["orders", "dataset", "revenue", "metric", "double", "-"],
+            ["orders", "dataset", "avg_order_value", "metric", "-", "-"],
+            ["orders", "dataset", "customer", "relationship", "-", "customers"],
+        ]
 
-    def test_dimension_values_pass_the_group_by_metrics_and_limit(self, sales):
-        sales.dimension_values.return_value = ["SE", None]
+    def test_one_table_in_json_is_the_catalog(self, sales):
+        sales.catalog.return_value = self.CATALOG
+
+        result = _run("--json", "catalog", "sales", "--table", "orders")
+
+        assert result.exit_code == 0, result.output
+        sales.catalog.assert_called_once_with(table="orders")
+        assert json.loads(result.output) == self.CATALOG
+
+
+class TestMetrics:
+    def test_table(self, sales):
+        sales.list_metrics.return_value = [
+            _metric("orders", "revenue", label="Revenue", datatype="double"),
+            _metric("sales", "unpaid"),
+        ]
+
+        result = _run("metrics", "sales")
+
+        assert result.exit_code == 0, result.output
+        lines = [line.split() for line in result.output.splitlines()]
+        assert lines[0] == ["TABLE", "METRIC", "LABEL", "DATATYPE", "TAGS"]
+        assert lines[2] == ["orders", "orders.revenue", "Revenue", "double", "-"]
+        assert lines[3] == ["sales", "sales.unpaid", "-", "-", "-"]
+        sales.list_metrics.assert_called_once_with(tags=None)
+
+    def test_tag_filter_repeats_and_the_table_names_each_schema(self, sales):
+        sales.list_metrics.return_value = [
+            _metric(
+                "orders",
+                "revenue",
+                tags={"ownership": {"owner": "finance"}, "domain": "sales"},
+            )
+        ]
+
+        result = _run("metrics", "sales", "--tag", "ownership", "--tag", "domain")
+
+        assert result.exit_code == 0, result.output
+        sales.list_metrics.assert_called_once_with(tags=["ownership", "domain"])
+        assert result.output.splitlines()[2].split()[4] == "domain,ownership"
+
+    def test_json_is_the_list(self, sales):
+        metrics = [_metric("orders", "revenue")]
+        sales.list_metrics.return_value = metrics
+
+        result = _run("--json", "metrics", "sales")
+
+        assert json.loads(result.output) == metrics
+
+
+class TestSavedQueries:
+    SAVED = [
+        {
+            "name": "revenue_by_country",
+            "label": "Revenue by country",
+            "sql": "SELECT customer.country AS country, AGG(revenue) AS revenue FROM orders GROUP BY 1",
+            "file": "models/saved/revenue_by_country.sql",
+            "columns": ["country", "revenue"],
+            "definition": {},
+            "export": {
+                "name": "revenue_by_country",
+                "exportAs": "TABLE",
+                "featureGroup": "revenue_by_country",
+                "version": 1,
+                "enabled": True,
+                "primaryKey": ["country"],
+            },
+        },
+        {
+            "name": "all_revenue",
+            "sql": "SELECT AGG(revenue) AS revenue FROM orders",
+            "file": "models/saved/all_revenue.sql",
+            "columns": ["revenue"],
+            "definition": {},
+            "export": {
+                "name": "all_revenue",
+                "featureGroup": "all_revenue",
+                "version": 2,
+                "enabled": False,
+                "primaryKey": [],
+            },
+        },
+        {
+            "name": "orders_by_day",
+            "sql": "SELECT 1",
+            "file": "models/saved/orders_by_day.sql",
+            "columns": [],
+            "definition": {},
+        },
+    ]
+
+    def test_table_names_the_columns_and_the_export_target(self, sales):
+        sales.list_saved_queries.return_value = self.SAVED
+
+        result = _run("saved-queries", "sales")
+
+        assert result.exit_code == 0, result.output
+        lines = [line.split() for line in result.output.splitlines()]
+        assert lines[0] == ["NAME", "LABEL", "COLUMNS", "EXPORT"]
+        assert lines[2] == [
+            "revenue_by_country",
+            "Revenue",
+            "by",
+            "country",
+            "country,revenue",
+            "revenue_by_country",
+            "v1",
+        ]
+        assert lines[3] == [
+            "all_revenue",
+            "-",
+            "revenue",
+            "all_revenue",
+            "v2",
+            "(disabled)",
+        ]
+        assert lines[4] == ["orders_by_day", "-", "-", "-"]
+
+    def test_json_is_the_list(self, sales):
+        sales.list_saved_queries.return_value = self.SAVED
+
+        result = _run("saved-queries", "sales", "--json")
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == self.SAVED
+
+
+class TestSearch:
+    FOUND = {
+        "results": [
+            {
+                "id": "f:orders:revenue",
+                "type": "Calculation",
+                "label": "Revenue",
+                "description": "What customers were charged.\nmore",
+                "parent": "d:orders",
+                "score": 2.5,
+            }
+        ],
+        "total": 3,
+        "next_offset": 1,
+    }
+
+    def test_passes_the_paging_and_types_and_names_the_next_page(self, sales):
+        sales.search.return_value = self.FOUND
 
         result = _run(
-            "dimension-values", "sales", "customer__country", "--metrics", "revenue"
+            "search",
+            "sales",
+            "revenue",
+            "--type",
+            "Calculation",
+            "--type",
+            "Metric",
+            "--limit",
+            "1",
         )
 
         assert result.exit_code == 0, result.output
-        sales.dimension_values.assert_called_once_with(
-            "customer__country", metrics=["revenue"], limit=100
+        sales.search.assert_called_once_with(
+            "revenue", limit=1, offset=0, types=["Calculation", "Metric"]
         )
-        assert result.output.splitlines() == ["SE", ""]
+        lines = result.stdout.splitlines()
+        assert lines[0].split() == [
+            "ID",
+            "TYPE",
+            "LABEL",
+            "PARENT",
+            "SCORE",
+            "DESCRIPTION",
+        ]
+        assert lines[2].split() == [
+            "f:orders:revenue",
+            "Calculation",
+            "Revenue",
+            "d:orders",
+            "2.500",
+            "What",
+            "customers",
+            "were",
+            "charged.",
+        ]
+        assert "3 matches; the next page is --offset 1." in result.stderr
 
-    def test_build_shows_its_issues(self, sales):
-        sales.get_build.return_value = _invalid_build()
+    def test_json_is_the_answer(self, sales):
+        sales.search.return_value = self.FOUND
 
-        result = _run("build", "sales", "13")
+        result = _run("--json", "search", "sales", "revenue")
 
         assert result.exit_code == 0, result.output
-        sales.get_build.assert_called_once_with(13)
-        assert "models/semantic.yml:12:5" in result.output
+        sales.search.assert_called_once_with("revenue", limit=10, offset=0, types=None)
+        assert json.loads(result.output) == self.FOUND
+
+    @pytest.mark.parametrize(
+        "flags", [["--limit", "0"], ["--limit", "101"], ["--offset", "-1"]]
+    )
+    def test_paging_out_of_range_is_a_usage_error(self, sales, flags):
+        result = _run("search", "sales", "revenue", *flags)
+
+        assert result.exit_code == 2
+        sales.search.assert_not_called()
+
+
+class TestObjects:
+    def test_prints_the_definitions_and_warns_about_unknown_ids(self, sales):
+        objects = {"dataset:orders": {"name": "orders"}, "dataset:nope": None}
+        sales.get_objects.return_value = objects
+
+        result = _run("objects", "sales", "dataset:orders", "dataset:nope")
+
+        assert result.exit_code == 0, result.output
+        sales.get_objects.assert_called_once_with(["dataset:orders", "dataset:nope"])
+        assert json.loads(result.stdout) == objects
+        assert "no object dataset:nope" in result.stderr
+
+    def test_needs_an_id(self, sales):
+        result = _run("objects", "sales")
+
+        assert result.exit_code == 2
+        sales.get_objects.assert_not_called()
 
 
 class TestProjectSettings:
@@ -617,9 +845,7 @@ class TestProjectSettings:
         result = _run("update", "sales", "--mode", "pinned")
 
         assert result.exit_code == 0, result.output
-        sales.update.assert_called_once_with(
-            root_path=None, format=None, deployment_mode="PINNED"
-        )
+        sales.update.assert_called_once_with(root_path=None, deployment_mode="PINNED")
 
     def test_show_reports_why_nothing_is_served(self, sales):
         sales.serving.side_effect = SemanticLayerException(
@@ -654,43 +880,139 @@ class TestProjectSettings:
         assert "tagged lacks" not in result.output
 
 
-class TestExplainAndTest:
-    def test_explain_prints_the_sql_without_running_the_query(self, sales):
+class TestTest:
+    @pytest.fixture
+    def defined(self, sales):
+        sales.list_metrics.return_value = [
+            _metric("orders", "revenue"),
+            _metric("sales", "unpaid"),
+            _metric("orders", "order_count"),
+        ]
+        sales.list_saved_queries.return_value = [{"name": "revenue_by_country"}]
+        sales.query.return_value = [{"x": 1}]
         sales.sql.return_value = "SELECT 1"
+        return sales
 
-        result = _run("query", "sales", "--metrics", "revenue", "--explain")
-
-        assert result.exit_code == 0, result.output
-        assert result.output.strip() == "SELECT 1"
-        sales.query.assert_not_called()
-
-    def test_test_compiles_waits_for_the_new_build_and_runs_every_metric(
-        self, sales, mocker
+    def test_compiles_waits_runs_each_tables_metrics_together_and_compiles_saved_queries(
+        self, defined, mocker
     ):
         mocker.patch("hopsworks.cli.commands.semantic.time.sleep")
-        sales.compile.return_value = SemanticBuild(id=12, status="VALID")
-        sales.serving.return_value = mock.MagicMock(build_id=12)
-        sales.list_metrics.return_value = [
-            SemanticMetric(name="revenue", type="SIMPLE"),
-            SemanticMetric(name="bookings", type="SIMPLE"),
-        ]
-        sales.query.return_value = [{"revenue": 1.0}]
+        defined.compile.return_value = SemanticBuild(id=12, status="VALID")
+        defined.serving.return_value = mock.MagicMock(build_id=12)
 
         result = _run("test", "sales")
 
         assert result.exit_code == 0, result.output
-        sales.compile.assert_called_once_with(wait=True)
-        # Both in one query, which reads their feature groups once.
-        assert [c.args[0] for c in sales.query.call_args_list] == [
-            ["revenue", "bookings"]
+        defined.compile.assert_called_once_with(wait=True)
+        assert [c.args[0] for c in defined.query.call_args_list] == [
+            "SELECT AGG(revenue), AGG(order_count) FROM orders",
+            "SELECT AGG(unpaid) FROM sales",
         ]
         assert all(
-            call.kwargs["read_cache"] is False for call in sales.query.call_args_list
+            c.kwargs == {"cache": False, "dataframe_type": "python"}
+            for c in defined.query.call_args_list
         )
-        assert "2 of 2 metrics ran" in result.output
+        defined.sql.assert_called_once_with(saved_query="revenue_by_country")
+        assert "3 of 3 metrics ran, 1 of 1 saved queries compiled" in result.output
 
-    def test_test_exits_one_when_there_is_no_metric_to_run(self, sales):
+    def test_results_follow_the_definition_order(self, defined):
+        result = _run("--json", "test", "sales", "--no-compile")
+
+        assert result.exit_code == 0, result.output
+        defined.compile.assert_not_called()
+        assert json.loads(result.output) == [
+            {"name": "orders.revenue", "kind": "metric", "status": "PASS"},
+            {"name": "sales.unpaid", "kind": "metric", "status": "PASS"},
+            {"name": "orders.order_count", "kind": "metric", "status": "PASS"},
+            {"name": "revenue_by_country", "kind": "saved_query", "status": "PASS"},
+        ]
+
+    def test_a_failed_statement_runs_its_metrics_one_by_one(self, defined):
+        def answer(statement, **_):
+            if "order_count" in statement:
+                raise SemanticLayerException(
+                    "failed", error_msg="the query failed on Trino"
+                )
+            return [{"x": 1}]
+
+        defined.query.side_effect = answer
+        defined.sql.side_effect = SemanticLayerException(
+            "failed", error_msg="unknown saved query"
+        )
+
+        result = _run("--json", "test", "sales", "--no-compile")
+
+        assert result.exit_code == 1
+        assert [c.args[0] for c in defined.query.call_args_list] == [
+            "SELECT AGG(revenue), AGG(order_count) FROM orders",
+            "SELECT AGG(revenue) FROM orders",
+            "SELECT AGG(order_count) FROM orders",
+            "SELECT AGG(unpaid) FROM sales",
+        ]
+        outcome = {
+            r["name"]: (r["status"], r.get("error")) for r in json.loads(result.output)
+        }
+        assert outcome == {
+            "orders.revenue": ("PASS", None),
+            "orders.order_count": ("FAIL", "the query failed on Trino"),
+            "sales.unpaid": ("PASS", None),
+            "revenue_by_country": ("FAIL", "unknown saved query"),
+        }
+
+    def test_named_metrics_run_alone_without_the_saved_queries(self, defined):
+        result = _run(
+            "test",
+            "sales",
+            "--no-compile",
+            "--metric",
+            "orders.revenue,order.total",
+            "--metric",
+            "orders.revenue",
+        )
+
+        assert result.exit_code == 0, result.output
+        defined.list_saved_queries.assert_not_called()
+        defined.sql.assert_not_called()
+        # A keyword is quoted, so the statement still reads the table.
+        assert [c.args[0] for c in defined.query.call_args_list] == [
+            "SELECT AGG(revenue) FROM orders",
+            'SELECT AGG(total) FROM "order"',
+        ]
+        assert "2 of 2 metrics ran" in result.output
+        assert "saved queries" not in result.output
+
+    def test_a_window_metric_runs_in_the_grouping_it_needs(self, defined):
+        metrics = defined.list_metrics.return_value
+        window = {"table": "orders", "field": "running_revenue"}
+        defined.list_metrics.return_value = [
+            *metrics,
+            {
+                **window,
+                "name": "orders.running_revenue",
+                "group_by": ['"ordered_day"', '"region"'],
+            },
+        ]
+
+        result = _run("test", "sales", "--no-compile")
+
+        assert result.exit_code == 0, result.output
+        assert [c.args[0] for c in defined.query.call_args_list] == [
+            "SELECT AGG(revenue), AGG(order_count) FROM orders",
+            'SELECT "ordered_day", "region", AGG(running_revenue) FROM orders GROUP BY 1, 2 LIMIT 1',
+            "SELECT AGG(unpaid) FROM sales",
+        ]
+        assert "4 of 4 metrics ran" in result.output
+
+    def test_a_metric_that_is_not_table_dot_field_is_a_usage_error(self, defined):
+        result = _run("test", "sales", "--metric", "revenue")
+
+        assert result.exit_code == 2
+        assert "expected <table>.<field>" in result.output
+        defined.compile.assert_not_called()
+
+    def test_exits_one_when_there_is_nothing_to_test(self, sales):
         sales.list_metrics.return_value = []
+        sales.list_saved_queries.return_value = []
 
         result = _run("test", "sales", "--no-compile")
 
@@ -698,35 +1020,7 @@ class TestExplainAndTest:
         assert "nothing to test" in result.output
         sales.query.assert_not_called()
 
-    def test_test_exits_one_when_a_metric_fails_on_the_engine(self, sales):
-        sales.list_metrics.return_value = [
-            SemanticMetric(name="revenue", type="SIMPLE"),
-            SemanticMetric(name="bookings", type="SIMPLE"),
-        ]
-
-        def answer(metrics, **_):
-            if "bookings" in metrics:
-                raise SemanticLayerException(
-                    "failed", error_msg="the query failed on Trino"
-                )
-            return [{"revenue": 1.0}]
-
-        sales.query.side_effect = answer
-
-        result = _run("--json", "test", "sales", "--no-compile")
-
-        assert result.exit_code == 1
-        sales.compile.assert_not_called()
-        statuses = {r["metric"]: r["status"] for r in json.loads(result.output)}
-        assert statuses == {"revenue": "PASS", "bookings": "FAIL"}
-        # The query for both failed, so each ran on its own to name the one that fails.
-        assert [c.args[0] for c in sales.query.call_args_list] == [
-            ["revenue", "bookings"],
-            ["revenue"],
-            ["bookings"],
-        ]
-
-    def test_test_refuses_a_compiled_build_that_is_not_promoted(self, sales):
+    def test_refuses_a_compiled_build_that_is_not_promoted(self, sales):
         sales.compile.return_value = SemanticBuild(id=13, status="VALID")
 
         result = _run("--json", "test", "sales")
@@ -735,7 +1029,7 @@ class TestExplainAndTest:
         sales.query.assert_not_called()
         assert "hops semantic promote sales 13" in result.output
 
-    def test_test_refuses_while_the_gateway_serves_another_build(self, sales, mocker):
+    def test_refuses_while_the_gateway_serves_another_build(self, sales, mocker):
         mocker.patch("hopsworks.cli.commands.semantic.time.sleep")
         mocker.patch("hopsworks.cli.commands.semantic._SERVING_WAIT_SECONDS", 0)
         sales.compile.return_value = SemanticBuild(id=12, status="VALID")
@@ -747,7 +1041,7 @@ class TestExplainAndTest:
         sales.query.assert_not_called()
         assert "still serves build 11, not build 12" in result.output
 
-    def test_test_stops_at_an_invalid_build(self, sales):
+    def test_stops_at_an_invalid_build(self, sales):
         sales.compile.side_effect = SemanticBuildException("sales", _invalid_build())
 
         result = _run("test", "sales")
@@ -757,304 +1051,9 @@ class TestExplainAndTest:
         assert "UNIQUE_NAMES" in result.output
 
 
-class TestSavedQueries:
-    def test_saved_queries_table(self, sales):
-        sales.list_saved_queries.return_value = [
-            SemanticSavedQuery(
-                name="revenue_by_country",
-                label="Revenue by country",
-                metrics=["revenue", "orders"],
-                group_by=["metric_time__month", "customer__country"],
-            ),
-            SemanticSavedQuery(name="all_revenue", metrics=["revenue"]),
-        ]
-
-        result = _run("saved-queries", "sales")
-
-        assert result.exit_code == 0, result.output
-        lines = result.output.splitlines()
-        assert lines[0].split() == ["NAME", "LABEL", "METRICS", "GROUP-BYS"]
-        assert lines[2].split() == [
-            "revenue_by_country",
-            "Revenue",
-            "by",
-            "country",
-            "revenue,orders",
-            "metric_time__month,customer__country",
-        ]
-        assert lines[3].split() == ["all_revenue", "-", "revenue", "-"]
-
-    def test_saved_queries_in_json(self, sales):
-        sales.list_saved_queries.return_value = [
-            SemanticSavedQuery(name="all_revenue", metrics=["revenue"], limit=10)
-        ]
-
-        result = _run("saved-queries", "sales", "--json")
-
-        assert result.exit_code == 0, result.output
-        assert json.loads(result.output)[0] == {
-            "name": "all_revenue",
-            "label": None,
-            "description": None,
-            "metrics": ["revenue"],
-            "group_by": [],
-            "where": [],
-            "order_by": [],
-            "limit": 10,
-            "tags": {},
-        }
-
-    def test_query_runs_a_saved_query_with_its_refinements(self, sales):
-        sales.query.return_value = pd.DataFrame({"revenue": [1.0]})
-
-        result = _run(
-            "query",
-            "sales",
-            "--saved-query",
-            "revenue_by_country",
-            "--group-by",
-            "metric_time__month",
-            "--where",
-            "{{ Dimension('customer__country') }} = 'SE'",
-            "--limit",
-            "5",
-            "-o",
-            "csv",
-        )
-
-        assert result.exit_code == 0, result.output
-        sales.query.assert_called_once_with(
-            saved_query="revenue_by_country",
-            group_by=["metric_time__month"],
-            where=["{{ Dimension('customer__country') }} = 'SE'"],
-            order_by=None,
-            limit=5,
-            time_range=None,
-            dataframe_type="pandas",
-            read_cache=True,
-        )
-        assert result.output.splitlines() == ["revenue", "1.0"]
-
-    def test_an_empty_group_by_asks_for_the_totals_and_an_empty_order_by_drops_the_sort(
-        self, sales
-    ):
-        sales.sql.return_value = "SELECT 1"
-
-        result = _run(
-            "sql",
-            "sales",
-            "--saved-query",
-            "revenue_by_country",
-            "--group-by",
-            "",
-            "--order-by",
-            "",
-        )
-
-        assert result.exit_code == 0, result.output
-        sales.sql.assert_called_once_with(
-            saved_query="revenue_by_country",
-            group_by=[],
-            where=None,
-            order_by=[],
-            limit=None,
-            time_range=None,
-        )
-
-    @pytest.mark.parametrize("command", [["sql"], ["query", "--explain"]])
-    def test_sql_of_a_saved_query(self, sales, command):
-        sales.sql.return_value = "SELECT 1"
-
-        result = _run(*command, "sales", "--saved-query", "revenue_by_country")
-
-        assert result.exit_code == 0, result.output
-        assert result.output.strip() == "SELECT 1"
-        sales.sql.assert_called_once_with(
-            saved_query="revenue_by_country",
-            group_by=None,
-            where=None,
-            order_by=None,
-            limit=None,
-            time_range=None,
-        )
-
-    @pytest.mark.parametrize("command", ["sql", "query", "dashboard"])
-    def test_metrics_and_a_saved_query_do_not_combine(self, sales, command):
-        result = _run(command, "sales", "--metrics", "revenue", "--saved-query", "q")
-
-        assert result.exit_code == 2
-        assert "not both" in result.output
-        sales.sql.assert_not_called()
-        sales.query.assert_not_called()
-        sales.create_dashboard.assert_not_called()
-
-    def test_dashboard_of_a_saved_query(self, sales):
-        sales.create_dashboard.return_value = TestDashboard.DASHBOARD
-
-        result = _run(
-            "dashboard", "sales", "--saved-query", "revenue_by_country", "--title", "R"
-        )
-
-        assert result.exit_code == 0, result.output
-        sales.create_dashboard.assert_called_once_with(
-            saved_query="revenue_by_country", title="R"
-        )
-
-    def test_dashboard_of_a_saved_query_takes_no_group_by(self, sales):
-        result = _run(
-            "dashboard",
-            "sales",
-            "--saved-query",
-            "revenue_by_country",
-            "--group-by",
-            "customer__country",
-        )
-
-        assert result.exit_code == 2
-        assert "names its own group-bys" in result.output
-        sales.create_dashboard.assert_not_called()
-
-
-class TestTimeSpine:
-    @pytest.fixture
-    def spine(self, sl):
-        fg = mock.MagicMock(name="FeatureGroup")
-        fg.name = "time_spine_day"
-        fg.version = 1
-        features = []
-        for column in ("date_day", "fiscal_quarter"):
-            feature = mock.MagicMock()
-            feature.name = column
-            features.append(feature)
-        fg.features = features
-        sl.create_time_spine.return_value = fg
-        return fg
-
-    def test_create_passes_the_range_grain_and_custom_granularities(self, sl, spine):
-        result = _run(
-            "time-spine",
-            "create",
-            "--start",
-            "2020-01-01",
-            "--end",
-            "2030-12-31",
-            "--custom",
-            "fiscal_quarter=Q-JAN",
-            "--custom",
-            "fiscal_year = Y-JAN",
-        )
-
-        assert result.exit_code == 0, result.output
-        sl.create_time_spine.assert_called_once_with(
-            "2020-01-01",
-            "2030-12-31",
-            granularity="day",
-            custom_granularities={"fiscal_quarter": "Q-JAN", "fiscal_year": "Y-JAN"},
-        )
-        assert "feature group time_spine_day version 1" in result.output
-        assert "date_day, fiscal_quarter" in result.output
-
-    def test_create_in_json(self, sl, spine):
-        result = _run(
-            "--json",
-            "time-spine",
-            "create",
-            "--start",
-            "2020-01-01",
-            "--end",
-            "2020-12-31",
-            "--grain",
-            "week",
-        )
-
-        assert result.exit_code == 0, result.output
-        assert sl.create_time_spine.call_args.kwargs == {
-            "granularity": "week",
-            "custom_granularities": None,
-        }
-        assert json.loads(result.output) == {
-            "feature_group": "time_spine_day",
-            "version": 1,
-            "granularity": "week",
-            "start": "2020-01-01",
-            "end": "2020-12-31",
-            "columns": ["date_day", "fiscal_quarter"],
-        }
-
-    @pytest.mark.parametrize(
-        ("flags", "message"),
-        [
-            (["--custom", "fiscal_quarter"], "expected NAME=FREQ"),
-            (["--grain", "fortnight"], "'fortnight' is not one of"),
-        ],
-    )
-    def test_bad_flags_exit_two(self, sl, flags, message):
-        result = _run(
-            "time-spine",
-            "create",
-            "--start",
-            "2020-01-01",
-            "--end",
-            "2020-12-31",
-            *flags,
-        )
-
-        assert result.exit_code == 2
-        assert message in result.output
-        sl.create_time_spine.assert_not_called()
-
-    def test_a_refused_range_prints_one_line(self, sl):
-        sl.create_time_spine.side_effect = ValueError(
-            "The end of the time spine, 2020-01-01, is before its start, 2020-12-31."
-        )
-
-        result = _run(
-            "time-spine", "create", "--start", "2020-12-31", "--end", "2020-01-01"
-        )
-
-        assert result.exit_code == 1
-        assert "is before its start" in result.output
-        assert "Traceback" not in result.output
-
-
-class TestTestGroupsByMetricTimeWhenRequired:
-    def test_a_metric_that_requires_metric_time_runs_grouped_by_it(self, sales):
-        sales.list_metrics.return_value = [
-            SemanticMetric(name="revenue", type="SIMPLE"),
-            SemanticMetric(
-                name="revenue_mtd", type="CUMULATIVE", requires_metric_time=True
-            ),
-        ]
-        sales.query.return_value = [{"x": 1}]
-
-        result = _run("test", "sales", "--no-compile")
-
-        assert result.exit_code == 0, result.output
-        assert [
-            (c.args[0], c.kwargs["group_by"]) for c in sales.query.call_args_list
-        ] == [(["revenue"], None), (["revenue_mtd"], ["metric_time"])]
-        assert all(c.kwargs["limit"] == 1 for c in sales.query.call_args_list)
-
-    def test_the_named_metrics_are_looked_up_too(self, sales):
-        sales.list_metrics.return_value = [
-            SemanticMetric(
-                name="revenue_mtd", type="CUMULATIVE", requires_metric_time=True
-            ),
-        ]
-        sales.query.return_value = []
-
-        result = _run("test", "sales", "--no-compile", "--metrics", "revenue_mtd,nope")
-
-        assert result.exit_code == 0, result.output
-        # The metrics that need no time first, then those grouped by it.
-        assert [
-            (c.args[0], c.kwargs["group_by"]) for c in sales.query.call_args_list
-        ] == [(["nope"], None), (["revenue_mtd"], ["metric_time"])]
-
-
 class TestHistory:
     @staticmethod
-    def _frame():
+    def _frame(request):
         frame = pd.DataFrame(
             [
                 {
@@ -1063,18 +1062,14 @@ class TestHistory:
                     "surface": "FLIGHT",
                     "build_id": 12,
                     "status": "FAILED",
-                    "error": "unknown metric 'nope'\nmore",
+                    "error": "unknown field 'nope'\nmore",
                     "rows": None,
                     "started_at": "2026-11-08T10:00:00.123Z",
                     "finished_at": "2026-11-08T10:00:00.200Z",
                     "duration_ms": 77,
                     "cache": "bypass",
-                    "served_from": None,
                     "trino_query_id": None,
-                    "request": {
-                        "metrics": ["nope"],
-                        "groupBy": [{"name": "metric_time", "grain": "month"}],
-                    },
+                    "request": request,
                     "sql": None,
                 }
             ]
@@ -1086,7 +1081,9 @@ class TestHistory:
         return frame
 
     def test_history_passes_its_filters_and_prints_a_line_per_query(self, sales):
-        sales.query_history.return_value = self._frame()
+        sales.query_history.return_value = self._frame(
+            {"sql": "SELECT AGG(nope)\n  FROM orders"}
+        )
 
         result = _run(
             "history",
@@ -1113,16 +1110,17 @@ class TestHistory:
             "77",
             "-",
             "bypass",
-            "nope",
-            "by",
-            "metric_time__month",
+            "SELECT",
+            "AGG(nope)",
+            "FROM",
+            "orders",
             "unknown",
-            "metric",
+            "field",
             "'nope'",
         ]
 
     def test_history_in_json(self, sales):
-        sales.query_history.return_value = self._frame()
+        sales.query_history.return_value = self._frame({"savedQuery": "q"})
 
         result = _run("--json", "history", "sales")
 
@@ -1132,21 +1130,22 @@ class TestHistory:
         assert record["started_at"] == "2026-11-08T10:00:00.123000+00:00"
         assert record["rows"] is None
         assert record["build_id"] == 12
-        assert record["request"]["metrics"] == ["nope"]
+        assert record["request"] == {"savedQuery": "q"}
 
 
 class TestExports:
     EXPORT = SemanticExport(
-        name="revenue_daily",
+        name="revenue_by_country",
         saved_query="revenue_by_country",
-        export_as="TABLE",
-        feature_group="revenue_daily",
+        feature_group="revenue_by_country",
         feature_group_id=501,
         version=1,
+        primary_key=["country"],
         schedule=None,
         lookback="7 days",
+        event_time="day",
         enabled=True,
-        job_name="semantic_export_sales_revenue_daily",
+        job_name="semantic_export_sales_revenue_by_country",
         last_status="SUCCEEDED",
         last_run="2026-11-07T02:00:05Z",
         last_rows=123,
@@ -1162,9 +1161,9 @@ class TestExports:
         lines = result.output.splitlines()
         assert lines[0].split()[:3] == ["NAME", "SAVED", "QUERY"]
         assert lines[2].split() == [
-            "revenue_daily",
             "revenue_by_country",
-            "revenue_daily",
+            "revenue_by_country",
+            "revenue_by_country",
             "v1",
             "on",
             "demand",
@@ -1191,21 +1190,23 @@ class TestExports:
     def test_run_starts_the_job_without_waiting(self, sales):
         sales.run_export.return_value = mock.Mock(id=77, state="INITIALIZING")
 
-        result = _run("export", "run", "sales", "revenue_daily")
+        result = _run("export", "run", "sales", "revenue_by_country")
 
         assert result.exit_code == 0, result.output
-        sales.run_export.assert_called_once_with("revenue_daily", wait=False)
+        sales.run_export.assert_called_once_with("revenue_by_country", wait=False)
         sales.exports.assert_not_called()
-        assert "Started export revenue_daily (execution #77)" in result.output
+        assert "Started export revenue_by_country (execution #77)" in result.output
 
     def test_run_with_wait_prints_the_outcome(self, sales):
         sales.run_export.return_value = mock.Mock(id=77, state="FINISHED")
         sales.exports.return_value = [self.EXPORT]
 
-        result = _run("--json", "export", "run", "sales", "revenue_daily", "--wait")
+        result = _run(
+            "--json", "export", "run", "sales", "revenue_by_country", "--wait"
+        )
 
         assert result.exit_code == 0, result.output
-        sales.run_export.assert_called_once_with("revenue_daily", wait=True)
+        sales.run_export.assert_called_once_with("revenue_by_country", wait=True)
         assert json.loads(result.output) == {
             "execution_id": 77,
             "state": "FINISHED",
@@ -1215,7 +1216,7 @@ class TestExports:
     def test_a_failed_run_names_the_list_command(self, sales):
         sales.run_export.side_effect = JobExecutionException("The Hopsworks Job failed")
 
-        result = _run("export", "run", "sales", "revenue_daily", "--wait")
+        result = _run("export", "run", "sales", "revenue_by_country", "--wait")
 
         assert result.exit_code == 1
         assert "hops semantic export list sales" in result.output
@@ -1224,35 +1225,46 @@ class TestExports:
 
 class TestConnect:
     INFO = {
-        "environment_id": 7,
-        "graphql_url": "https://hopsworks.example.com/semantic-layer/api/graphql",
-        "adbc_url": "grpc+tls://flight.example.com:18446",
-        "jdbc_url": "jdbc:arrow-flight-sql://flight.example.com:18446?environmentId=7",
+        "semantic_project_id": 7,
+        "catalog": "semantic_layer",
+        "schema": "sales",
+        "rest_url": "https://hopsworks.example.com/semantic-layer/v2/projects/7",
         "flight_host": "flight.example.com",
         "flight_port": 18446,
-        "env": {
-            "DBT_SL_GRAPHQL_URL_FORMAT": "https://{server_host}/semantic-layer/api/graphql",
-            "SSL_CERT_FILE": "/tmp/ca dir/ca.pem",
-        },
+        "jdbc_url": "jdbc:arrow-flight-sql://flight.example.com:18446?environmentid=7",
+        "adbc_uri": "grpc+tls://flight.example.com:18446",
         "ca_path": "/tmp/ca dir/ca.pem",
     }
 
-    def test_stdout_is_only_export_lines(self, sales, monkeypatch):
-        monkeypatch.setattr(output, "WINDOWS", False)
+    def test_prints_each_field(self, sales):
         sales.connection_info.return_value = self.INFO
 
         result = _run("connect", "sales", "--ca-path", "/tmp/ca dir/ca.pem")
 
         assert result.exit_code == 0, result.output
         sales.connection_info.assert_called_once_with(ca_path="/tmp/ca dir/ca.pem")
-        assert result.stdout.splitlines() == [
-            "export DBT_SL_GRAPHQL_URL_FORMAT='https://{server_host}/semantic-layer/api/graphql'",
-            "export SSL_CERT_FILE='/tmp/ca dir/ca.pem'",
+        rows = [
+            line.rstrip().split(maxsplit=2) for line in result.stdout.splitlines()[2:]
         ]
-        assert "Environment id: 7" in result.stderr
-        assert "GraphQL (metadata, compileSql): https://hopsworks" in result.stderr
-        assert "ADBC (queries): grpc+tls://flight.example.com:18446" in result.stderr
-        assert "CA certificate: /tmp/ca dir/ca.pem" in result.stderr
+        assert rows == [
+            ["catalog", "semantic_layer"],
+            ["schema", "sales"],
+            ["flight", "host", "flight.example.com"],
+            ["flight", "port", "18446"],
+            ["jdbc", "url", self.INFO["jdbc_url"]],
+            ["adbc", "uri", "grpc+tls://flight.example.com:18446"],
+            ["rest", "url", self.INFO["rest_url"]],
+            ["ca", "path", "/tmp/ca dir/ca.pem"],
+        ]
+
+    def test_without_a_private_ca_the_path_is_a_dash(self, sales):
+        sales.connection_info.return_value = {**self.INFO, "ca_path": None}
+
+        result = _run("connect", "sales")
+
+        assert result.exit_code == 0, result.output
+        sales.connection_info.assert_called_once_with(ca_path=None)
+        assert result.stdout.splitlines()[-1].split() == ["ca", "path", "-"]
 
     def test_json_is_the_connection_info(self, sales):
         sales.connection_info.return_value = self.INFO
@@ -1261,30 +1273,7 @@ class TestConnect:
 
         assert json.loads(result.output) == self.INFO
 
+    def test_shell_is_not_an_option(self, sales):
+        result = _run("connect", "sales", "--shell", "posix")
 
-class TestTestRunsTheMetricsTogether:
-    def test_the_metrics_of_each_kind_share_one_query(self, sales):
-        sales.list_metrics.return_value = [
-            SemanticMetric(name="revenue", type="SIMPLE"),
-            SemanticMetric(name="mtd", type="CUMULATIVE", requires_metric_time=True),
-            SemanticMetric(name="orders", type="SIMPLE"),
-            SemanticMetric(name="yoy", type="DERIVED", requires_metric_time=True),
-        ]
-        sales.query.return_value = [{"x": 1}]
-
-        result = _run("--json", "test", "sales", "--no-compile")
-
-        assert result.exit_code == 0, result.output
-        assert [
-            (c.args[0], c.kwargs["group_by"]) for c in sales.query.call_args_list
-        ] == [
-            (["revenue", "orders"], None),
-            (["mtd", "yoy"], ["metric_time"]),
-        ]
-        # Reported in the order the metrics are defined.
-        assert [(r["metric"], r["status"]) for r in json.loads(result.output)] == [
-            ("revenue", "PASS"),
-            ("mtd", "PASS"),
-            ("orders", "PASS"),
-            ("yoy", "PASS"),
-        ]
+        assert result.exit_code == 2

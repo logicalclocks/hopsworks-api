@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import copy
 import datetime
 import json
 import logging
@@ -34,11 +35,8 @@ from hopsworks_common.client.exceptions import (
     SemanticLayerException,
 )
 from hopsworks_common.core import semantic_layer_api
-from hopsworks_common.core.semantic_layer_api import (
-    SemanticLayerApi,
-    _time_spine_frame,
-)
-from hopsworks_common.semantic_layer import SemanticExport, SemanticSavedQuery
+from hopsworks_common.core.semantic_layer_api import SemanticLayerApi
+from hopsworks_common.semantic_layer import SemanticExport
 from hopsworks_common.tag import Tag
 
 
@@ -46,9 +44,8 @@ SP_JSON = {
     "id": 7,
     "projectId": 119,
     "name": "sales",
-    "rootPath": "/Projects/demo/Jupyter/repo/dbt",
+    "rootPath": "/Projects/demo/Jupyter/repo/semantic",
     "gitRepositoryId": 3,
-    "format": "DBT",
     "deploymentMode": "FOLLOW",
     "currentBuildId": 12,
     "latestBuild": {"id": 12, "semanticProjectId": 7, "status": "VALID"},
@@ -258,14 +255,13 @@ class TestControlPlane:
     def test_create_sends_an_absolute_root_path(self, http):
         http._send_request.return_value = SP_JSON
 
-        SemanticLayerApi().create_project("sales", "Jupyter/repo/dbt", format="dbt")
+        SemanticLayerApi().create_project("sales", "Jupyter/repo/semantic")
 
         call = http._send_request.call_args
         assert call.args == ("POST", ["project", 119, "semantic", "projects"])
         assert json.loads(call.kwargs["data"]) == {
             "name": "sales",
-            "rootPath": "/Projects/demo/Jupyter/repo/dbt",
-            "format": "DBT",
+            "rootPath": "/Projects/demo/Jupyter/repo/semantic",
             "deploymentMode": "FOLLOW",
         }
 
@@ -274,7 +270,7 @@ class TestControlPlane:
 
         SemanticLayerApi().create_project(
             "sales",
-            "Jupyter/repo/dbt",
+            "Jupyter/repo/semantic",
             tags={"ownership": {"owner": "finance"}, "domain": "sales", "tier": 1},
         )
 
@@ -289,16 +285,16 @@ class TestControlPlane:
     def test_create_without_tags_sends_none(self, http):
         http._send_request.return_value = SP_JSON
 
-        SemanticLayerApi().create_project("sales", "Jupyter/repo/dbt", tags={})
+        SemanticLayerApi().create_project("sales", "Jupyter/repo/semantic", tags={})
 
         assert "tags" not in json.loads(http._send_request.call_args.kwargs["data"])
 
     @pytest.mark.parametrize(
         "root_path",
         [
-            "/hopsfs/Jupyter/repo/dbt",
-            "/Projects/demo/Jupyter/repo/dbt",
-            "Jupyter/repo/dbt/",
+            "/hopsfs/Jupyter/repo/semantic",
+            "/Projects/demo/Jupyter/repo/semantic",
+            "Jupyter/repo/semantic/",
         ],
     )
     def test_create_accepts_terminal_and_absolute_paths(self, http, root_path):
@@ -309,7 +305,7 @@ class TestControlPlane:
         )
 
         body = json.loads(http._send_request.call_args.kwargs["data"])
-        assert body["rootPath"] == "/Projects/demo/Jupyter/repo/dbt"
+        assert body["rootPath"] == "/Projects/demo/Jupyter/repo/semantic"
         assert body["gitRepositoryId"] == 3
         assert body["deploymentMode"] == "PINNED"
 
@@ -389,6 +385,14 @@ class TestControlPlane:
         with pytest.raises(ValueError):
             sales.update()
 
+    def test_a_format_the_backend_still_sends_is_not_kept(self, http):
+        http._send_request.return_value = {"items": [{**SP_JSON, "format": "DBT"}]}
+
+        sales = SemanticLayerApi().get_project("sales")
+
+        assert "format" not in sales.to_dict()
+        assert not hasattr(sales, "format")
+
     def test_validate_posts_no_files_and_reads_the_status_and_issues(self, http, sales):
         http._send_request.return_value = {
             "revision": None,
@@ -428,7 +432,7 @@ class TestControlPlane:
                 }
             ],
         }
-        files = {"models/draft.yml": "metrics: []\n", "models/old.yml": None}
+        files = {"models/draft.yml": "knowledge: {}\n", "models/old.yml": None}
 
         checked = sales.validate(files)
 
@@ -482,13 +486,17 @@ def _refusal(status, code, error_msg, usr_msg):
 
 class TestDefinitionFiles:
     FILES = ["project", 119, "semantic", "projects", 7, "files"]
-    SAVED = {"path": "models/metrics.yml", "size": 12, "etag": "new"}
+    SAVED = {"path": "models/orders.yml", "size": 14, "etag": "new"}
 
     def test_list_files_reads_each_path_size_and_etag(self, http, sales):
         http._send_request.return_value = {
             "files": [
-                {"path": "dbt_project.yml", "size": 30, "etag": "aa"},
-                {"path": "models/metrics.yml", "size": 12, "etag": "bb"},
+                {
+                    "path": "models/saved/revenue_by_country.sql",
+                    "size": 30,
+                    "etag": "aa",
+                },
+                {"path": "models/orders.yml", "size": 14, "etag": "bb"},
             ],
             "readOnly": False,
             "readOnlyReason": None,
@@ -498,8 +506,8 @@ class TestDefinitionFiles:
 
         assert http._send_request.call_args.args == ("GET", self.FILES)
         assert [(f.path, f.size, f.etag, f.content) for f in files] == [
-            ("dbt_project.yml", 30, "aa", None),
-            ("models/metrics.yml", 12, "bb", None),
+            ("models/saved/revenue_by_country.sql", 30, "aa", None),
+            ("models/orders.yml", 14, "bb", None),
         ]
 
     def test_a_root_path_without_files_lists_none(self, http, sales):
@@ -509,21 +517,23 @@ class TestDefinitionFiles:
 
     @pytest.mark.parametrize("etag", ['"bb"', 'W/"bb"'])
     def test_read_file_returns_the_text_and_the_opaque_etag(self, http, sales, etag):
-        text = "metrics:\n  - name: omsättning\n"
+        text = (
+            "knowledge:\n  datasets:\n    - name: orders\n      label: Beställningar\n"
+        )
         http._send_request.return_value = _response(
             content=text.encode(),
             content_type="text/plain;charset=utf-8",
             headers={"ETag": etag},
         )
 
-        file = sales.read_file("models/metrics.yml")
+        file = sales.read_file("models/orders.yml")
 
         call = http._send_request.call_args
         # One segment per directory: an encoded slash would name another file.
-        assert call.args == ("GET", [*self.FILES, "models", "metrics.yml"])
+        assert call.args == ("GET", [*self.FILES, "models", "orders.yml"])
         assert call.kwargs == {"stream": True}
         assert (file.path, file.etag, file.content) == (
-            "models/metrics.yml",
+            "models/orders.yml",
             "bb",
             text,
         )
@@ -532,21 +542,40 @@ class TestDefinitionFiles:
     def test_a_save_without_an_etag_creates_only_if_absent(self, http, sales):
         http._send_request.return_value = self.SAVED
 
-        file = sales.save_file("models/metrics.yml", "metrics: []\n")
+        file = sales.save_file("models/orders.yml", "knowledge: {}\n")
 
         call = http._send_request.call_args
-        assert call.args == ("PUT", [*self.FILES, "models", "metrics.yml"])
+        assert call.args == ("PUT", [*self.FILES, "models", "orders.yml"])
         assert call.kwargs["headers"] == {
             "content-type": "application/yaml",
             "If-None-Match": "*",
         }
-        assert call.kwargs["data"] == b"metrics: []\n"
+        assert call.kwargs["data"] == b"knowledge: {}\n"
         assert (file.path, file.size, file.etag, file.content) == (
-            "models/metrics.yml",
-            12,
+            "models/orders.yml",
+            14,
             "new",
-            "metrics: []\n",
+            "knowledge: {}\n",
         )
+
+    @pytest.mark.parametrize(
+        ("path", "content_type"),
+        [
+            ("models/orders.yml", "application/yaml"),
+            ("models/orders.YAML", "application/yaml"),
+            ("models/saved/revenue_by_country.sql", "text/plain"),
+            ("pages/revenue.md", "text/plain"),
+        ],
+    )
+    def test_a_save_names_the_content_type_of_its_kind_of_file(
+        self, http, sales, path, content_type
+    ):
+        http._send_request.return_value = {"path": path, "size": 1, "etag": "new"}
+
+        sales.save_file(path, "x")
+
+        headers = http._send_request.call_args.kwargs["headers"]
+        assert headers["content-type"] == content_type
 
     @pytest.mark.parametrize(
         ("etag", "header"),
@@ -557,7 +586,7 @@ class TestDefinitionFiles:
     ):
         http._send_request.return_value = self.SAVED
 
-        sales.save_file("models/metrics.yml", "metrics: []\n", etag=etag)
+        sales.save_file("models/orders.yml", "knowledge: {}\n", etag=etag)
 
         headers = http._send_request.call_args.kwargs["headers"]
         assert headers["If-Match"] == header
@@ -566,29 +595,29 @@ class TestDefinitionFiles:
     def test_delete_file_names_the_version(self, http, sales):
         http._send_request.return_value = None
 
-        assert sales.delete_file("models/metrics.yml", "bb") is None
+        assert sales.delete_file("models/orders.yml", "bb") is None
 
         call = http._send_request.call_args
-        assert call.args == ("DELETE", [*self.FILES, "models", "metrics.yml"])
+        assert call.args == ("DELETE", [*self.FILES, "models", "orders.yml"])
         assert call.kwargs == {"headers": {"If-Match": '"bb"'}}
 
     @pytest.mark.parametrize(
         ("change", "done", "usr_msg"),
         [
             (
-                lambda sp: sp.save_file("models/metrics.yml", "a: 1\n", etag="old"),
+                lambda sp: sp.save_file("models/orders.yml", "a: 1\n", etag="old"),
                 "saved",
-                "models/metrics.yml changed since it was read; reload it.",
+                "models/orders.yml changed since it was read; reload it.",
             ),
             (
-                lambda sp: sp.save_file("models/metrics.yml", "a: 1\n"),
+                lambda sp: sp.save_file("models/orders.yml", "a: 1\n"),
                 "saved",
-                "models/metrics.yml exists already; reload it.",
+                "models/orders.yml exists already; reload it.",
             ),
             (
-                lambda sp: sp.delete_file("models/metrics.yml", "old"),
+                lambda sp: sp.delete_file("models/orders.yml", "old"),
                 "deleted",
-                "models/metrics.yml does not exist any more.",
+                "models/orders.yml does not exist any more.",
             ),
         ],
         ids=["changed", "exists", "gone"],
@@ -610,7 +639,7 @@ class TestDefinitionFiles:
         assert err.value.error_code == 600061
         assert err.value.usr_msg == usr_msg
         assert str(err.value).startswith(
-            f"File 'models/metrics.yml' of semantic project 'sales' was not {done}: "
+            f"File 'models/orders.yml' of semantic project 'sales' was not {done}: "
             f"{usr_msg}"
         )
         assert "Read it again" in str(err.value)
@@ -630,7 +659,7 @@ class TestDefinitionFiles:
         http._send_request.side_effect = _refusal(status, code, error_msg, "Why.")
 
         with pytest.raises(SemanticLayerException) as err:
-            sales.save_file("models/metrics.yml", "a: 1\n")
+            sales.save_file("models/orders.yml", "a: 1\n")
 
         assert (err.value.status_code, err.value.error_code) == (status, code)
         assert f"HTTP {status}, {code}" in str(err.value)
@@ -664,7 +693,13 @@ class TestFilePaths:
 
     @pytest.mark.parametrize(
         "path",
-        ["models/metrics.yml", "dbt_project.yaml", "models/ünits sold.YML"],
+        [
+            "models/orders.yml",
+            "shop.yaml",
+            "models/ünits sold.YML",
+            "models/saved/revenue_by_country.sql",
+            "pages/revenue.md",
+        ],
     )
     def test_a_valid_path_is_one_segment_per_component(self, sales, sent, path):
         sales.read_file(path)
@@ -678,20 +713,20 @@ class TestFilePaths:
         "path",
         [
             "",
-            "/models/metrics.yml",
-            "models/metrics.yml/",
+            "/models/orders.yml",
+            "models/orders.yml/",
             "models//metrics.yml",
-            "./metrics.yml",
-            "models/../dbt_project.yml",
-            "../other/metrics.yml",
+            "./orders.yml",
+            "models/../shop.yml",
+            "../other/orders.yml",
             "models/..",
             "models;draft/metrics.yml",
-            "models/metrics.yml;v=1",
-            "models\\metrics.yml",
-            "models/%2e%2e/metrics.yml",
-            "s3://bucket/metrics.yml",
+            "models/orders.yml;v=1",
+            "models\\orders.yml",
+            "models/%2e%2e/orders.yml",
+            "s3://bucket/orders.yml",
             "models/metr\nics.yml",
-            "models/metrics.json",
+            "models/orders.json",
             "models",
         ],
     )
@@ -712,21 +747,29 @@ class TestFilePaths:
 
 
 class TestArtifact:
+    # A build document as the compiler writes it (hopsworks-semantic-compiler, build.document).
     ARTIFACT = {
-        "formatVersion": 2,
-        "format": "DBT",
-        "files": [{"path": "models/metrics.yml", "content": "metrics: []\n"}],
+        "formatVersion": 3,
+        "compiler": {"package": "metricflow-sql", "version": "0.7.0"},
+        "fragments": {"models/orders.yml": "datasets:\n  - name: orders\n"},
         "relations": {
             "orders": {
                 "catalog": "delta",
                 "schema": "demo_featurestore",
                 "table": "orders_1",
-                "columns": {"order_id": "bigint"},
+                "columns": {"order_id": "bigint", "paid": "decimal(10,2)"},
                 "featureGroupId": 11,
-                "eventTime": "order_ts",
+                "sourceColumns": {"paid": "Paid Amount"},
             }
         },
-        "timeSpines": {},
+        "queries": [
+            {
+                "name": "revenue_by_country",
+                "sql": "SELECT customer.country, AGG(revenue) FROM orders GROUP BY 1",
+                "file": "models/saved/revenue_by_country.sql",
+                "columns": ["country", "revenue"],
+            }
+        ],
         "issues": [],
     }
 
@@ -744,6 +787,7 @@ class TestArtifact:
             ("GET", ["project", 119, "semantic", "projects", 7]),
             ("GET", ["semantic", "builds", 13, "artifact"]),
         ]
+        assert artifact == self.ARTIFACT
         assert artifact["relations"]["orders"]["featureGroupId"] == 11
         assert sales.current_build_id == 13
 
@@ -772,6 +816,29 @@ class TestArtifact:
 
         assert http._send_request.call_count == 1
         assert http._send_request.call_args.args[1][-1] == 41
+
+    @pytest.mark.parametrize(
+        "artifact",
+        [
+            {"formatVersion": 2, "format": "DBT", "files": [], "relations": {}},
+            {"formatVersion": 3, "fragments": {}, "queries": [], "issues": []},
+            {"formatVersion": 3, "fragments": {}, "relations": None},
+            None,
+        ],
+        ids=["an earlier format", "no relations", "null relations", "no document"],
+    )
+    def test_an_artifact_that_is_not_a_version_3_document_is_refused(
+        self, http, sales, artifact
+    ):
+        http._send_request.side_effect = [
+            {"id": 9, "semanticProjectId": 7, "status": "VALID"},
+            artifact,
+        ]
+
+        with pytest.raises(
+            SemanticLayerException, match="Compile the semantic project"
+        ):
+            sales.get_artifact(9)
 
     def test_a_project_without_a_valid_build_has_no_artifact(self, http, sales):
         http._send_request.return_value = {**SP_JSON, "currentBuildId": None}
@@ -978,28 +1045,67 @@ class TestCompile:
         assert sales.compile().status == "VALID"
 
 
+CATALOG_JSON = {
+    "buildId": 12,
+    "stale": False,
+    "tables": [
+        {
+            "name": "orders",
+            "type": "dataset",
+            "label": "Orders",
+            "fields": [
+                {"name": "order_id", "kind": "column", "datatype": "bigint"},
+                {
+                    "name": "revenue",
+                    "kind": "metric",
+                    "label": "Revenue",
+                    "datatype": "double",
+                    "expr": "SUM(amount)",
+                    "tags": {"domain": "sales", "ownership": {"team": "finance"}},
+                },
+                {
+                    "name": "order_count",
+                    "kind": "metric",
+                    "datatype": "bigint",
+                    "expr": "COUNT(*)",
+                    "tags": {"domain": "sales"},
+                },
+                {"name": "customer", "kind": "relationship", "target": "customers"},
+            ],
+        }
+    ],
+}
+STATEMENT = (
+    "SELECT customer.country AS country, AGG(revenue) AS revenue FROM orders GROUP BY 1"
+)
+REVENUE = "SELECT AGG(revenue) AS revenue FROM orders"
+MONTHLY = (
+    "SELECT DATE_TRUNC('month', ordered_at) AS month, AGG(revenue) AS revenue "
+    "FROM orders GROUP BY 1"
+)
+
+
 class TestGateway:
     def test_external_clients_use_the_hopsworks_host_and_credential(self, http, sales):
-        http._session.request.return_value = _response(
-            body={"metrics": [{"name": "revenue", "type": "SIMPLE", "agg": "SUM"}]}
-        )
+        http._session.request.return_value = _response(body=CATALOG_JSON)
 
-        metrics = sales.list_metrics()
+        catalog = sales.catalog()
 
         method, url, kwargs = _gateway_call(http)
         assert method == "GET"
         assert (
             url
-            == "https://hopsworks.example.com:443/semantic-layer/v1/projects/7/metrics"
+            == "https://hopsworks.example.com:443/semantic-layer/v2/projects/7/catalog"
         )
         assert kwargs["auth"] is http._auth
         assert kwargs["verify"] == "/tmp/ca_chain.pem"
-        assert metrics[0].agg == "SUM"
+        assert kwargs["params"] is None
+        assert catalog == CATALOG_JSON
 
     def test_requests_bound_the_read_past_the_gateway_query_timeout(self, http, sales):
-        http._session.request.return_value = _response(body={"metrics": []})
+        http._session.request.return_value = _response(body=CATALOG_JSON)
 
-        sales.list_metrics()
+        sales.catalog()
 
         connect, read = _gateway_call(http)[2]["timeout"]
         assert connect is not None
@@ -1007,36 +1113,36 @@ class TestGateway:
 
     def test_internal_clients_use_the_gateway_service(self, http, sales, mocker):
         mocker.patch("hopsworks_common.client._is_external", return_value=False)
-        http._session.request.return_value = _response(body={"metrics": []})
+        http._session.request.return_value = _response(body=CATALOG_JSON)
 
-        sales.list_metrics()
+        sales.catalog()
 
         assert _gateway_call(http)[1] == (
-            "https://semantic-gateway.service.consul:18443/semantic-layer/v1/projects/7/metrics"
+            "https://semantic-gateway.service.consul:18443/semantic-layer/v2/projects/7/catalog"
         )
 
     def test_external_clients_at_a_consul_host_use_the_gateway_service(
         self, http, sales
     ):
         http._base_url = "https://hopsworks.glassfish.service.consul:28181"
-        http._session.request.return_value = _response(body={"metrics": []})
+        http._session.request.return_value = _response(body=CATALOG_JSON)
 
-        sales.list_metrics()
+        sales.catalog()
 
         assert _gateway_call(http)[1] == (
-            "https://semantic-gateway.service.consul:18443/semantic-layer/v1/projects/7/metrics"
+            "https://semantic-gateway.service.consul:18443/semantic-layer/v2/projects/7/catalog"
         )
 
     def test_the_url_can_be_overridden(self, http, sales, monkeypatch):
         monkeypatch.setenv(
             "HOPSWORKS_SEMANTIC_LAYER_URL", "https://gw.example.com:8443/"
         )
-        http._session.request.return_value = _response(body={"dimensions": []})
+        http._session.request.return_value = _response(body={"savedQueries": []})
 
-        sales.dimensions()
+        sales.list_saved_queries()
 
         assert _gateway_call(http)[1] == (
-            "https://gw.example.com:8443/semantic-layer/v1/projects/7/dimensions"
+            "https://gw.example.com:8443/semantic-layer/v2/projects/7/saved-queries"
         )
 
     def test_an_expired_pod_jwt_is_reread_once(self, http, sales, mocker):
@@ -1046,132 +1152,140 @@ class TestGateway:
         http._read_jwt.return_value = "new"
         http._session.request.side_effect = [
             _response(status=401, body={"errorCode": "SEMANTIC_LAYER_UNAUTHENTICATED"}),
-            _response(body={"metrics": []}),
+            _response(body=CATALOG_JSON),
         ]
 
-        sales.list_metrics()
+        sales.catalog()
 
         assert http._session.request.call_count == 2
         assert http._auth._token == "new"
 
-    @pytest.mark.parametrize(
-        ("method", "resource", "key"),
-        [
-            ("dimensions", "dimensions", "dimensions"),
-            ("entities", "entities", "entities"),
-            ("group_bys", "group-bys", "groupBys"),
-        ],
-    )
-    def test_discovery_passes_metrics_comma_separated(
-        self, http, sales, method, resource, key
-    ):
-        http._session.request.return_value = _response(
-            body={
-                key: [
-                    {
-                        "name": "metric_time",
-                        "type": "TIME",
-                        "entityPath": [],
-                        "queryableGranularities": ["DAY", "MONTH"],
-                    }
-                ]
-            }
-        )
+    def test_the_catalog_of_one_table(self, http, sales):
+        http._session.request.return_value = _response(body=CATALOG_JSON)
 
-        group_bys = getattr(sales, method)(metrics=["revenue", "order_count"])
+        sales.catalog(table="orders")
+
+        assert _gateway_call(http)[2]["params"] == {"table": "orders"}
+
+    def test_list_metrics_reads_the_metric_fields_of_the_catalog(self, http, sales):
+        http._session.request.return_value = _response(body=CATALOG_JSON)
+
+        metrics = sales.list_metrics()
 
         _, url, kwargs = _gateway_call(http)
-        assert url.endswith(f"/projects/7/{resource}")
-        assert kwargs["params"] == {"metrics": "revenue,order_count"}
-        assert group_bys[0].queryable_granularities == ["DAY", "MONTH"]
+        assert url.endswith("/projects/7/catalog")
+        assert kwargs["params"] is None
+        assert metrics == [
+            {
+                "name": "orders.revenue",
+                "table": "orders",
+                "field": "revenue",
+                "label": "Revenue",
+                "description": None,
+                "datatype": "double",
+                "expr": "SUM(amount)",
+                "tags": {"domain": "sales", "ownership": {"team": "finance"}},
+                "group_by": [],
+            },
+            {
+                "name": "orders.order_count",
+                "table": "orders",
+                "field": "order_count",
+                "label": None,
+                "description": None,
+                "datatype": "bigint",
+                "expr": "COUNT(*)",
+                "tags": {"domain": "sales"},
+                "group_by": [],
+            },
+        ]
 
-    def test_list_metrics_filters_by_every_tag_and_reads_their_tags(self, http, sales):
-        http._session.request.return_value = _response(
-            body={
-                "metrics": [
-                    {"name": "revenue", "type": "SIMPLE", "tags": {"domain": "sales"}},
-                ]
-            }
-        )
+    def test_list_metrics_keeps_those_that_carry_every_tag(self, http, sales):
+        http._session.request.return_value = _response(body=CATALOG_JSON)
 
-        metrics = sales.list_metrics(tag=["domain", "ownership"])
-
-        _, url, kwargs = _gateway_call(http)
-        assert url.endswith("/projects/7/metrics")
-        assert kwargs["params"] == {"tag": ["domain", "ownership"]}
-        assert metrics[0].tags == {"domain": "sales"}
-
-    def test_list_metrics_takes_one_tag_and_sends_no_filter_without_one(
-        self, http, sales
-    ):
-        http._session.request.return_value = _response(body={"metrics": []})
-
-        sales.list_metrics(tag="domain")
-        assert _gateway_call(http)[2]["params"] == {"tag": ["domain"]}
-
-        sales.list_metrics()
+        assert [m["name"] for m in sales.list_metrics(tags="domain")] == [
+            "orders.revenue",
+            "orders.order_count",
+        ]
+        assert [
+            m["name"] for m in sales.list_metrics(tags=["domain", "ownership"])
+        ] == ["orders.revenue"]
         assert _gateway_call(http)[2]["params"] is None
 
-    def test_discovery_without_metrics_sends_no_filter(self, http, sales):
-        http._session.request.return_value = _response(body={"dimensions": []})
-
-        sales.dimensions()
-
-        assert _gateway_call(http)[2]["params"] is None
-
-    def test_compatible_metrics_parses_its_group_bys(self, http, sales):
-        http._session.request.return_value = _response(body={"metrics": ["revenue"]})
-
-        assert sales.compatible_metrics(
-            ["metric_time__month", "customer__country"]
-        ) == ["revenue"]
-
-        assert json.loads(_gateway_call(http)[2]["data"]) == {
-            "groupBy": [
-                {"name": "metric_time", "grain": "month"},
-                {"name": "customer__country"},
-            ]
+    def test_search_sends_the_text_the_page_and_each_type(self, http, sales):
+        answer = {
+            "results": [
+                {
+                    "id": "f:orders:revenue",
+                    "type": "Metric",
+                    "label": "Revenue",
+                    "description": None,
+                    "parent": "t:orders",
+                    "score": 3.2,
+                }
+            ],
+            "total": 1,
+            "next_offset": None,
         }
+        http._session.request.return_value = _response(body=answer)
 
-    def test_dimension_values_body(self, http, sales):
-        http._session.request.return_value = _response(body={"values": ["SE", "US"]})
-
-        values = sales.dimension_values(
-            "customer__country", metrics="revenue", limit=10
+        found = sales.search(
+            "revenue", limit=5, offset=10, types=["Metric", "Calculation"]
         )
 
-        assert values == ["SE", "US"]
         method, url, kwargs = _gateway_call(http)
-        assert (method, url.rsplit("/", 1)[1]) == ("POST", "dimension-values")
-        assert json.loads(kwargs["data"]) == {
-            "groupBy": {"name": "customer__country"},
-            "metrics": ["revenue"],
+        assert (method, url.rsplit("/", 1)[1]) == ("GET", "search")
+        assert kwargs["params"] == {
+            "q": "revenue",
+            "limit": 5,
+            "offset": 10,
+            "type": ["Metric", "Calculation"],
+        }
+        assert found == answer
+
+    def test_search_takes_one_type_and_sends_none_without_one(self, http, sales):
+        http._session.request.return_value = _response(body={"results": []})
+
+        sales.search("revenue", types="Metric")
+        assert _gateway_call(http)[2]["params"]["type"] == ["Metric"]
+
+        sales.search("revenue")
+        assert _gateway_call(http)[2]["params"] == {
+            "q": "revenue",
             "limit": 10,
+            "offset": 0,
         }
 
-    def test_sql_posts_the_query_body(self, http, sales):
+    def test_get_objects_sends_each_id_and_returns_the_objects(self, http, sales):
+        objects = {
+            "dataset:orders": {"id": "dataset:orders", "type": "Dataset"},
+            "metric:orders:nope": None,
+        }
+        http._session.request.return_value = _response(
+            body={"objects": objects, "buildId": 12}
+        )
+
+        assert sales.get_objects(["dataset:orders", "metric:orders:nope"]) == objects
+
+        method, url, kwargs = _gateway_call(http)
+        assert (method, url.rsplit("/", 1)[1]) == ("GET", "objects")
+        assert kwargs["params"] == {"id": ["dataset:orders", "metric:orders:nope"]}
+
+        sales.get_objects("dataset:orders")
+        assert _gateway_call(http)[2]["params"] == {"id": ["dataset:orders"]}
+
+    def test_sql_posts_the_statement(self, http, sales):
         http._session.request.return_value = _response(
             body={"sql": "SELECT 1", "buildId": 12, "stale": False}
         )
 
-        sql = sales.sql(
-            ["revenue"],
-            group_by="metric_time__month",
-            order_by="-revenue",
-            limit=5,
-        )
+        assert sales.sql(STATEMENT) == "SELECT 1"
 
-        assert sql == "SELECT 1"
         method, url, kwargs = _gateway_call(http)
         assert method == "POST"
-        assert url.endswith("/projects/7/sql")
+        assert url.endswith("/semantic-layer/v2/projects/7/sql")
         assert kwargs["headers"]["Content-Type"] == "application/json"
-        assert json.loads(kwargs["data"]) == {
-            "metrics": ["revenue"],
-            "groupBy": [{"name": "metric_time", "grain": "month"}],
-            "orderBy": [{"name": "revenue", "descending": True}],
-            "limit": 5,
-        }
+        assert json.loads(kwargs["data"]) == {"sql": STATEMENT}
 
     def test_a_stale_answer_logs_a_warning(self, http, sales, caplog):
         http._session.request.return_value = _response(
@@ -1179,7 +1293,7 @@ class TestGateway:
         )
 
         with caplog.at_level(logging.WARNING):
-            sales.sql(["revenue"])
+            sales.sql(STATEMENT)
 
         assert "answered from build 11" in caplog.text
 
@@ -1187,31 +1301,115 @@ class TestGateway:
         self, http, sales, caplog
     ):
         http._session.request.return_value = _response(
-            body={"metrics": [], "buildId": 11, "stale": True}
+            body={**CATALOG_JSON, "buildId": 11, "stale": True}
         )
 
         with caplog.at_level(logging.WARNING):
             serving = sales.serving()
 
         assert (serving.build_id, serving.stale) == (11, True)
-        assert _gateway_call(http)[1].endswith("/semantic-layer/v1/projects/7/metrics")
+        assert _gateway_call(http)[1].endswith("/semantic-layer/v2/projects/7/catalog")
         assert caplog.text == ""
+
+
+class TestMemberToken:
+    TOKEN = "eyJhbGciOiJSUzI1NiJ9.member.signature"
+    ANSWER = {
+        **CATALOG_JSON,
+        "savedQueries": [],
+        "results": [],
+        "objects": {},
+        "sql": "SELECT 1",
+        "columns": [{"name": "revenue", "type": "double"}],
+        "rows": [[1.0]],
+    }
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda sp, token: sp.catalog(as_member=token),
+            lambda sp, token: sp.list_metrics(as_member=token),
+            lambda sp, token: sp.list_saved_queries(as_member=token),
+            lambda sp, token: sp.search("revenue", as_member=token),
+            lambda sp, token: sp.get_objects("dataset:orders", as_member=token),
+            lambda sp, token: sp.sql(STATEMENT, as_member=token),
+            lambda sp, token: sp.query(
+                STATEMENT, dataframe_type="python", as_member=token
+            ),
+            lambda sp, token: sp.execute(
+                saved_query="revenue_by_country",
+                dataframe_type="python",
+                as_member=token,
+            ),
+        ],
+        ids=[
+            "catalog",
+            "list_metrics",
+            "list_saved_queries",
+            "search",
+            "get_objects",
+            "sql",
+            "query",
+            "execute",
+        ],
+    )
+    def test_the_request_carries_the_members_token_and_the_client_keeps_its_login(
+        self, http, sales, call
+    ):
+        login = http._auth
+        http._session.request.return_value = _response(body=self.ANSWER)
+
+        call(sales, self.TOKEN)
+
+        credential = _gateway_call(http)[2]["auth"]
+        prepared = requests.Request("GET", "https://gw.example.com/").prepare()
+        credential(prepared)
+        assert prepared.headers["Authorization"] == f"Bearer {self.TOKEN}"
+        assert http._auth is login
+
+        sales.catalog()
+        assert _gateway_call(http)[2]["auth"] is login
+
+    def test_a_refused_token_is_raised_and_never_retried_as_the_process(
+        self, http, sales, mocker
+    ):
+        mocker.patch("hopsworks_common.client._is_external", return_value=False)
+        http._is_external.return_value = False
+        http._auth = auth.BearerAuth("pod")
+        http._session.request.return_value = _response(
+            status=401,
+            reason="Unauthorized",
+            body={"errorCode": "SEMANTIC_LAYER_UNAUTHENTICATED", "errorMsg": "expired"},
+        )
+
+        with pytest.raises(SemanticLayerException) as err:
+            sales.query(STATEMENT, as_member=self.TOKEN)
+
+        assert err.value.status_code == 401
+        assert http._session.request.call_count == 1
+        http._read_jwt.assert_not_called()
+        assert http._auth._token == "pod"
 
 
 class TestSavedQueries:
     SAVED_QUERY = {
         "name": "revenue_by_country",
         "label": "Revenue by country",
-        "description": "...",
-        "metrics": ["revenue", "orders"],
-        "groupBy": ["metric_time__month", "customer__country"],
-        "where": ["{{ Dimension('customer__country') }} != 'XX'"],
-        "orderBy": [
-            {"name": "metric_time__month"},
-            {"name": "revenue", "descending": True},
-        ],
-        "limit": None,
+        "description": "Revenue of each country.",
+        "sql": STATEMENT,
+        "file": "models/saved/revenue_by_country.sql",
+        "columns": ["country", "revenue"],
+        "definition": "a" * 64,
         "tags": {"owner": {"team": "finance"}},
+        "export": {
+            "name": "revenue_by_country",
+            "exportAs": "TABLE",
+            "featureGroup": "revenue_by_country",
+            "version": 1,
+            "enabled": True,
+            "primaryKey": ["country"],
+            "schedule": "0 0 3 * * ?",
+        },
     }
 
     def test_list_saved_queries_reads_the_gateway_answer(self, http, sales, caplog):
@@ -1223,23 +1421,9 @@ class TestSavedQueries:
 
         method, url, kwargs = _gateway_call(http)
         assert method == "GET"
-        assert url.endswith("/semantic-layer/v1/projects/7/saved-queries")
+        assert url.endswith("/semantic-layer/v2/projects/7/saved-queries")
         assert kwargs["data"] is None
-        assert saved_queries == [
-            SemanticSavedQuery(
-                name="revenue_by_country",
-                label="Revenue by country",
-                description="...",
-                metrics=["revenue", "orders"],
-                group_by=["metric_time__month", "customer__country"],
-                where=["{{ Dimension('customer__country') }} != 'XX'"],
-                order_by=[
-                    {"name": "metric_time__month", "descending": False},
-                    {"name": "revenue", "descending": True},
-                ],
-                tags={"owner": {"team": "finance"}},
-            )
-        ]
+        assert saved_queries == [self.SAVED_QUERY]
         assert caplog.text == ""
 
     def test_a_stale_answer_warns(self, http, sales, caplog):
@@ -1250,7 +1434,7 @@ class TestSavedQueries:
         with caplog.at_level(logging.WARNING):
             saved_queries = sales.list_saved_queries()
 
-        assert [q.name for q in saved_queries] == ["revenue_by_country"]
+        assert [q["name"] for q in saved_queries] == ["revenue_by_country"]
         assert "answered from build 11" in caplog.text
 
     def test_no_saved_queries(self, http, sales):
@@ -1260,50 +1444,19 @@ class TestSavedQueries:
 
         assert sales.list_saved_queries() == []
 
-    def test_query_sends_the_saved_query_with_its_refinements_and_no_metrics(
-        self, http, sales
-    ):
-        table = pa.table({"metric_time__month": ["2026-01-01"], "revenue": [10.5]})
+    def test_query_runs_a_saved_query_by_name(self, http, sales):
+        table = pa.table({"country": ["SE"], "revenue": [10.5]})
         http._session.request.return_value = _response(
             content=_arrow_stream(table),
             content_type="application/vnd.apache.arrow.stream",
         )
 
-        df = sales.query(
-            saved_query="revenue_by_country",
-            group_by=["metric_time__month"],
-            where=["{{ Dimension('customer__country') }} = 'SE'"],
-            limit=5,
-        )
+        df = sales.query(saved_query="revenue_by_country")
 
         method, url, kwargs = _gateway_call(http)
         assert (method, url.rsplit("/", 1)[1]) == ("POST", "query")
-        assert json.loads(kwargs["data"]) == {
-            "savedQuery": "revenue_by_country",
-            "groupBy": [{"name": "metric_time", "grain": "month"}],
-            "where": ["{{ Dimension('customer__country') }} = 'SE'"],
-            "limit": 5,
-        }
+        assert json.loads(kwargs["data"]) == {"savedQuery": "revenue_by_country"}
         assert df["revenue"].tolist() == [10.5]
-
-    @pytest.mark.parametrize(
-        ("kwargs", "body"),
-        [
-            ({"group_by": []}, {"savedQuery": "revenue_by_country", "groupBy": []}),
-            ({"order_by": []}, {"savedQuery": "revenue_by_country", "orderBy": []}),
-            ({"metrics": []}, {"savedQuery": "revenue_by_country"}),
-        ],
-    )
-    def test_an_empty_group_by_or_order_by_replaces_the_saved_one(
-        self, http, sales, kwargs, body
-    ):
-        http._session.request.return_value = _response(
-            body={"sql": "SELECT 1", "buildId": 12, "stale": False}
-        )
-
-        sales.sql(saved_query="revenue_by_country", **kwargs)
-
-        assert json.loads(_gateway_call(http)[2]["data"]) == body
 
     def test_sql_of_a_saved_query(self, http, sales):
         http._session.request.return_value = _response(
@@ -1316,18 +1469,20 @@ class TestSavedQueries:
         assert (method, url.rsplit("/", 1)[1]) == ("POST", "sql")
         assert json.loads(kwargs["data"]) == {"savedQuery": "revenue_by_country"}
 
+    @pytest.mark.parametrize("method", ["sql", "query", "execute"])
     @pytest.mark.parametrize(
-        "call",
+        "arguments",
         [
-            lambda sp: sp.query("revenue", saved_query="revenue_by_country"),
-            lambda sp: sp.sql(["revenue"], saved_query="revenue_by_country"),
+            {},
+            {"sql": STATEMENT, "saved_query": "revenue_by_country"},
         ],
+        ids=["neither", "both"],
     )
-    def test_metrics_and_a_saved_query_together_fail_before_any_request(
-        self, http, sales, call
+    def test_exactly_one_of_a_statement_and_a_saved_query_or_no_request(
+        self, http, sales, method, arguments
     ):
-        with pytest.raises(ValueError, match="names its own metrics"):
-            call(sales)
+        with pytest.raises(ValueError, match="exactly one"):
+            getattr(sales, method)(**arguments)
 
         http._session.request.assert_not_called()
 
@@ -1381,7 +1536,7 @@ class TestErrors:
         )
 
         with pytest.raises(SemanticLayerException) as err:
-            sales.query(["revenue"])
+            sales.query(REVENUE)
 
         assert err.value.usr_msg == "line 1:8: Column 'x' cannot be resolved"
         assert "Column 'x' cannot be resolved" in str(err.value)
@@ -1414,7 +1569,11 @@ class TestSuperset:
         http._send_request.return_value = self.DASHBOARD
 
         dashboard = sales.create_dashboard(
-            ["revenue", "orders"], group_by="customer__country", title="Sales overview"
+            "orders",
+            ["revenue", "order_count"],
+            group_by="status",
+            time_column="ordered_at",
+            title="Sales overview",
         )
 
         call = http._send_request.call_args
@@ -1423,8 +1582,10 @@ class TestSuperset:
             ["project", 119, "semantic", "projects", 7, "dashboards"],
         )
         assert json.loads(call.kwargs["data"]) == {
-            "metrics": ["revenue", "orders"],
-            "groupBy": ["customer__country"],
+            "table": "orders",
+            "metrics": ["revenue", "order_count"],
+            "groupBy": ["status"],
+            "timeColumn": "ordered_at",
             "title": "Sales overview",
         }
         assert dashboard == {
@@ -1436,10 +1597,11 @@ class TestSuperset:
     def test_create_dashboard_leaves_out_what_is_not_given(self, http, sales):
         http._send_request.return_value = self.DASHBOARD
 
-        sales.create_dashboard("revenue")
+        sales.create_dashboard("orders", "revenue")
 
         assert json.loads(http._send_request.call_args.kwargs["data"]) == {
-            "metrics": ["revenue"]
+            "table": "orders",
+            "metrics": ["revenue"],
         }
 
     @pytest.mark.parametrize(
@@ -1466,7 +1628,9 @@ class TestSuperset:
     def test_empty_metrics_and_group_bys_go_with_a_saved_query(self, http, sales):
         http._send_request.return_value = self.DASHBOARD
 
-        sales.create_dashboard([], group_by=[], saved_query="revenue_by_country")
+        sales.create_dashboard(
+            metrics=[], group_by=[], saved_query="revenue_by_country"
+        )
 
         assert json.loads(http._send_request.call_args.kwargs["data"]) == {
             "savedQuery": "revenue_by_country"
@@ -1475,12 +1639,16 @@ class TestSuperset:
     @pytest.mark.parametrize(
         ("kwargs", "message"),
         [
-            ({"metrics": "revenue", "saved_query": "q"}, "leave out metrics"),
-            ({"group_by": "customer__country", "saved_query": "q"}, "group_by"),
-            ({}, "Give metrics or saved_query"),
+            ({"table": "orders", "saved_query": "q"}, "leave out table"),
+            ({"metrics": "revenue", "saved_query": "q"}, "leave out table"),
+            ({"group_by": "status", "saved_query": "q"}, "leave out table"),
+            ({"time_column": "ordered_at", "saved_query": "q"}, "leave out table"),
+            ({}, "Give table and metrics, or saved_query"),
+            ({"table": "orders"}, "Give table and metrics, or saved_query"),
+            ({"metrics": ["revenue"]}, "Give table and metrics, or saved_query"),
         ],
     )
-    def test_create_dashboard_needs_metrics_or_a_saved_query_alone(
+    def test_create_dashboard_needs_a_table_and_metrics_or_a_saved_query_alone(
         self, http, sales, kwargs, message
     ):
         requests_before = http._send_request.call_count
@@ -1493,20 +1661,20 @@ class TestSuperset:
     def test_explore_url_names_the_metric(self, http, sales):
         http._send_request.return_value = {"url": "https://h/explore/?form_data=x"}
 
-        assert sales.explore_url("revenue") == "https://h/explore/?form_data=x"
+        assert sales.explore_url("orders.revenue") == "https://h/explore/?form_data=x"
 
         call = http._send_request.call_args
         assert call.args == (
             "GET",
             ["project", 119, "semantic", "projects", 7, "explore"],
         )
-        assert call.kwargs["query_params"] == {"metric": "revenue"}
+        assert call.kwargs["query_params"] == {"metric": "orders.revenue"}
 
     @pytest.mark.parametrize(
         ("call", "status", "body"),
         [
             (
-                lambda sp: sp.create_dashboard(["revnue"]),
+                lambda sp: sp.create_dashboard("orders", ["revnue"]),
                 400,
                 {
                     "errorCode": 600004,
@@ -1515,7 +1683,7 @@ class TestSuperset:
                 },
             ),
             (
-                lambda sp: sp.explore_url("revenue"),
+                lambda sp: sp.explore_url("orders.revenue"),
                 503,
                 {
                     "errorCode": 600014,
@@ -1523,9 +1691,18 @@ class TestSuperset:
                 },
             ),
             (
-                lambda sp: sp.create_dashboard(["revenue"]),
+                lambda sp: sp.create_dashboard("orders", ["revenue"]),
                 503,
                 {"errorCode": 600015, "errorMsg": "Superset did not answer"},
+            ),
+            (
+                lambda sp: sp.create_dashboard("nope", ["revenue"]),
+                404,
+                {
+                    "errorCode": 600001,
+                    "errorMsg": "Semantic project not found",
+                    "usrMsg": "Semantic project sales has no table nope.",
+                },
             ),
             (
                 lambda sp: sp.create_dashboard(saved_query="nope"),
@@ -1560,7 +1737,7 @@ class TestSuperset:
 class TestQuery:
     JSON_RESULT = {
         "columns": [
-            {"name": "metric_time__month", "type": "DATE"},
+            {"name": "month", "type": "DATE"},
             {"name": "revenue", "type": "DOUBLE"},
         ],
         "rows": [["2026-01-01", 10.5], ["2026-02-01", None]],
@@ -1572,21 +1749,21 @@ class TestQuery:
     }
 
     def test_arrow_is_requested_when_pyarrow_is_installed(self, http, sales):
-        table = pa.table({"metric_time__month": ["2026-01-01"], "revenue": [10.5]})
+        table = pa.table({"month": ["2026-01-01"], "revenue": [10.5]})
         http._session.request.return_value = _response(
             content=_arrow_stream(table),
             content_type="application/vnd.apache.arrow.stream",
             headers={"X-Semantic-Build": "12", "X-Semantic-Stale": "false"},
         )
 
-        df = sales.query(["revenue"], group_by=["metric_time__month"])
+        df = sales.query(MONTHLY)
 
         assert _gateway_call(http)[2]["headers"]["Accept"] == (
             "application/vnd.apache.arrow.stream"
         )
         assert isinstance(df, pd.DataFrame)
         assert df.to_dict(orient="list") == {
-            "metric_time__month": ["2026-01-01"],
+            "month": ["2026-01-01"],
             "revenue": [10.5],
         }
 
@@ -1601,7 +1778,7 @@ class TestQuery:
             content_type="application/vnd.apache.arrow.stream",
         )
 
-        result = sales.query(["revenue"], dataframe_type=dataframe_type)
+        result = sales.query(REVENUE, dataframe_type=dataframe_type)
 
         assert isinstance(result, kind)
         if dataframe_type == "python":
@@ -1611,29 +1788,29 @@ class TestQuery:
         mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)
         http._session.request.return_value = _response(body=self.JSON_RESULT)
 
-        df = sales.query(["revenue"], group_by=["metric_time__month"])
+        df = sales.query(MONTHLY)
 
         assert _gateway_call(http)[2]["headers"]["Accept"] == "application/json"
-        assert list(df.columns) == ["metric_time__month", "revenue"]
+        assert list(df.columns) == ["month", "revenue"]
         assert df["revenue"].iloc[0] == 10.5
 
     def test_json_rows_as_python_dicts(self, http, sales, mocker):
         mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)
         http._session.request.return_value = _response(body=self.JSON_RESULT)
 
-        rows = sales.query(["revenue"], dataframe_type="python")
+        rows = sales.query(REVENUE, dataframe_type="python")
 
         assert rows == [
-            {"metric_time__month": "2026-01-01", "revenue": 10.5},
-            {"metric_time__month": "2026-02-01", "revenue": None},
+            {"month": "2026-01-01", "revenue": 10.5},
+            {"month": "2026-02-01", "revenue": None},
         ]
 
     def test_a_json_answer_to_an_arrow_request_is_still_read(self, http, sales):
         http._session.request.return_value = _response(body=self.JSON_RESULT)
 
-        table = sales.query(["revenue"], dataframe_type="pyarrow")
+        table = sales.query(REVENUE, dataframe_type="pyarrow")
 
-        assert table.column_names == ["metric_time__month", "revenue"]
+        assert table.column_names == ["month", "revenue"]
         assert table.num_rows == 2
 
     def test_a_truncated_json_result_logs_a_warning(self, http, sales, mocker, caplog):
@@ -1643,7 +1820,7 @@ class TestQuery:
         )
 
         with caplog.at_level(logging.WARNING):
-            sales.query(["revenue"])
+            sales.query(REVENUE)
 
         assert "cut at 2 rows" in caplog.text
 
@@ -1655,7 +1832,7 @@ class TestQuery:
         )
 
         with caplog.at_level(logging.WARNING):
-            sales.query(["revenue"], dataframe_type="pyarrow")
+            sales.query(REVENUE, dataframe_type="pyarrow")
 
         assert "may be cut at the gateway's row limit of 2 rows" in caplog.text
 
@@ -1674,14 +1851,14 @@ class TestQuery:
         )
 
         with caplog.at_level(logging.WARNING):
-            table = sales.query(["revenue"], dataframe_type="pyarrow")
+            table = sales.query(REVENUE, dataframe_type="pyarrow")
 
         assert table.num_rows == 2
         assert caplog.text == ""
 
     def test_an_unknown_dataframe_type_fails_before_any_request(self, http, sales):
         with pytest.raises(ValueError, match="dataframe_type"):
-            sales.query(["revenue"], dataframe_type="spark")
+            sales.query(REVENUE, dataframe_type="spark")
 
         http._session.request.assert_not_called()
 
@@ -1691,52 +1868,14 @@ class TestQuery:
             content_type="application/vnd.apache.arrow.stream",
         )
 
-        sales.query(["revenue"])
-        sales.query(["revenue"], read_cache=False)
+        sales.query(REVENUE)
+        sales.query(REVENUE, cache=False)
 
         bodies = [
             json.loads(c.kwargs["data"]) for c in http._session.request.call_args_list
         ]
         assert "cache" not in bodies[0]
-        assert bodies[1] == {"metrics": ["revenue"], "cache": False}
-
-
-class TestRowsWithoutMetrics:
-    def test_apply_group_by_false_asks_for_every_row(self, http, sales):
-        http._session.request.return_value = _response(
-            content=_arrow_stream(pa.table({"order__status": ["open", "open"]})),
-            content_type=ARROW,
-        )
-
-        rows = sales.query(
-            group_by=["order__status"], apply_group_by=False, dataframe_type="python"
-        )
-        sales.query(group_by=["order__status"])
-
-        bodies = [
-            json.loads(c.kwargs["data"]) for c in http._session.request.call_args_list
-        ]
-        assert bodies[0] == {
-            "metrics": [],
-            "groupBy": [{"name": "order__status"}],
-            "applyGroupBy": False,
-        }
-        assert "applyGroupBy" not in bodies[1]
-        assert rows == [{"order__status": "open"}, {"order__status": "open"}]
-
-    def test_sql_takes_it_too(self, http, sales):
-        http._session.request.return_value = _response(body={"sql": "SELECT 1"})
-
-        sales.sql(group_by=["order__status"], apply_group_by=False)
-
-        assert json.loads(_gateway_call(http)[2]["data"])["applyGroupBy"] is False
-
-    @pytest.mark.parametrize("call", ["query", "sql", "execute"])
-    def test_with_metrics_it_fails_before_any_request(self, http, sales, call):
-        with pytest.raises(ValueError, match="apply_group_by=False"):
-            getattr(sales, call)(["revenue"], apply_group_by=False)
-
-        http._session.request.assert_not_called()
+        assert bodies[1] == {"sql": REVENUE, "cache": False}
 
 
 class TestExecute:
@@ -1763,32 +1902,19 @@ class TestExecute:
             },
         )
 
-        result = sales.execute(["revenue"], dataframe_type="python")
+        result = sales.execute(REVENUE, dataframe_type="python")
 
         assert result.rows == [{"revenue": 1.0}, {"revenue": 1.0}]
         assert (result.sql, result.build_id) == (self.SQL, 12)
         assert (result.stale, result.truncated) == (False, False)
-        assert (result.cache, result.served_from) == ("hit", None)
+        assert result.cache == "hit"
 
     def test_the_sql_of_an_arrow_answer_is_not_in_its_rows(self, http, sales):
         http._session.request.return_value = self._arrow(sql=self.SQL)
 
-        table = sales.query(["revenue"], dataframe_type="pyarrow")
+        table = sales.query(REVENUE, dataframe_type="pyarrow")
 
         assert table.schema.metadata is None
-
-    def test_an_answer_read_from_an_export_names_it(self, http, sales):
-        http._session.request.return_value = self._arrow(
-            **{
-                "X-Semantic-Cache": "miss",
-                "X-Semantic-Served-From": "export:revenue_by_country_monthly",
-            }
-        )
-
-        result = sales.execute(saved_query="revenue_by_country")
-
-        assert result.served_from == "export:revenue_by_country_monthly"
-        assert result.cache == "miss"
 
     @pytest.mark.parametrize(
         "headers",
@@ -1798,12 +1924,12 @@ class TestExecute:
     def test_a_cut_arrow_answer_is_truncated(self, http, sales, headers):
         http._session.request.return_value = self._arrow(**headers)
 
-        assert sales.execute(["revenue"]).truncated is True
+        assert sales.execute(REVENUE).truncated is True
 
     def test_an_older_gateway_leaves_what_it_does_not_send_as_none(self, http, sales):
         http._session.request.return_value = self._arrow()
 
-        result = sales.execute(["revenue"])
+        result = sales.execute(REVENUE)
 
         assert (result.sql, result.build_id, result.cache) == (None, None, None)
         assert (result.stale, result.truncated) == (None, None)
@@ -1813,7 +1939,7 @@ class TestExecute:
             **{"X-Semantic-Max-Rows": "1000000", "X-Semantic-Stale": "true"}
         )
 
-        result = sales.execute(["revenue"])
+        result = sales.execute(REVENUE)
 
         assert (result.stale, result.truncated) == (True, False)
 
@@ -1829,7 +1955,7 @@ class TestExecute:
             }
         )
 
-        result = sales.execute(["revenue"])
+        result = sales.execute(REVENUE)
 
         assert (result.stale, result.truncated, result.build_id) == (None, None, None)
 
@@ -1841,8 +1967,8 @@ class TestExecute:
         )
 
         with caplog.at_level(logging.WARNING):
-            result = sales.execute(["revenue"], dataframe_type="python")
-            rows = sales.query(["revenue"], dataframe_type="python")
+            result = sales.execute(REVENUE, dataframe_type="python")
+            rows = sales.query(REVENUE, dataframe_type="python")
 
         assert result.rows == rows == [{"revenue": 1.0}, {"revenue": 1.0}]
         assert (result.build_id, result.cache) == (None, "hit")
@@ -1854,7 +1980,7 @@ class TestExecute:
         http._session.request.return_value = self._arrow(sql=b"\xff")
 
         with caplog.at_level(logging.WARNING):
-            result = sales.execute(["revenue"], dataframe_type="python")
+            result = sales.execute(REVENUE, dataframe_type="python")
 
         assert result.rows == [{"revenue": 1.0}, {"revenue": 1.0}]
         assert result.sql is None
@@ -1872,24 +1998,24 @@ class TestExecute:
             headers={"X-Semantic-Cache": "bypass"},
         )
 
-        result = sales.execute(["revenue"], read_cache=False)
+        result = sales.execute(REVENUE, cache=False)
 
-        assert list(result.rows.columns) == ["metric_time__month", "revenue"]
+        assert list(result.rows.columns) == ["month", "revenue"]
         assert (result.sql, result.build_id) == (self.SQL, 12)
         assert (result.stale, result.truncated) == (True, True)
-        assert (result.cache, result.served_from) == ("bypass", None)
+        assert result.cache == "bypass"
         assert json.loads(_gateway_call(http)[2]["data"])["cache"] is False
 
     def test_query_returns_the_rows_of_execute(self, http, sales):
         http._session.request.return_value = self._arrow()
 
-        df = sales.query(["revenue"])
-        result = sales.execute(["revenue"])
+        df = sales.query(REVENUE)
+        result = sales.execute(REVENUE)
 
         assert df.equals(result.rows)
         assert [
             json.loads(c.kwargs["data"]) for c in http._session.request.call_args_list
-        ] == [{"metrics": ["revenue"]}] * 2
+        ] == [{"sql": REVENUE}] * 2
 
 
 class TestArrowAnswerRead:
@@ -1898,14 +2024,14 @@ class TestArrowAnswerRead:
     ):
         gateway.chunks = [_STREAM[:100], _STREAM[100 : _ENDS[2]], _STREAM[_ENDS[2] :]]
 
-        table = sales.query(["revenue"], dataframe_type="pyarrow")
+        table = sales.query(REVENUE, dataframe_type="pyarrow")
 
         assert table == TEN_ROWS
 
     def test_a_complete_answer_without_rows_is_empty(self, gateway, sales):
         gateway.chunks = [_arrow_stream(TEN_ROWS.slice(0, 0))]
 
-        table = sales.query(["revenue"], dataframe_type="pyarrow")
+        table = sales.query(REVENUE, dataframe_type="pyarrow")
 
         assert (table.num_rows, table.column_names) == (0, ["revenue"])
 
@@ -1916,7 +2042,7 @@ class TestArrowAnswerRead:
         gateway.chunks, gateway.ends_body = answer
 
         with pytest.raises(SemanticLayerException, match="cut off") as err:
-            sales.query(["revenue"], dataframe_type="pyarrow")
+            sales.query(REVENUE, dataframe_type="pyarrow")
 
         assert "'sales'" in str(err.value)
         assert "run it again" in str(err.value)
@@ -1934,161 +2060,23 @@ class TestArrowAnswerRead:
         )
 
         with pytest.raises(SemanticLayerException, match="cut off"):
-            sales.query(["orders"])
-
-
-class TestTimeSpine:
-    @pytest.fixture
-    def connection(self, http, mocker):
-        connection = MagicMock(name="Connection")
-        mocker.patch("hopsworks_common.client._get_connection", return_value=connection)
-        return connection
-
-    @pytest.fixture
-    def fs(self, connection):
-        return connection._get_feature_store.return_value
-
-    def test_create_writes_the_spine_feature_group_in_the_projects_feature_store(
-        self, connection, fs
-    ):
-        fg = fs.get_or_create_feature_group.return_value
-
-        result = SemanticLayerApi().create_time_spine(
-            "2026-01-30",
-            datetime.date(2026, 2, 2),
-            custom_granularities={
-                "fiscal_quarter": "Q-JAN",
-                "fiscal_year": lambda day: f"FY{day.year + (day.month > 1)}",
-            },
-        )
-
-        assert result is fg
-        connection._get_feature_store.assert_called_once_with("demo")
-        fs.get_or_create_feature_group.assert_called_once_with(
-            name="time_spine_day",
-            version=1,
-            description="Time spine, one row per day, for the semantic layer.",
-            primary_key=["date_day"],
-            event_time="date_day",
-            online_enabled=False,
-            statistics_config=False,
-        )
-        df = fg.insert.call_args.args[0]
-        assert fg.insert.call_args.kwargs == {"wait": True}
-        assert df.to_dict(orient="list") == {
-            "date_day": [
-                datetime.date(2026, 1, 30),
-                datetime.date(2026, 1, 31),
-                datetime.date(2026, 2, 1),
-                datetime.date(2026, 2, 2),
-            ],
-            "fiscal_quarter": [datetime.date(2025, 11, 1)] * 2
-            + [datetime.date(2026, 2, 1)] * 2,
-            "fiscal_year": ["FY2026", "FY2026", "FY2027", "FY2027"],
-        }
-
-    def test_the_feature_group_and_its_key_are_named_after_the_grain(self, fs):
-        SemanticLayerApi().create_time_spine(
-            "2026-01-01", "2026-01-01", granularity="month"
-        )
-
-        kwargs = fs.get_or_create_feature_group.call_args.kwargs
-        assert (kwargs["name"], kwargs["primary_key"]) == (
-            "time_spine_month",
-            ["date_month"],
-        )
-
-    @pytest.mark.parametrize(
-        ("granularity", "start", "end", "expected"),
-        [
-            (
-                "week",
-                "2026-01-01",
-                "2026-01-12",
-                [
-                    datetime.date(2025, 12, 29),
-                    datetime.date(2026, 1, 5),
-                    datetime.date(2026, 1, 12),
-                ],
-            ),
-            (
-                "month",
-                "2026-01-15",
-                "2026-03-01",
-                [
-                    datetime.date(2026, 1, 1),
-                    datetime.date(2026, 2, 1),
-                    datetime.date(2026, 3, 1),
-                ],
-            ),
-            (
-                "quarter",
-                "2026-05-05",
-                "2026-07-01",
-                [datetime.date(2026, 4, 1), datetime.date(2026, 7, 1)],
-            ),
-            ("year", "2026-05-05", "2026-12-31", [datetime.date(2026, 1, 1)]),
-        ],
-    )
-    def test_each_row_is_the_start_of_a_period_from_the_one_holding_start(
-        self, granularity, start, end, expected
-    ):
-        df = _time_spine_frame(start, end, granularity, {})
-
-        assert list(df.columns) == [f"date_{granularity}"]
-        assert df[f"date_{granularity}"].tolist() == expected
-
-    def test_a_spine_below_a_day_holds_timestamps(self):
-        df = _time_spine_frame(
-            "2026-01-31 22:30", "2026-02-01 00:10", "hour", {"fiscal_month": "M"}
-        )
-
-        assert df["date_hour"].tolist() == [
-            pd.Timestamp("2026-01-31 22:00"),
-            pd.Timestamp("2026-01-31 23:00"),
-            pd.Timestamp("2026-02-01 00:00"),
-        ]
-        assert df["fiscal_month"].tolist() == [
-            pd.Timestamp("2026-01-01"),
-            pd.Timestamp("2026-01-01"),
-            pd.Timestamp("2026-02-01"),
-        ]
-
-    @pytest.mark.parametrize(
-        ("args", "message"),
-        [
-            (("2026-01-01", "2026-12-31", "fortnight", {}), "not one of second"),
-            (("2026-02-01", "2026-01-01", "day", {}), "is before its start"),
-            (("2026-02-15", "2026-02-01", "month", {}), "is before its start"),
-            (
-                ("2026-01-01", "2026-01-31", "day", {"fq": "quarterly"}),
-                "Custom granularity 'fq': 'quarterly' is not a pandas period frequency",
-            ),
-        ],
-    )
-    def test_bad_arguments_fail_before_the_feature_group_is_touched(
-        self, fs, args, message
-    ):
-        start, end, granularity, custom = args
-
-        with pytest.raises(ValueError, match=message):
-            SemanticLayerApi().create_time_spine(start, end, granularity, custom)
-
-        fs.get_or_create_feature_group.assert_not_called()
+            sales.query(REVENUE)
 
 
 EXPORT_JSON = {
-    "name": "revenue_daily",
+    "name": "revenue_by_country",
     "savedQuery": "revenue_by_country",
-    "exportAs": "TABLE",
-    "featureGroup": "revenue_daily",
+    "featureGroup": "revenue_by_country",
     "featureGroupId": None,
     "version": 1,
+    "primaryKey": ["country", "day"],
+    "eventTime": "day",
     "schedule": "0 0 2 * * ?",
     "lookback": None,
     "enabled": True,
-    "jobName": "semantic_export_sales_revenue_daily",
+    "jobName": "semantic_export_sales_revenue_by_country",
     "lastStatus": "NEVER_RUN",
+    "definition": "a" * 64,
 }
 
 
@@ -2104,9 +2092,8 @@ HISTORY_JSON = {
     "finishedAt": "2026-11-08T10:00:01.456Z",
     "durationMs": 1333,
     "cache": "miss",
-    "servedFrom": None,
     "trinoQueryId": "20261108_100000_00012_abcde",
-    "request": {"metrics": ["revenue"]},
+    "request": {"sql": "SELECT AGG(revenue) FROM orders"},
     "sql": "SELECT 1",
 }
 
@@ -2145,7 +2132,6 @@ class TestQueryHistory:
             "finished_at",
             "duration_ms",
             "cache",
-            "served_from",
             "trino_query_id",
             "request",
             "sql",
@@ -2155,7 +2141,7 @@ class TestQueryHistory:
         assert frame["rows"].tolist()[0] == 42
         assert frame["rows"].isna().tolist() == [False, True, False]
         assert str(frame["started_at"].iloc[0]) == "2026-11-08 10:00:00.123000+00:00"
-        assert frame["request"].iloc[0] == {"metrics": ["revenue"]}
+        assert frame["request"].iloc[0] == {"sql": "SELECT AGG(revenue) FROM orders"}
 
     def test_stops_at_the_last_page(self, http, sales):
         http._send_request.reset_mock()
@@ -2193,26 +2179,22 @@ class TestExports:
             "GET", ["project", 119, "semantic", "projects", 7, "exports"]
         )
         assert exports == [SemanticExport.from_response_json(EXPORT_JSON)]
+        assert (exports[0].primary_key, exports[0].event_time) == (
+            ["country", "day"],
+            "day",
+        )
 
     def test_no_exports(self, http, sales):
         http._send_request.return_value = {}
 
         assert sales.exports() == []
 
-    def test_the_listings_rules_fields_stay_off_the_exports(self, http, sales):
-        http._send_request.return_value = {
-            "rulesRevision": "b" * 64,
-            "items": [{**EXPORT_JSON, "policyFree": True}],
-        }
-
-        assert sales.exports() == [SemanticExport.from_response_json(EXPORT_JSON)]
-
     @pytest.mark.parametrize("wait", [False, True])
     def test_run_export_starts_the_job_and_returns_its_execution(
         self, http, sales, mocker, wait
     ):
         http._send_request.return_value = {
-            "jobName": "semantic_export_sales_revenue_daily",
+            "jobName": "semantic_export_sales_revenue_by_country",
             "executionId": 77,
         }
         get_job = mocker.patch(
@@ -2220,7 +2202,7 @@ class TestExports:
         )
         job = get_job.return_value
 
-        result = sales.run_export("revenue_daily", wait=wait)
+        result = sales.run_export("revenue_by_country", wait=wait)
 
         http._send_request.assert_called_with(
             "POST",
@@ -2231,11 +2213,11 @@ class TestExports:
                 "projects",
                 7,
                 "exports",
-                "revenue_daily",
+                "revenue_by_country",
                 "run",
             ],
         )
-        assert get_job.call_args.args[1] == "semantic_export_sales_revenue_daily"
+        assert get_job.call_args.args[1] == "semantic_export_sales_revenue_by_country"
         job._execution_api._get.assert_called_once_with(job, 77)
         execution = job._execution_api._get.return_value
         if wait:
@@ -2250,20 +2232,18 @@ class TestExports:
 
 class TestConnectionInfo:
     CONNECTION = {
-        "environmentId": 7,
-        "graphqlUrl": "https://hopsworks.example.com/semantic-layer/api/graphql",
-        "adbcUrl": "grpc+tls://flight.example.com:18446",
-        "jdbcUrl": "jdbc:arrow-flight-sql://flight.example.com:18446?environmentId=7",
+        "semanticProjectId": 7,
+        "catalog": "semantic_layer",
+        "schema": "sales",
+        "restUrl": "https://hopsworks.example.com/semantic-layer/v2/projects/7",
         "flightHost": "flight.example.com",
         "flightPort": 18446,
-        "env": {
-            "DBT_SL_GRAPHQL_URL_FORMAT": "https://{server_host}/semantic-layer/api/graphql",
-            "DBT_SL_ADBC_URL_FORMAT": "grpc+tls://flight.example.com:18446",
-        },
+        "jdbcUrl": "jdbc:arrow-flight-sql://flight.example.com:18446?environmentid=7",
+        "adbcUri": "grpc+tls://flight.example.com:18446",
         "caPem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
     }
 
-    def test_the_ca_is_written_and_the_env_points_at_it(self, http, sales, tmp_path):
+    def test_the_ca_is_written_and_the_connection_named(self, http, sales, tmp_path):
         http._send_request.return_value = self.CONNECTION
         ca_path = str(tmp_path / "ca.pem")
 
@@ -2275,17 +2255,14 @@ class TestConnectionInfo:
         with open(ca_path) as ca_file:
             assert ca_file.read() == self.CONNECTION["caPem"]
         assert info == {
-            "environment_id": 7,
-            "graphql_url": "https://hopsworks.example.com/semantic-layer/api/graphql",
-            "adbc_url": "grpc+tls://flight.example.com:18446",
-            "jdbc_url": "jdbc:arrow-flight-sql://flight.example.com:18446?environmentId=7",
+            "semantic_project_id": 7,
+            "catalog": "semantic_layer",
+            "schema": "sales",
+            "rest_url": "https://hopsworks.example.com/semantic-layer/v2/projects/7",
             "flight_host": "flight.example.com",
             "flight_port": 18446,
-            "env": {
-                **self.CONNECTION["env"],
-                "SSL_CERT_FILE": ca_path,
-                "REQUESTS_CA_BUNDLE": ca_path,
-            },
+            "jdbc_url": "jdbc:arrow-flight-sql://flight.example.com:18446?environmentid=7",
+            "adbc_uri": "grpc+tls://flight.example.com:18446",
             "ca_path": ca_path,
         }
 
@@ -2307,76 +2284,93 @@ class TestConnectionInfo:
         info = sales.connection_info()
 
         assert info["ca_path"] is None
-        assert info["env"] == self.CONNECTION["env"]
-
-
-def _written(replace):
-    """The write options of an attempt marked 77 of export revenue_daily of semantic project 7, which replaces `replace`."""
-    return {
-        "replace": replace,
-        "commit_properties": {
-            "app_id": "semantic-export-7-revenue_daily",
-            "version": 77,
-        },
-    }
+        assert info["jdbc_url"] == self.CONNECTION["jdbcUrl"]
 
 
 class TestExportJob:
-    @pytest.fixture(autouse=True)
-    def attempt(self, mocker):
-        mocker.patch(
-            "hopsworks_common.core.semantic_layer_api._transaction_version",
-            return_value=77,
-        )
-
     SAVED_QUERY = {
         "name": "revenue_by_country",
         "description": "Daily revenue per country",
-        "metrics": ["revenue"],
-        "groupBy": ["metric_time__DAY", "customer__country"],
+        "sql": "SELECT customer.country AS country, CAST(ordered_at AS DATE) AS day, "
+        "AGG(revenue) AS revenue FROM orders GROUP BY 1, 2",
+        "file": "models/saved/revenue_by_country.sql",
+        "columns": ["country", "day", "revenue"],
+        "definition": "a" * 64,
+        "export": {
+            "name": "revenue_by_country",
+            "exportAs": "TABLE",
+            "featureGroup": "revenue_by_country",
+            "version": 1,
+            "enabled": True,
+            "primaryKey": ["country", "day"],
+            "eventTime": "day",
+            "schedule": "0 0 2 * * ?",
+        },
     }
     ROWS = pa.table(
         {
-            "metric_time__day": pa.array(
+            "country": ["SE", "SE", "NO"],
+            "day": pa.array(
                 [datetime.datetime(2026, 10, d) for d in (20, 30, 31)],
                 pa.timestamp("us"),
             ),
-            "customer__country": ["SE", "SE", "NO"],
             "revenue": [1.0, 2.0, 3.0],
         }
     )
 
     @pytest.fixture
     def job(self, http, mocker, monkeypatch):
-        """A run of export revenue_daily of semantic project 7, against fake control plane, gateway and feature store."""
+        """A run of export revenue_by_country of semantic project 7, against fake control plane, gateway and feature store."""
         monkeypatch.setenv("HOPSWORKS_JOB_EXECUTION_ID", "77")
         monkeypatch.setenv("HOPS_LOGICAL_DATE", "2026-11-07T02:00:00Z")
         export = dict(EXPORT_JSON)
+        saved_query = copy.deepcopy(self.SAVED_QUERY)
         state = SimpleNamespace(
             export=export,
             listing={"items": [export]},
+            saved_query=saved_query,
+            config=saved_query["export"],
+            applied={"applied": True},
             rows=self.ROWS,
-            headers={"X-Semantic-Max-Rows": "1000000"},
+            headers={
+                "X-Semantic-Max-Rows": "1000000",
+                "X-Semantic-Definition": "a" * 64,
+            },
             reports=[],
             started=[],
-            fg=MagicMock(name="FeatureGroup", id=None, version=1, description=None),
+            fg=MagicMock(
+                name="FeatureGroup",
+                id=None,
+                version=1,
+                description=None,
+                primary_key=["day", "country"],
+                event_time="day",
+            ),
+            settled={"applied": True},
         )
+        mocker.patch.object(
+            semantic_layer_api.time, "sleep", side_effect=lambda _: state.slept()
+        )
+        state.slept = lambda: None
 
         def control_plane(method, path, **kwargs):
             if path[-1] == "exports":
                 return state.listing
             if path[-1] == "status":
                 body = json.loads(kwargs["data"])
-                (
-                    state.started if body["status"] == "RUNNING" else state.reports
-                ).append(body)
-                return None
+                if body["status"] == "RUNNING":
+                    state.started.append(body)
+                    if isinstance(state.applied, list):
+                        return {"applied": state.applied.pop(0)}
+                    return state.applied
+                state.reports.append(body)
+                return state.settled
             return SP_JSON
 
         def gateway(method, url, **kwargs):
             if url.endswith("/saved-queries"):
                 return _response(
-                    body={"savedQueries": [self.SAVED_QUERY], "buildId": 12}
+                    body={"savedQueries": [state.saved_query], "buildId": 12}
                 )
             return _response(
                 content=_arrow_stream(state.rows),
@@ -2401,60 +2395,250 @@ class TestExportJob:
         state.fg.insert.side_effect = insert
         return state
 
+    @staticmethod
+    def _queried(http):
+        return [c for c in http._session.request.call_args_list if c.args[0] == "POST"]
+
     def test_the_feature_groups_the_query_read_are_reported_as_parents(self, http, job):
         job.headers = {**job.headers, "X-Semantic-Feature-Groups": "11,12"}
 
-        semantic_layer_api._run_export(7, "revenue_daily", 3)
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert job.reports[-1]["parentFeatureGroupIds"] == [11, 12]
 
     def test_a_run_reports_running_before_it_writes(self, http, job):
-        semantic_layer_api._run_export(7, "revenue_daily", 3)
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
-        assert job.started_before_write == 1
-        assert job.started[0]["status"] == "RUNNING"
-        assert (job.started[0]["generation"], job.started[0]["executionId"]) == (3, 77)
+        assert job.started_before_write == 2, "before the query, and before the write"
+        assert [
+            (r["status"], r["generation"], r["executionId"]) for r in job.started
+        ] == [("RUNNING", 3, 77)] * 2
+
+    @pytest.mark.parametrize("fg_id", [None, 501], ids=["first_run", "later_run"])
+    def test_a_run_superseded_before_its_insert_writes_nothing(self, http, job, fg_id):
+        job.export["featureGroupId"] = job.fg.id = fg_id
+        job.applied = [True, False]
+
+        with pytest.raises(SemanticLayerException, match="nothing was written") as err:
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert err.value.error_code == "SUPERSEDED"
+        assert len(self._queried(http)) == 1
+        job.fg.insert.assert_not_called()
+        assert job.reports == [], "the newer generation's status is left alone"
+
+    def test_a_run_superseded_while_it_writes_fails(self, job):
+        """The insert is the one step a promotion can supersede unnoticed: its rows land, and the run fails."""
+        job.settled = {"applied": False}
+
+        with pytest.raises(
+            SemanticLayerException, match="until the export runs again"
+        ) as err:
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert err.value.error_code == "SUPERSEDED"
+        assert job.started_before_write == 2
+        job.fg.insert.assert_called_once()
+
+    def test_the_last_running_report_is_sent_after_everything_but_the_insert(
+        self, job, mocker
+    ):
+        job.export["featureGroupId"] = 501
+        job.config["lookback"] = "7 days"
+        job.fg.id = 501
+        reported = []
+
+        def has_data():
+            reported.append(("history", len(job.started)))
+            return True
+
+        job.fg._delta_has_data.side_effect = has_data
+        rows_from = semantic_layer_api._rows_from
+
+        def window(*args):
+            reported.append(("window", len(job.started)))
+            return rows_from(*args)
+
+        mocker.patch.object(semantic_layer_api, "_rows_from", side_effect=window)
+
+        semantic_layer_api._run_export(7, "revenue_by_country", 4)
+
+        assert reported == [("history", 1), ("window", 1)]
+        assert job.started_before_write == 2
+
+    @pytest.mark.parametrize(
+        "unserved",
+        [
+            lambda job: job.export.pop("definition"),
+            lambda job: job.saved_query.pop("definition"),
+            lambda job: job.saved_query.update(name="other"),
+        ],
+        ids=["control_plane_lists_no_hash", "gateway_lists_no_hash", "not_served"],
+    )
+    def test_a_definition_not_served_with_its_hash_is_never_run(
+        self, http, job, mocker, unserved
+    ):
+        unserved(job)
+        mocker.patch.object(semantic_layer_api, "_EXPORT_SERVING_SECONDS", 0)
+
+        with pytest.raises(
+            SemanticLayerException, match="still serves another definition"
+        ):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert self._queried(http) == []
+        job.fg.insert.assert_not_called()
+        assert job.reports[-1]["status"] == "FAILED"
+
+    def test_an_answer_without_the_hash_of_its_definition_is_not_written(
+        self, http, job, mocker
+    ):
+        del job.headers["X-Semantic-Definition"]
+        mocker.patch.object(semantic_layer_api, "_EXPORT_SERVING_SECONDS", 0)
+
+        with pytest.raises(
+            SemanticLayerException, match="still serves another definition"
+        ):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert len(self._queried(http)) == 1
+        job.fg.insert.assert_not_called()
+        assert job.reports[-1]["status"] == "FAILED"
+
+    def test_a_run_waits_for_the_gateway_to_serve_its_definition(self, http, job):
+        job.export["definition"] = "b" * 64
+
+        def promoted():
+            job.saved_query["definition"] = "b" * 64
+            job.headers = {**job.headers, "X-Semantic-Definition": "b" * 64}
+
+        job.slept = promoted
+
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert len(self._queried(http)) == 1
+        assert job.reports[-1]["status"] == "SUCCEEDED"
+
+    def test_rows_of_another_definition_are_read_again(self, http, job):
+        job.headers = {**job.headers, "X-Semantic-Definition": "b" * 64}
+
+        def served():
+            job.headers = {**job.headers, "X-Semantic-Definition": "a" * 64}
+
+        job.slept = served
+
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert len(self._queried(http)) == 2
+        job.fg.insert.assert_called_once()
+
+    def test_a_definition_the_gateway_never_serves_fails_the_run(self, job, mocker):
+        job.export["definition"] = "b" * 64
+        mocker.patch.object(semantic_layer_api, "_EXPORT_SERVING_SECONDS", 0)
+
+        with pytest.raises(
+            SemanticLayerException, match="still serves another definition"
+        ):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        job.fg.insert.assert_not_called()
+        assert job.reports[-1]["status"] == "FAILED"
+
+    @pytest.mark.parametrize(
+        ("attribute", "created_with"),
+        [("event_time", "shipped_on"), ("event_time", None), ("primary_key", ["day"])],
+    )
+    def test_a_target_created_with_other_keys_is_not_written(
+        self, job, attribute, created_with
+    ):
+        job.fg.id = job.export["featureGroupId"] = 501
+        setattr(job.fg, attribute, created_with)
+
+        with pytest.raises(
+            SemanticLayerException, match="Give the export another version"
+        ):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        job.fg.insert.assert_not_called()
+        assert job.reports[-1]["status"] == "FAILED"
+
+    @pytest.mark.parametrize(
+        ("read", "versions", "noted"),
+        [
+            ("11,12", None, True),
+            ("11,12", '{"11":4,"12":9}', False),
+            ("11", None, True),
+            ("11", '{"11":4}', False),
+            ("", None, False),
+        ],
+    )
+    def test_sources_read_unpinned_are_noted(self, job, read, versions, noted):
+        job.headers = {**job.headers, "X-Semantic-Feature-Groups": read}
+        if versions:
+            job.headers["X-Semantic-Source-Versions"] = versions
+
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert ("not read at one version each" in job.reports[-1]["message"]) is noted
+
+    @pytest.mark.parametrize(
+        "answer",
+        [{"applied": False}, None, {}, {"applied": "true"}],
+        ids=["refused", "no_body", "no_field", "not_a_boolean"],
+    )
+    def test_a_running_report_not_applied_stops_the_run_before_any_query(
+        self, http, job, answer
+    ):
+        job.applied = answer
+
+        with pytest.raises(SemanticLayerException, match="nothing was written") as err:
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert err.value.error_code == "SUPERSEDED"
+        http._session.request.assert_not_called()
+        job.fs.get_or_create_feature_group.assert_not_called()
+        assert len(job.started) == 1
+        assert job.reports == []
 
     def test_sql_metadata_that_is_not_utf8_does_not_fail_the_run(self, http, job):
         job.rows = job.rows.replace_schema_metadata({"hopsworks.semantic.sql": b"\xff"})
 
-        semantic_layer_api._run_export(7, "revenue_daily", 3)
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert len(job.written) == 3
 
     def test_a_query_that_read_no_feature_group_reports_no_parents(self, http, job):
-        semantic_layer_api._run_export(7, "revenue_daily", 3)
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert job.reports[-1]["parentFeatureGroupIds"] == []
 
     def test_the_first_run_creates_the_feature_group_with_every_row(self, http, job):
-        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         method, url, kwargs = _gateway_call(http)
         assert (method, url) == (
             "POST",
-            "https://hopsworks.example.com:443/semantic-layer/v1/projects/7/query",
+            "https://hopsworks.example.com:443/semantic-layer/v2/projects/7/query",
         )
         assert json.loads(kwargs["data"]) == {
             "savedQuery": "revenue_by_country",
             "cache": False,
-            "useExports": False,
             "pinVersions": True,
         }
         assert kwargs["headers"]["Accept"] == "application/vnd.apache.arrow.stream"
         job.fs.get_or_create_feature_group.assert_called_once_with(
-            name="revenue_daily",
+            name="revenue_by_country",
             version=1,
             description="Daily revenue per country",
-            primary_key=["customer__country"],
-            event_time="metric_time__day",
+            primary_key=["country", "day"],
+            event_time="day",
             time_travel_format="DELTA",
             online_enabled=False,
             statistics_config=False,
         )
-        assert job.write_options == _written(True)
+        assert job.write_options == {"replace": True}
         assert len(job.written) == 3
-        assert str(job.written["customer__country"].dtype) == "string[pyarrow]"
+        assert str(job.written["country"].dtype) == "string[pyarrow]"
         assert job.reports == [report]
         assert report == {
             "generation": 3,
@@ -2464,7 +2648,7 @@ class TestExportJob:
             "parentFeatureGroupIds": [],
             "rows": 3,
             "status": "SUCCEEDED",
-            "message": "Created feature group revenue_daily version 1.",
+            "message": "Created feature group revenue_by_country version 1.",
         }
         assert http._send_request.call_args_list[-1].args[:2] == (
             "PUT",
@@ -2475,46 +2659,106 @@ class TestExportJob:
                 "projects",
                 7,
                 "exports",
-                "revenue_daily",
+                "revenue_by_country",
                 "status",
             ],
         )
 
+    def test_the_keys_are_those_of_the_saved_querys_export_config(self, job):
+        job.export.update(primaryKey=["country"], eventTime=None)
+        job.config.update(primaryKey=["day", "country"], eventTime="day")
+
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        kwargs = job.fs.get_or_create_feature_group.call_args.kwargs
+        assert (kwargs["primary_key"], kwargs["event_time"]) == (
+            ["day", "country"],
+            "day",
+        )
+
+    def test_a_feature_group_without_keys(self, job):
+        job.config.update(primaryKey=[], eventTime=None)
+
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        kwargs = job.fs.get_or_create_feature_group.call_args.kwargs
+        assert (kwargs["primary_key"], kwargs["event_time"]) == ([], None)
+        assert report["status"] == "SUCCEEDED"
+
+    def test_a_saved_query_served_without_its_export_fails_before_the_query(
+        self, http, job
+    ):
+        job.saved_query.pop("export")
+
+        with pytest.raises(
+            SemanticLayerException, match="not served with an export config"
+        ):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert self._queried(http) == []
+        job.fs.get_or_create_feature_group.assert_not_called()
+        assert job.reports[0]["status"] == "FAILED"
+
+    def test_a_lookback_without_an_event_time_fails_before_the_query(self, http, job):
+        job.config.update(lookback="7 days", eventTime=None)
+
+        with pytest.raises(SemanticLayerException, match="needs an event_time"):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert self._queried(http) == []
+        assert job.reports[0]["status"] == "FAILED"
+
+    def test_a_key_the_saved_query_does_not_return_fails_before_writing(self, job):
+        job.config["primaryKey"] = ["country", "region"]
+
+        with pytest.raises(SemanticLayerException, match="names region"):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        job.fs.get_or_create_feature_group.assert_not_called()
+        assert job.reports[0]["status"] == "FAILED"
+
     def test_a_later_run_with_a_lookback_replaces_the_window_only(self, job):
-        job.export.update(featureGroupId=501, lookback="7 days")
+        job.export["featureGroupId"] = 501
+        job.config["lookback"] = "7 days"
         job.fg.id = 501
 
-        report = semantic_layer_api._run_export(7, "revenue_daily", 4)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 4)
 
         # 2026-11-07T02:00 minus 7 days, truncated to the day.
         start = datetime.datetime(2026, 10, 31)
-        assert job.write_options == _written(start)
-        assert job.written["customer__country"].tolist() == ["NO"]
+        assert job.write_options == {"replace": start}
+        assert job.written["country"].tolist() == ["NO"]
         assert (report["status"], report["rows"]) == ("SUCCEEDED", 1)
         assert report["message"] == "Replaced the rows from 2026-10-31T00:00:00Z on."
 
-    def test_an_empty_window_replaces_the_window_with_nothing(self, job):
-        job.export.update(featureGroupId=501, lookback="1 day")
+    def test_the_control_planes_lookback_is_not_the_one_applied(self, job):
+        job.export.update(featureGroupId=501, lookback="7 days")
         job.fg.id = 501
 
-        report = semantic_layer_api._run_export(7, "revenue_daily", 4)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 4)
 
-        assert job.write_options == _written(datetime.datetime(2026, 11, 6))
+        assert job.write_options == {"replace": True}
+        assert report["message"] == "Replaced every row."
+
+    def test_an_empty_window_replaces_the_window_with_nothing(self, job):
+        job.export["featureGroupId"] = 501
+        job.config["lookback"] = "1 day"
+        job.fg.id = 501
+
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 4)
+
+        assert job.write_options == {"replace": datetime.datetime(2026, 11, 6)}
         assert len(job.written) == 0
-        assert list(job.written.columns) == [
-            "metric_time__day",
-            "customer__country",
-            "revenue",
-        ]
+        assert list(job.written.columns) == ["country", "day", "revenue"]
         assert report["rows"] == 0
 
     def test_a_later_run_without_a_lookback_replaces_every_row(self, job):
         job.export["featureGroupId"] = 501
         job.fg.id = 501
 
-        report = semantic_layer_api._run_export(7, "revenue_daily", 4)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 4)
 
-        assert job.write_options == _written(True)
+        assert job.write_options == {"replace": True}
         assert report["message"] == "Replaced every row."
 
     @pytest.mark.parametrize(
@@ -2530,7 +2774,7 @@ class TestExportJob:
         job.headers = headers
 
         with pytest.raises(SemanticLayerException, match="gateway's cap") as err:
-            semantic_layer_api._run_export(7, "revenue_daily", 3)
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert err.value.error_code == "TRUNCATED"
         job.fs.get_or_create_feature_group.assert_not_called()
@@ -2545,13 +2789,12 @@ class TestExportJob:
         gateway.chunks, gateway.ends_body = answer
 
         with pytest.raises(SemanticLayerException, match="cut off"):
-            semantic_layer_api._run_export(7, "revenue_daily", 3)
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         job.fs.get_or_create_feature_group.assert_not_called()
         job.fg.insert.assert_not_called()
         assert [(r["status"], r["rows"]) for r in job.reports] == [("FAILED", None)]
         assert "cut off" in job.reports[0]["message"]
-        assert "materialization" not in job.reports[0]
 
     def test_a_complete_answer_from_the_gateway_is_written(self, job, gateway):
         gateway.saved_queries = {"savedQueries": [self.SAVED_QUERY], "buildId": 12}
@@ -2559,14 +2802,18 @@ class TestExportJob:
         stream = _arrow_stream(self.ROWS)
         gateway.chunks = [stream[:200], stream[200:]]
 
-        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert (report["status"], report["rows"]) == ("SUCCEEDED", 3)
 
     def test_a_result_below_the_cap_is_written(self, job):
-        job.headers = {"X-Semantic-Truncated": "false", "X-Semantic-Max-Rows": "4"}
+        job.headers = {
+            **job.headers,
+            "X-Semantic-Truncated": "false",
+            "X-Semantic-Max-Rows": "4",
+        }
 
-        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert report["status"] == "SUCCEEDED"
 
@@ -2578,7 +2825,7 @@ class TestExportJob:
         job.fg.id = 501
 
         with pytest.raises(SemanticLayerException, match="did not create it"):
-            semantic_layer_api._run_export(7, "revenue_daily", 3)
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         job.fg.insert.assert_not_called()
         assert job.reports[0]["status"] == "TARGET_EXISTS"
@@ -2586,31 +2833,33 @@ class TestExportJob:
 
     def test_a_description_does_not_make_a_feature_group_the_exports(self, job):
         job.fg.id = 501
-        job.fg.description = "[semantic export 7/revenue_daily]"
+        job.fg.description = "[semantic export 7/revenue_by_country]"
 
         with pytest.raises(SemanticLayerException, match="did not create it"):
-            semantic_layer_api._run_export(7, "revenue_daily", 3)
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         job.fg.insert.assert_not_called()
 
     def test_a_lookback_run_fills_a_feature_group_that_holds_no_data(self, job):
-        job.export.update(featureGroupId=501, lookback="7 days")
+        job.export["featureGroupId"] = 501
+        job.config["lookback"] = "7 days"
         job.fg.id = 501
         job.fg._delta_has_data.return_value = False
 
-        report = semantic_layer_api._run_export(7, "revenue_daily", 4)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 4)
 
-        assert job.write_options == _written(True)
+        assert job.write_options == {"replace": True}
         assert len(job.written) == 3
         assert report["message"] == "Wrote every row: the feature group held none."
 
     def test_a_lookback_run_fails_when_the_table_cannot_be_read(self, job):
-        job.export.update(featureGroupId=501, lookback="7 days")
+        job.export["featureGroupId"] = 501
+        job.config["lookback"] = "7 days"
         job.fg.id = 501
         job.fg._delta_has_data.side_effect = OSError("HopsFS is down")
 
         with pytest.raises(OSError, match="HopsFS is down"):
-            semantic_layer_api._run_export(7, "revenue_daily", 4)
+            semantic_layer_api._run_export(7, "revenue_by_country", 4)
 
         job.fg.insert.assert_not_called()
         assert job.reports[0]["status"] == "FAILED"
@@ -2619,7 +2868,7 @@ class TestExportJob:
         job.fg.insert.side_effect = RuntimeError("HopsFS is down")
 
         with pytest.raises(RuntimeError, match="HopsFS is down"):
-            semantic_layer_api._run_export(7, "revenue_daily", 3)
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert job.reports[0]["status"] == "FAILED"
         assert job.reports[0]["message"] == "HopsFS is down"
@@ -2632,49 +2881,17 @@ class TestExportJob:
         job.fg.insert.side_effect = insert
 
         with pytest.raises(RuntimeError):
-            semantic_layer_api._run_export(7, "revenue_daily", 3)
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         assert (job.reports[0]["status"], job.reports[0]["featureGroupId"]) == (
             "FAILED",
             501,
         )
 
-    def test_a_lookback_without_metric_time_fails(self, job):
-        job.export["lookback"] = "7 days"
-        job.rows = job.rows.drop_columns(["metric_time__day"])
-
-        with pytest.raises(SemanticLayerException, match="group by metric_time"):
-            semantic_layer_api._run_export(7, "revenue_daily", 3)
-
-        assert job.reports[0]["status"] == "FAILED"
-
-    def test_a_custom_grain_falls_back_to_replacing_every_row(self, job):
-        job.export.update(featureGroupId=501, lookback="7 days")
-        job.fg.id = 501
-        job.rows = job.rows.rename_columns(
-            ["metric_time__fiscal_quarter", "customer__country", "revenue"]
-        )
-
-        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
-
-        assert job.write_options == _written(True)
-        assert "custom granularity" in report["message"]
-
-    def test_without_other_group_bys_metric_time_is_the_key(self, job):
-        job.rows = job.rows.drop_columns(["customer__country"])
-
-        semantic_layer_api._run_export(7, "revenue_daily", 3)
-
-        kwargs = job.fs.get_or_create_feature_group.call_args.kwargs
-        assert (kwargs["primary_key"], kwargs["event_time"]) == (
-            ["metric_time__day"],
-            "metric_time__day",
-        )
-
     def test_a_run_without_a_logical_date_uses_now(self, job, monkeypatch):
         monkeypatch.delenv("HOPS_LOGICAL_DATE")
 
-        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 3)
 
         logical = datetime.datetime.fromisoformat(report["logicalTime"][:-1])
         assert abs(
@@ -2686,171 +2903,37 @@ class TestExportJob:
             semantic_layer_api._run_export(7, "nope", 3)
 
         http._session.request.assert_not_called()
+        assert job.started == []
         assert job.reports == []
-
-
-class TestExportMaterialization:
-    """What a run reports it materialised (HWORKS-3740 API contract §3, runner steps 1 to 4)."""
-
-    RULES = "b" * 64
-
-    @pytest.fixture
-    def run(self, http, mocker, monkeypatch):
-        job = TestExportJob.job.__wrapped__(TestExportJob(), http, mocker, monkeypatch)
-        job.export.update(featureGroupId=501, policyFree=True)
-        job.fg.id = 501
-        job.listing["rulesRevision"] = self.RULES
-        job.listing["items"].insert(
-            0, {**EXPORT_JSON, "name": "other", "policyFree": True}
-        )
-        job.headers = {
-            **job.headers,
-            "X-Semantic-Build": "12",
-            "X-Semantic-Definition": "a" * 64,
-            "X-Semantic-Source-Versions": '{"11":4,"12":0}',
-            "X-Semantic-Feature-Groups": "11",
-        }
-        job.output_version = mocker.patch(
-            "hopsworks_common.core.semantic_layer_api._output_version", return_value=9
-        )
-        mocker.patch(
-            "hopsworks_common.core.semantic_layer_api._transaction_version",
-            return_value=77,
-        )
-        return job
-
-    def test_a_full_refresh_run_reports_what_it_materialised(self, http, run):
-        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
-
-        assert report["materialization"] == {
-            "buildId": 12,
-            "definition": "a" * 64,
-            "sourceVersions": {"11": 4, "12": 0},
-            "featureGroupId": 501,
-            "outputVersion": 9,
-            "outputColumns": ["metric_time__day", "customer__country", "revenue"],
-            "rulesRevision": self.RULES,
-        }
-        run.output_version.assert_called_once_with(
-            run.fg, "semantic-export-7-revenue_daily", 77
-        )
-        assert run.write_options == _written(True)
-        assert "materialization" not in run.started[0]
-        assert [
-            c.args for c in http._send_request.call_args_list if c.args[0] == "GET"
-        ] == [
-            ("GET", ["project", 119, "semantic", "projects", 7]),
-            ("GET", ["project", 119, "semantic", "projects", 7, "exports"]),
-        ]
-
-    @pytest.mark.parametrize(
-        "change",
-        [
-            lambda run: run.export.update(lookback="7 days"),
-            lambda run: run.listing.pop("rulesRevision"),
-            lambda run: run.export.update(policyFree=False),
-            lambda run: run.export.pop("policyFree"),
-            lambda run: run.headers.pop("X-Semantic-Source-Versions"),
-            lambda run: run.headers.update({"X-Semantic-Feature-Groups": "11,13"}),
-            lambda run: run.headers.update({"X-Semantic-Source-Versions": "{}"}),
-            lambda run: run.headers.pop("X-Semantic-Definition"),
-            lambda run: run.headers.pop("X-Semantic-Build"),
-            lambda run: setattr(run.output_version, "return_value", None),
-        ],
-        ids=[
-            "lookback",
-            "no_rules_revision",
-            "not_policy_free",
-            "no_policy_free",
-            "unpinned",
-            "a_source_not_pinned",
-            "no_sources",
-            "no_definition",
-            "no_build",
-            "output_commit_not_found",
-        ],
-    )
-    def test_any_condition_failing_reports_none(self, run, change):
-        change(run)
-
-        report = semantic_layer_api._run_export(7, "revenue_daily", 3)
-
-        assert report["status"] == "SUCCEEDED"
-        assert "materialization" not in report
-
-
-def test_each_write_attempt_has_its_own_transaction_version():
-    versions = {semantic_layer_api._transaction_version() for _ in range(1000)}
-    assert len(versions) == 1000
-    assert all(0 <= v < 2**63 for v in versions)
-
-
-class TestOutputVersion:
-    def test_the_feature_group_finds_the_commit(self):
-        fg = MagicMock()
-        fg._delta_transaction_commit.return_value = 2
-
-        assert (
-            semantic_layer_api._output_version(fg, "semantic-export-7-daily", 77) == 2
-        )
-        fg._delta_transaction_commit.assert_called_once_with(
-            "semantic-export-7-daily", 77, semantic_layer_api._OUTPUT_VERSION_SEARCH
-        )
-
-    def test_an_unreadable_log(self):
-        fg = MagicMock()
-        fg._delta_transaction_commit.side_effect = OSError("HopsFS is down")
-
-        assert (
-            semantic_layer_api._output_version(fg, "semantic-export-7-daily", 77)
-            is None
-        )
 
 
 class TestExportWindow:
     @pytest.mark.parametrize(
-        ("lookback", "grain", "start"),
+        ("lookback", "start"),
         [
-            ("7 days", "day", datetime.datetime(2026, 10, 31)),
-            ("1 day", "hour", datetime.datetime(2026, 11, 6, 2)),
-            ("2 weeks", "week", datetime.datetime(2026, 10, 19)),
-            ("1 month", "month", datetime.datetime(2026, 10, 1)),
-            ("1 quarter", "quarter", datetime.datetime(2026, 7, 1)),
-            ("1 year", "year", datetime.datetime(2025, 1, 1)),
-            (" 3 Hours ", "minute", datetime.datetime(2026, 11, 6, 23, 30)),
+            ("7 days", datetime.datetime(2026, 10, 31)),
+            ("1 day", datetime.datetime(2026, 11, 6)),
+            (" 3 Hours ", datetime.datetime(2026, 11, 6, 23)),
+            ("2 weeks", datetime.datetime(2026, 10, 19)),
+            ("1 month", datetime.datetime(2026, 10, 1)),
         ],
     )
-    def test_the_window_starts_a_lookback_before_truncated_to_the_grain(
-        self, lookback, grain, start
+    def test_the_window_starts_a_lookback_before_truncated_to_its_unit(
+        self, lookback, start
     ):
         logical = datetime.datetime(2026, 11, 7, 2, 30, 15)
 
-        assert semantic_layer_api._window_start(logical, lookback, grain) == start
-
-    def test_month_arithmetic_keeps_the_month_end(self):
-        assert semantic_layer_api._window_start(
-            datetime.datetime(2026, 3, 31, 12), "1 month", "day"
-        ) == datetime.datetime(2026, 2, 28)
-
-    @pytest.mark.parametrize("lookback", ["seven days", "7", "7 fortnights", "-1 day"])
-    def test_a_lookback_that_is_not_a_count_and_a_grain_is_refused(self, lookback):
-        with pytest.raises(SemanticLayerException, match="is not a number and a grain"):
-            semantic_layer_api._window_start(
-                datetime.datetime(2026, 11, 7), lookback, "day"
-            )
+        assert semantic_layer_api._window_start(logical, lookback) == start
 
     @pytest.mark.parametrize(
-        ("columns", "found"),
-        [
-            (["metric_time__day", "c"], ("metric_time__day", "day")),
-            (["c", "metric_time__MONTH"], ("metric_time__MONTH", "month")),
-            (["metric_time__extract_dow", "c"], (None, None)),
-            (["metric_time"], ("metric_time", None)),
-            (["booking__metric_time__day"], (None, None)),
-        ],
+        "lookback",
+        ["seven days", "7", "7 fortnights", "-1 day", "1 quarter", "30 minutes"],
     )
-    def test_the_metric_time_column(self, columns, found):
-        assert semantic_layer_api._metric_time(columns) == found
+    def test_a_lookback_that_is_not_a_count_and_a_unit_is_refused(self, lookback):
+        with pytest.raises(
+            SemanticLayerException, match="is not a count of hours, days, weeks"
+        ):
+            semantic_layer_api._window_start(datetime.datetime(2026, 11, 7), lookback)
 
     def test_rows_from_keeps_dates_and_aware_timestamps_at_or_after_the_start(self):
         table = pa.table(

@@ -15,13 +15,13 @@
 #
 """Semantic layer tools: discover and query the metrics a project defines over its feature groups.
 
-The names and arguments follow dbt-mcp's semantic layer tools, so an agent written for dbt finds the same tools here.
-Tabular answers are CSV, cut at `MAX_RESPONSE_CHARS` characters, as dbt-mcp does.
+A query is MetricFlow SQL, which the semantic gateway compiles to Trino SQL and runs as the logged-in user.
+Tabular answers are CSV, cut at `MAX_RESPONSE_CHARS` characters.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import hopsworks
 from fastmcp import (
@@ -41,13 +41,13 @@ from hopsworks_common.client.exceptions import (
     SemanticLayerException,
 )
 from hopsworks_common.core.semantic_layer_text import (
+    _catalog_csv,
     _csv,
-    _dimension_values_csv,
-    _dimensions_csv,
-    _entities_csv,
+    _frame_csv,
     _metrics_csv,
-    _query_csv,
+    _objects_json,
     _saved_queries_csv,
+    _search_csv,
 )
 
 
@@ -107,12 +107,53 @@ def _semantic_projects() -> list[SemanticProject]:
     return result
 
 
-def _query(semantic_project: str, **kwargs: Any) -> str:
-    return _query_csv(_semantic_project(semantic_project), **kwargs)
+def _query(
+    semantic_project: str,
+    limit: int,
+    sql: str | None = None,
+    saved_query: str | None = None,
+) -> str:
+    """The first `limit` rows of a query as CSV, then a line for each way the answer is incomplete: rows past `limit`, and a result the gateway's row cap cut."""
+    result = _semantic_project(semantic_project).execute(
+        sql, saved_query=saved_query, dataframe_type="pandas"
+    )
+    df = result.rows
+    text = _frame_csv(df.head(limit))
+    if len(df) > limit:
+        text += (
+            f"... the first {limit} of {len(df)} rows: "
+            "add a LIMIT, a WHERE clause or group by less to see the rest.\n"
+        )
+    if result.truncated:
+        # An Arrow result that exactly fills the cap is flagged too, so the flag is not proof of more.
+        text += (
+            f"... the semantic layer cut the result at its row limit, {len(df)} rows, so there may be more: "
+            "narrow the query before drawing a conclusion from it.\n"
+        )
+    return text
+
+
+def _search(
+    semantic_project: str,
+    query: str,
+    types: list[str] | None,
+    limit: int,
+    offset: int,
+) -> str:
+    found = _semantic_project(semantic_project).search(
+        query, limit=limit, offset=offset, types=types
+    )
+    text = _search_csv(found)
+    if found.get("next_offset") is not None:
+        text += (
+            f"... {found.get('total')} results match: "
+            f"ask again with offset {found['next_offset']} for the next ones.\n"
+        )
+    return text
 
 
 class SemanticLayerTools:
-    """Tools for the semantic layer: governed metrics over feature groups, discovered and queried by dimension and time grain."""
+    """Tools for the semantic layer: governed metrics over feature groups, found by search and queried with MetricFlow SQL."""
 
     def __init__(self, mcp: FastMCP):
         """Register the semantic layer tools.
@@ -127,12 +168,12 @@ class SemanticLayerTools:
             self.list_saved_queries,
             self.list_exports,
             self.list_query_history,
-            self.get_dimensions,
-            self.get_entities,
-            self.get_dimension_values,
-            self.query_metrics,
-            self.query_saved_query,
-            self.get_metrics_compiled_sql,
+            self.get_semantic_catalog,
+            self.search_semantic_layer,
+            self.get_semantic_objects,
+            self.query_semantic_layer,
+            self.run_saved_query,
+            self.get_compiled_sql,
             self.get_semantic_project_tags,
             self.validate_semantic_project,
         ):
@@ -148,7 +189,7 @@ class SemanticLayerTools:
     ) -> list[SemanticProject]:
         """List the current project's semantic projects, each with the build that answers its queries.
 
-        A semantic project is a set of metric definitions (dbt or MetricFlow YAML) over feature groups; every other semantic layer tool takes its name.
+        A semantic project is a set of MetricFlow definitions over feature groups; every other semantic layer tool takes its name.
         `stale` is set while the newest compile is invalid or still running, so answers come from an older build.
 
         Parameters:
@@ -167,7 +208,10 @@ class SemanticLayerTools:
         tag: list[str] | None = None,
         ctx: Context | None = None,
     ) -> str:
-        """List the metrics a semantic project serves, as CSV with the columns name, type, label, description and tags.
+        """List the metrics a semantic project serves, as CSV with the columns table, metric, label, description, datatype, expr, group_by and tags.
+
+        A metric is read from its table with `SELECT AGG(<metric>) FROM <table>`; get_semantic_catalog lists what that table can be grouped and filtered by.
+        A metric with a `group_by`, such as a running total, answers only a query that selects and groups by those columns.
 
         Parameters:
             semantic_project: Name of the semantic project.
@@ -180,20 +224,20 @@ class SemanticLayerTools:
         if ctx:
             await ctx.info(f"Listing the metrics of {semantic_project}...")
         return await run_sdk(
-            lambda: _metrics_csv(_semantic_project(semantic_project), tag=tag)
+            lambda: _metrics_csv(_semantic_project(semantic_project), tags=tag)
         )
 
     async def list_saved_queries(
         self, semantic_project: str, ctx: Context | None = None
     ) -> str:
-        """List the saved queries a semantic project defines, as CSV: named metric queries its owners agreed on, run with query_saved_query.
+        """List the saved queries a semantic project defines, as CSV: named queries its owners agreed on, run with run_saved_query or read as a table, `SELECT ... FROM <name>`.
 
         Parameters:
             semantic_project: Name of the semantic project.
             ctx: The MCP context, provided automatically.
 
         Returns:
-            CSV with the columns name, label, description, metrics and group_by, the last two space-separated.
+            CSV with the columns name, label, description, columns (space-separated) and sql (its MetricFlow SQL).
         """
         if ctx:
             await ctx.info(f"Listing the saved queries of {semantic_project}...")
@@ -211,7 +255,7 @@ class SemanticLayerTools:
             ctx: The MCP context, provided automatically.
 
         Returns:
-            CSV with the columns name, saved_query, feature_group, version, schedule (Quartz cron, empty when the export runs on demand only), lookback, enabled, last_status, last_run, last_rows and last_message; last_status TRUNCATED or TARGET_EXISTS means the last run wrote nothing.
+            CSV with the columns name, saved_query, feature_group, version, primary_key (space-separated), event_time, schedule (Quartz cron, empty when the export runs on demand only), lookback, enabled, last_status, last_run, last_rows and last_message; last_status TRUNCATED or TARGET_EXISTS means the last run wrote nothing.
         """
         if ctx:
             await ctx.info(f"Listing the exports of {semantic_project}...")
@@ -221,6 +265,8 @@ class SemanticLayerTools:
             "saved_query",
             "feature_group",
             "version",
+            "primary_key",
+            "event_time",
             "schedule",
             "lookback",
             "enabled",
@@ -254,7 +300,7 @@ class SemanticLayerTools:
             ctx: The MCP context, provided automatically.
 
         Returns:
-            CSV with the columns started_at, user, surface (REST, FLIGHT or BI), status, duration_ms, rows, cache (hit, miss or bypass), error, request (the normalized query as JSON, empty once the history has dropped it) and execution_id.
+            CSV with the columns started_at, user, surface (REST or FLIGHT), status, duration_ms, rows, cache (hit, miss or bypass), error, request (what was asked, the statement or the saved query, as JSON, empty once the history has dropped it) and execution_id.
         """
         if ctx:
             await ctx.info(f"Listing the query history of {semantic_project}...")
@@ -278,189 +324,151 @@ class SemanticLayerTools:
         rows = frame[columns].astype(object).where(frame[columns].notna(), None)
         return _csv(columns, rows.itertuples(index=False, name=None))
 
-    async def get_dimensions(
+    async def get_semantic_catalog(
         self,
         semantic_project: str,
-        metrics: list[str],
+        table: str | None = None,
         ctx: Context | None = None,
     ) -> str:
-        """List the dimensions every one of the metrics can be grouped and filtered by, as CSV.
+        """List the fields of a semantic project's tables, as CSV: everything a MetricFlow SQL query can name.
 
-        A time dimension, `metric_time` included, takes a grain suffix in a query, such as `metric_time__month`.
+        `kind` says how a statement reads a field: a column, calculation, attribute, key or role by its name, a metric with `AGG(<field>)`, and a relationship, or a role with a target, as `<field>.<a field of the target table>`.
 
         Parameters:
             semantic_project: Name of the semantic project.
-            metrics: Metric names.
+            table: Name of one table, from list_metrics; without it every table is listed.
             ctx: The MCP context, provided automatically.
 
         Returns:
-            CSV with the columns name, type, granularities (space-separated), entity_path and description.
+            CSV with the columns table, type (dataset, entity, constellation or saved_query), field, kind, datatype, target and description.
         """
         if ctx:
-            await ctx.info(f"Listing the dimensions of {', '.join(metrics)}...")
+            await ctx.info(f"Reading the catalog of {semantic_project}...")
         return await run_sdk(
-            lambda: _dimensions_csv(_semantic_project(semantic_project), metrics)
+            lambda: _catalog_csv(_semantic_project(semantic_project).catalog(table))
         )
 
-    async def get_entities(
+    async def search_semantic_layer(
         self,
         semantic_project: str,
-        metrics: list[str] | None = None,
+        query: str,
+        types: list[str] | None = None,
+        limit: int = 10,
+        offset: int = 0,
         ctx: Context | None = None,
     ) -> str:
-        """List the entities, the keys that join semantic models, which metrics can also be grouped by, as CSV.
+        """Search a semantic project's definitions by name, label and description, best match first.
+
+        Use it to find the tables and fields a question is about; get_semantic_objects gives the definition behind an id.
 
         Parameters:
             semantic_project: Name of the semantic project.
-            metrics: Metric names, or none for the entities of every semantic model.
+            query: Words to search for, such as `revenue` or `customer country`.
+            types: Object types to keep, such as `Dataset`, `Calculation`, `Metric`, `Relationship` or `Page`; every type by default.
+            limit: Maximum number of results, from 1 to 100.
+            offset: Number of results to skip, to read the next page.
             ctx: The MCP context, provided automatically.
 
         Returns:
-            CSV with the columns name, entity_path and description.
+            CSV with the columns id, type, label, description, parent (the id of a field's table) and score, then a line with the next offset when more results match.
         """
         if ctx:
-            await ctx.info(f"Listing the entities of {semantic_project}...")
-        return await run_sdk(
-            lambda: _entities_csv(_semantic_project(semantic_project), metrics)
-        )
+            await ctx.info(f"Searching {semantic_project} for {query}...")
+        return await run_sdk(_search, semantic_project, query, types, limit, offset)
 
-    async def get_dimension_values(
+    async def get_semantic_objects(
         self,
         semantic_project: str,
-        dimension: str,
-        metrics: list[str] | None = None,
+        ids: list[str],
+        ctx: Context | None = None,
+    ) -> str:
+        """Return the definitions of objects of a semantic project, by id.
+
+        Parameters:
+            semantic_project: Name of the semantic project.
+            ids: One to 100 ids, from search_semantic_layer or written by kind and name, such as `dataset:orders`, `metric:orders:revenue` or `entity:customer`.
+            ctx: The MCP context, provided automatically.
+
+        Returns:
+            JSON, each id to its definition (`id`, `type`, `label`, `description`, `meta` and the type's `spec`, such as a metric's expression or a relationship's target and key), or to null when there is no such object.
+        """
+        if ctx:
+            await ctx.info(f"Reading {len(ids)} definitions of {semantic_project}...")
+        return await run_sdk(
+            lambda: _objects_json(_semantic_project(semantic_project).get_objects(ids))
+        )
+
+    async def query_semantic_layer(
+        self,
+        semantic_project: str,
+        sql: str,
         limit: int = 100,
         ctx: Context | None = None,
     ) -> str:
-        """List the distinct values of a dimension, for example to write a filter, as one CSV column.
+        """Run one MetricFlow SQL query on Trino as the logged-in user and return its rows as CSV.
+
+        Prefer this to writing SQL over feature groups: the definitions hold the joins and aggregations the owners agreed on.
+        MetricFlow SQL is SQL over the semantic project's tables: read a metric with `AGG(<metric>)`, and a field of a related table as `<relationship>.<field>`, with no JOIN.
+        For example: `SELECT customer.country, DATE_TRUNC('month', ordered_at) AS month, AGG(revenue) FROM orders WHERE status = 'paid' GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20`.
 
         Parameters:
             semantic_project: Name of the semantic project.
-            dimension: Qualified dimension name, such as `customer__country`.
-            metrics: Metric names whose semantic models restrict the values, or none for every value.
-            limit: Maximum number of values.
+            sql: One SELECT statement over the tables and fields of get_semantic_catalog.
+            limit: Maximum number of rows returned; the statement's own LIMIT bounds what is computed.
             ctx: The MCP context, provided automatically.
 
         Returns:
-            CSV with one column named after the dimension.
+            The rows as CSV, one column per selected expression: the first `limit` rows within MAX_RESPONSE_CHARS characters, then a line saying so when some were left out or the semantic layer's own row limit cut the result.
         """
         if ctx:
-            await ctx.info(f"Reading the values of {dimension}...")
-        return await run_sdk(
-            lambda: _dimension_values_csv(
-                _semantic_project(semantic_project),
-                dimension,
-                metrics=metrics,
-                limit=limit,
-            )
-        )
+            await ctx.info(f"Querying {semantic_project}...")
+        return await run_sdk(_query, semantic_project, limit, sql=sql)
 
-    async def query_metrics(
-        self,
-        semantic_project: str,
-        metrics: list[str],
-        group_by: list[str] | None = None,
-        where: list[str] | None = None,
-        order_by: list[str] | None = None,
-        limit: int | None = 100,
-        ctx: Context | None = None,
-    ) -> str:
-        """Run a metric query on Trino as the logged-in user and return its rows as CSV.
-
-        Prefer this to writing SQL over feature groups: the metric definitions hold the joins, filters and aggregations the owners agreed on.
-
-        Parameters:
-            semantic_project: Name of the semantic project.
-            metrics: Metric names.
-            group_by: Qualified group-bys, such as `metric_time__month` or `customer__country`; a time dimension takes a grain suffix from `__day` to `__year`.
-            where: Filters in MetricFlow's syntax, combined with AND, such as `{{ Dimension('customer__country') }} = 'SE'`.
-            order_by: Metric or group-by names; a leading `-` sorts descending.
-            limit: Maximum number of rows.
-            ctx: The MCP context, provided automatically.
-
-        Returns:
-            The rows as CSV, one column per group-by and metric: the whole rows within MAX_RESPONSE_CHARS characters, then a line saying so when some were left out.
-        """
-        if ctx:
-            await ctx.info(f"Querying {', '.join(metrics)} on {semantic_project}...")
-        return await run_sdk(
-            _query,
-            semantic_project,
-            metrics=metrics,
-            group_by=group_by,
-            where=where,
-            order_by=order_by,
-            limit=limit,
-        )
-
-    async def query_saved_query(
+    async def run_saved_query(
         self,
         semantic_project: str,
         name: str,
-        group_by: list[str] | None = None,
-        where: list[str] | None = None,
-        limit: int | None = 100,
+        limit: int = 100,
         ctx: Context | None = None,
     ) -> str:
         """Run a saved query on Trino as the logged-in user and return its rows as CSV.
 
-        Prefer a saved query that answers the question to composing one with query_metrics: its metrics, group-bys and filters are the ones its owners agreed on.
+        Prefer a saved query that answers the question to writing a statement with query_semantic_layer: it is the query its owners agreed on.
 
         Parameters:
             semantic_project: Name of the semantic project.
             name: Name of the saved query, from list_saved_queries.
-            group_by: Qualified group-bys that replace the saved query's own, such as `metric_time__month`; an empty list asks for its totals, and none keeps its own.
-            where: Filters in MetricFlow's syntax, added to the saved query's own with AND.
-            limit: Maximum number of rows; it replaces the saved query's own limit.
+            limit: Maximum number of rows returned.
             ctx: The MCP context, provided automatically.
 
         Returns:
-            The rows as CSV, one column per group-by and metric: the whole rows within MAX_RESPONSE_CHARS characters, then a line saying so when some were left out.
+            The rows as CSV, one column per column of the saved query: the first `limit` rows within MAX_RESPONSE_CHARS characters, then a line saying so when some were left out or the semantic layer's own row limit cut the result.
         """
         if ctx:
             await ctx.info(f"Running the saved query {name} on {semantic_project}...")
-        return await run_sdk(
-            _query,
-            semantic_project,
-            saved_query=name,
-            group_by=group_by,
-            where=where,
-            limit=limit,
-        )
+        return await run_sdk(_query, semantic_project, limit, saved_query=name)
 
-    async def get_metrics_compiled_sql(
+    async def get_compiled_sql(
         self,
         semantic_project: str,
-        metrics: list[str],
-        group_by: list[str] | None = None,
-        where: list[str] | None = None,
-        order_by: list[str] | None = None,
-        limit: int | None = 100,
+        sql: str,
         ctx: Context | None = None,
     ) -> str:
-        """Return the Trino SQL a metric query compiles to, without running it.
+        """Return the Trino SQL a MetricFlow SQL query compiles to, without running it.
 
-        Use it to explain an answer, or as the governed SQL behind a dashboard dataset.
+        Use it to check a statement, to explain an answer, or as the governed SQL behind a dashboard dataset.
 
         Parameters:
             semantic_project: Name of the semantic project.
-            metrics: Metric names.
-            group_by: Qualified group-bys, as for query_metrics.
-            where: Filters in MetricFlow's syntax, as for query_metrics.
-            order_by: Metric or group-by names; a leading `-` sorts descending.
-            limit: Maximum number of rows.
+            sql: One MetricFlow SQL query, as for query_semantic_layer.
             ctx: The MCP context, provided automatically.
 
         Returns:
-            The SQL statement.
+            The compiled statement.
         """
         if ctx:
-            await ctx.info(f"Compiling the SQL of {', '.join(metrics)}...")
-        return await run_sdk(
-            lambda: _semantic_project(semantic_project).sql(
-                metrics, group_by=group_by, where=where, order_by=order_by, limit=limit
-            )
-        )
+            await ctx.info(f"Compiling a query on {semantic_project}...")
+        return await run_sdk(lambda: _semantic_project(semantic_project).sql(sql))
 
     async def get_semantic_project_tags(
         self, semantic_project: str, ctx: Context | None = None
@@ -525,21 +533,25 @@ class SemanticLayerTools:
     async def create_dashboard_from_metrics(
         self,
         semantic_project: str,
+        table: str,
         metrics: list[str],
         group_by: list[str] | None = None,
+        time_column: str | None = None,
         title: str | None = None,
         ctx: Context | None = None,
     ) -> Dashboard:
-        """Build a Superset dashboard of the metrics, owned by the logged-in user, and return its URL.
+        """Build a Superset dashboard of a table's metrics, owned by the logged-in user, and return its URL.
 
-        It needs semantic dashboards on. The charts read the semantic project's schema on the user's own semantic connection in Superset, which runs them as metric queries with the user's access: a line chart per metric over metric_time, a big number for the first metric, a breakdown table and native filters. A dashboard of the same title the user owns is updated in place, keeping its id and URL.
+        It needs semantic dashboards on. The charts read the table in the semantic project's schema on the user's own semantic connection in Superset, which runs them as queries with the user's access: a line chart per metric over the time column, a big number for the first metric, a breakdown table and native filters. A dashboard of the same title the user owns is updated in place, keeping its id and URL.
         Only a failure with code 600014 (SEMANTIC_LAYER_DASHBOARDS_DISABLED) means semantic dashboards are not available here; report any other failure, 600015 (Superset did not answer) included, as an error.
 
         Parameters:
             semantic_project: Name of the semantic project.
-            metrics: Metric names, one to eight.
-            group_by: Dimensions for the breakdown table and the native filters, such as `customer__country`; by default the first categorical dimension the metrics share.
-            title: Title of the dashboard; by default the semantic project's name and the metric labels.
+            table: The dataset or constellation whose metrics to chart, from list_metrics.
+            metrics: One to eight metrics of the table, by their field names.
+            group_by: Columns for the breakdown table and the native filters: the table's own, such as `status`, or a related dataset's by its path, such as `customer.country`; by default the table's first text column.
+            time_column: The date or timestamp column of the table the charts over time read; by default its first one.
+            title: Title of the dashboard; by default Hopsworks names it after the semantic project and the metrics.
             ctx: The MCP context, provided automatically.
 
         Returns:
@@ -551,7 +563,7 @@ class SemanticLayerTools:
             )
         dashboard = await run_sdk(
             lambda: _semantic_project(semantic_project).create_dashboard(
-                metrics, group_by=group_by, title=title
+                table, metrics, group_by=group_by, time_column=time_column, title=title
             )
         )
         return Dashboard(**dashboard)

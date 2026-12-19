@@ -67,6 +67,11 @@ The app follows the project default model unless it is created with another,
 `--llm <source>:<id>` (SDK: `create_app(llm={"source", "id"})`), a model listed by
 `project.get_model_serving().get_llm_models()`.
 
+An app reads data as the member who started it, whoever opens it. One that queries the
+semantic layer can read as each visitor instead: create it with `--semantic-access` (SDK:
+`create_app(semantic_access=True)`) and pass the `X-Hopsworks-User-Token` header of each
+request on as `as_member`; see **hops-semantic**, `references/clients.md`.
+
 ## Ask the user (only when state is ambiguous)
 
 - Does the app need **custom libraries** not in `python-app-pipeline`? If so, clone the env and install `app-requirements.txt` (see **Custom libraries**).

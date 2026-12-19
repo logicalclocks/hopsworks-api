@@ -1,7 +1,7 @@
 # A semantic layer over generated data, built from system.yaml
 
 This directory is a semantic layer on Hopsworks, built by Claude Code or GitHub Copilot running `/hops-semantic-layer <slug>` (a blueprint under the Factory's **From Template > Analytics > Blueprints** in the Hopsworks UI), where `<slug>` is this directory's name.
-`system.yaml` is the specification: the generator program and the feature groups it writes, the dbt project registered as the semantic project, the totals its metrics must reconcile with, the chat app, the jobs and their schedules, and the decisions the build made.
+`system.yaml` is the specification: the generator program and the feature groups it writes, the metric definitions registered as the semantic project, the totals its metrics must reconcile with, the chat app, the jobs and their schedules, and the decisions the build made.
 The skills **hops-semantic** (the semantic layer) and **hops-analytics** (the `analytics_table` tag and the layers) describe the parts.
 
 ## system.yaml always describes the layer as it is
@@ -13,14 +13,16 @@ With `layer.repo.url: local` the code stays in Hopsworks: commit, never push.
 
 ## The metrics are the contract
 
-The metric definitions in `dbt/models/` are what the semantic layer answers with, through the SDK, the CLI, BI tools and the chat app alike.
+The metric definitions in `semantic/models/` are what the semantic layer answers with, through the SDK, the CLI, BI tools and the chat app alike.
 A change to a metric compiles before it is committed (`hops semantic compile <name> --wait`), passes `hops semantic test <name>`, and keeps every total in `reconcile` equal to its SQL over the tables; a new metric that has an SQL equivalent gets an entry there.
 Never answer a metric question with SQL over the feature groups: query the metric.
 
 ## The chat app never runs SQL from the LLM
 
-`app/translator.py` checks every query the LLM writes against the semantic project's catalog before it runs, and the SDK binds its filter values as literals.
-Keep it that way: the model sees the question and the catalog, with the values of the small categorical dimensions, never a query's result or the engine's error text, and nothing it writes reaches Trino except as a checked metric query.
+The LLM writes a small JSON plan; `app/translator.py` checks every name in it against the semantic project's catalog, writes the MetricFlow SQL itself with the filter values as typed literals, and has the gateway compile the statement before it runs.
+Keep it that way: the model sees the question and the catalog, with the values of the small text fields, never a query's result or the engine's error text, and nothing it writes reaches the gateway as SQL.
+Every query runs as the member who asks: the app is created with `--semantic-access`, reads their token from `X-Hopsworks-User-Token` on each request and passes it on as `as_member`, and answers 401 without one, as to a public-link visitor.
+Never query with the app's own login, never keep or log the token, and never keep rows or sampled field values where another member's request, or the catalog of another build, can read them.
 The LLM is the model Hopsworks gives the app on the project's LLM gateway, the one picked for the app (`app.llm` in `system.yaml`) or the project default model, which the app calls with its own serving key: no endpoint or API key is set in the account or in this directory.
 
 ## Incremental runs

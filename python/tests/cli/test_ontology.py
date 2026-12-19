@@ -3358,12 +3358,13 @@ def test_the_readme_builds_on_a_cluster_that_mints_no_proxy_token():
     # The checks read the project's copy where the owner's path is not given.
     assert "print(d['owner_path'] or d['copy_path'])" in compile_phase
     verify = readme[readme.index("\n## verify\n") :]
-    assert "ask each of these questions through the chat agent instead" in verify
-    assert '`metadata["ontology"]`' in verify and "`reply.citations`" in verify
+    # The app answers the agent as a member only with a token that came through the app proxy.
+    assert "on the app's **Chat** page, which does that" in verify
     assert "left out with `proxy_tokens: disabled`" in verify
     # A drafted metric asked for again is drafted twice.
     assert "Never ask again a question that drafted a metric" in verify
-    assert "send only the follow-up, in its conversation" in verify
+    block = verify[verify.index("```python") : verify.index("The first reply is")]
+    assert block.count("\nkeep_token()\n") == block.count("= agent.chat(") == 2
 
 
 def test_the_readme_accepts_a_later_build_of_the_same_files():

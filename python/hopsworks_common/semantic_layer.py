@@ -13,11 +13,10 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-"""Semantic projects of the Hopsworks Semantic Layer, their builds, and the metrics and group-bys they serve."""
+"""Semantic projects of the Hopsworks Semantic Layer, their builds, and the tables, metrics and saved queries they serve."""
 
 from __future__ import annotations
 
-import datetime
 import json
 import os
 import time
@@ -47,27 +46,12 @@ if TYPE_CHECKING:
     from hopsworks_common.execution import Execution
 
 
-# MetricFlow's TimeGranularity values; a group-by name ending in `__<grain>` selects that grain.
-_GRAINS = frozenset(
-    {
-        "nanosecond",
-        "microsecond",
-        "millisecond",
-        "second",
-        "minute",
-        "hour",
-        "day",
-        "week",
-        "month",
-        "quarter",
-        "year",
-    }
-)
-_DATE_PART_PREFIX = "extract_"
 _FINAL_BUILD_STATUSES = frozenset({"VALID", "INVALID", "FAILED"})
 _COMPILE_POLL_SECONDS = 2.0
 _COMPILE_TIMEOUT_SECONDS = 600.0
-_DATAFRAME_TYPES = ("pandas", "polars", "pyarrow", "python")
+_DATAFRAME_TYPES = ("default", "pandas", "polars", "pyarrow", "python")
+# The build document format `get_artifact` reads.
+_ARTIFACT_FORMAT_VERSION = 3
 # Query history fields as the control plane names them, and the columns query_history() gives them.
 _HISTORY_COLUMNS = {
     "executionId": "execution_id",
@@ -81,7 +65,6 @@ _HISTORY_COLUMNS = {
     "finishedAt": "finished_at",
     "durationMs": "duration_ms",
     "cache": "cache",
-    "servedFrom": "served_from",
     "trinoQueryId": "trino_query_id",
     "request": "request",
     "sql": "sql",
@@ -105,7 +88,7 @@ class SemanticIssue:
     `level` is `ERROR` or `WARNING`; only errors make a build `INVALID`.
     `rule` is the validation that raised it, such as `UNIQUE_NAMES`.
     `file`, `line` and `column` locate it in the YAML, with `file` relative to the project's root path, and are `None` when the issue is not tied to one place.
-    `element` names the definition it concerns, such as `metric:bookings`.
+    `element` names the definition it concerns, such as `calculation:orders.revenue` or `saved_query:revenue_by_country`.
     """
 
     level: str | None = None
@@ -187,107 +170,30 @@ class SemanticBuild:
         return json.dumps(self, cls=util.Encoder)
 
 
-@public("hopsworks.semantic_layer.SemanticMetric")
-@dataclass
-class SemanticMetric:
-    """A metric a semantic project serves.
-
-    `type` is `SIMPLE`, `RATIO`, `DERIVED`, `CUMULATIVE` or `CONVERSION`.
-    `agg` is the aggregation of a simple metric, such as `SUM` or `COUNT_DISTINCT`, and `None` for the other types.
-    `queryable_granularities` are the grains `metric_time` can be grouped by for this metric.
-    `requires_metric_time` is set when every query of the metric must group by `metric_time`, because its value is defined per period: a cumulative metric with a window or grain-to-date, or a derived metric with an offset input.
-    `filter` is the metric's own filter, applied to every query of it.
-    `tags` are the schematised tags its definition sets in `config.meta.hopsworks.tags`, tag schema name to value, checked against the tag schemas when the project compiles.
-    """
-
-    name: str | None = None
-    label: str | None = None
-    description: str | None = None
-    type: str | None = None
-    agg: str | None = None
-    queryable_granularities: list[str] | None = None
-    requires_metric_time: bool | None = None
-    filter: str | None = None
-    tags: dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_response_json(
-        cls, json_dict: dict[str, Any] | None
-    ) -> SemanticMetric | None:
-        if not json_dict:
-            return None
-        fields = _known_fields(cls, humps.decamelize(json_dict))
-        # Tag schema names and the keys inside tag values are the user's, so they keep their case.
-        fields["tags"] = json_dict.get("tags") or {}
-        return cls(**fields)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@public("hopsworks.semantic_layer.SemanticSavedQuery")
-@dataclass
-class SemanticSavedQuery:
-    """A named metric query a semantic project defines under `saved_queries:` in its YAML, run by name with `saved_query=`.
-
-    Run it with [`SemanticProject.query`][hopsworks_common.semantic_layer.SemanticProject.query] or [`SemanticProject.sql`][hopsworks_common.semantic_layer.SemanticProject.sql], which can refine it.
-    `metrics` and `group_by` are what it queries, with group-bys as qualified names such as `metric_time__month`.
-    `where` holds its filters in MetricFlow's call syntax, combined with `AND`.
-    `order_by` is its sort, each entry a dict with the column `name` and the bool `descending`, and `limit` its row limit, `None` for no limit.
-    `tags` are the schematised tags its definition sets in `config.meta.hopsworks.tags`, tag schema name to value.
-    """
-
-    name: str | None = None
-    label: str | None = None
-    description: str | None = None
-    metrics: list[str] = field(default_factory=list)
-    group_by: list[str] = field(default_factory=list)
-    where: list[str] = field(default_factory=list)
-    order_by: list[dict[str, Any]] = field(default_factory=list)
-    limit: int | None = None
-    tags: dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_response_json(
-        cls, json_dict: dict[str, Any] | None
-    ) -> SemanticSavedQuery | None:
-        if not json_dict:
-            return None
-        fields = _known_fields(cls, humps.decamelize(json_dict))
-        for name in ("metrics", "group_by", "where", "order_by"):
-            fields[name] = fields.get(name) or []
-        # The gateway leaves out `descending` when it is false.
-        fields["order_by"] = [_order_by(entry) for entry in fields["order_by"]]
-        # Tag schema names and the keys inside tag values are the user's, so they keep their case.
-        fields["tags"] = json_dict.get("tags") or {}
-        return cls(**fields)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
 @public("hopsworks.semantic_layer.SemanticExport")
 @dataclass
 class SemanticExport:
     """A saved query's export: a feature group that a job fills with the saved query's rows, on a schedule or on demand.
 
-    An export is defined in the YAML, under a saved query's `exports:` with `export_as: table`; its schedule, version, lookback and whether it is enabled are under the saved query's `config.meta.hopsworks.exports.<export name>`.
-    `feature_group` and `version` name the Delta feature group it writes, the export's `alias` or else its name.
+    An export is defined in the saved query's `.sql` file, under `meta.hopsworks.export` of its `config(...)` header, and is named after the saved query.
+    `feature_group` and `version` name the Delta feature group it writes, by default the saved query's name and version 1.
     `feature_group_id` is the feature group its first run created, `None` before that run; later runs write that feature group and no other, so a feature group of that name the export did not create fails the run with `TARGET_EXISTS`.
-    Every group-by except `metric_time` is the feature group's primary key, and `metric_time` its event time.
+    `primary_key` names the saved query's output columns that are the feature group's primary key, and `event_time` the output column that is its event time, `None` for a feature group without one.
     `schedule` is a Quartz cron expression, `None` to run only through [`SemanticProject.run_export`][hopsworks_common.semantic_layer.SemanticProject.run_export].
-    `lookback`, such as `7 days`, makes each run replace only the rows whose `metric_time` is at or after the run's logical time minus the lookback, truncated to the `metric_time` grain; without it a run replaces every row.
+    `lookback`, a count of hours, days, weeks or months such as `7 days`, makes each run replace only the rows whose `event_time` is at or after the run's logical time minus the lookback, truncated to the lookback's unit; without it a run replaces every row.
     Either way the run computes the whole saved query and replaces the rows in one commit, keeping the feature group and its id.
     `last_status` is `NEVER_RUN`, `RUNNING`, `SUCCEEDED`, `FAILED`, `TRUNCATED` (the result reached the gateway's row cap, so it may be incomplete and nothing was written), `TARGET_EXISTS`, `OWNER_NOT_DATA_OWNER` (the semantic project has no owner, or its owner is not a Data Owner or has a project role that does not allow Semantic layer: Run exports, so the export has no job), `JOB_ERROR` or `DISABLED`, and `last_message` says more.
     `last_rows` is the number of rows the last run wrote.
+    `definition` is a hash of what a run exports, the one [`SemanticProject.list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries] gives for the saved query.
     """
 
     name: str | None = None
     saved_query: str | None = None
-    export_as: str | None = None
     feature_group: str | None = None
     feature_group_id: int | None = None
     version: int | None = None
+    primary_key: list[str] = field(default_factory=list)
+    event_time: str | None = None
     schedule: str | None = None
     lookback: str | None = None
     enabled: bool | None = None
@@ -296,6 +202,7 @@ class SemanticExport:
     last_run: str | None = None
     last_rows: int | None = None
     last_message: str | None = None
+    definition: str | None = None
 
     @classmethod
     def from_response_json(
@@ -306,7 +213,10 @@ class SemanticExport:
         json_decamelized = humps.decamelize(json_dict)
         # The control plane's listing names it `rows`.
         json_decamelized.setdefault("last_rows", json_decamelized.get("rows"))
-        return cls(**_known_fields(cls, json_decamelized))
+        json_decamelized.setdefault("saved_query", json_decamelized.get("name"))
+        fields = _known_fields(cls, json_decamelized)
+        fields["primary_key"] = list(fields.get("primary_key") or [])
+        return cls(**fields)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -331,9 +241,10 @@ class SemanticServing:
 @public("hopsworks.semantic_layer.SemanticFile")
 @dataclass
 class SemanticFile:
-    """A definition file of a semantic project: a `.yml` or `.yaml` file under its root path that a compile reads.
+    """A definition file of a semantic project: a `.yml`, `.yaml`, `.sql` or `.md` file under its root path.
 
-    `path` is relative to the project's root path, such as `models/metrics.yml`.
+    A compile reads the YAML files with a top-level `knowledge:` key, the `.sql` files that start with a `config(metricflow=true, ...)` header, which are the saved queries, and the `.md` files a `pages:` entry names.
+    `path` is relative to the project's root path, such as `models/orders.yml`.
     `size` is its length in bytes.
     `etag` identifies its content, so a save or delete can name the version it read: pass it to [`SemanticProject.save_file`][hopsworks_common.semantic_layer.SemanticProject.save_file] or [`SemanticProject.delete_file`][hopsworks_common.semantic_layer.SemanticProject.delete_file].
     `content` is its text, filled by [`SemanticProject.read_file`][hopsworks_common.semantic_layer.SemanticProject.read_file] and by a save, and `None` on files from a listing.
@@ -359,15 +270,14 @@ class SemanticFile:
 @public("hopsworks.semantic_layer.SemanticQueryResult")
 @dataclass
 class SemanticQueryResult:
-    """The rows of a metric query together with what the gateway says about the run that produced them.
+    """The rows of a query together with what the gateway says about the run that produced them.
 
     `rows` are the rows as [`SemanticProject.query`][hopsworks_common.semantic_layer.SemanticProject.query] returns them, in the `dataframe_type` asked for.
-    `sql` is the statement that ran on the query engine.
+    `sql` is the Trino statement the query compiled to, which ran on the query engine.
     `build_id` is the build that answered, and `stale` is set when the project's newest compile is invalid, failed or still running, so a newer definition may not be served yet; a `PINNED` project that serves an older build after a valid compile is not stale.
     `truncated` is set when the gateway's row cap cut the result; a result returned as an Arrow stream that exactly fills the cap is counted as cut, since the stream cannot say.
     `cache` is `hit` when the gateway's result cache answered, `miss` when the query ran, its result kept only when it fits in the cache, and `bypass` when the cache was not used.
-    `served_from` is `export:<export name>` when the rows were read from an export's feature group instead of being computed from the sources, and `None` otherwise.
-    A value the gateway did not send is `None`, as `cache` is on an Arrow answer from a gateway older than 5.3.
+    A value the gateway did not send is `None`.
     """
 
     rows: Any = None
@@ -376,55 +286,18 @@ class SemanticQueryResult:
     stale: bool | None = None
     truncated: bool | None = None
     cache: str | None = None
-    served_from: str | None = None
-
-
-@public("hopsworks.semantic_layer.SemanticGroupBy")
-@dataclass
-class SemanticGroupBy:
-    """A dimension, time dimension or entity that metrics can be grouped and filtered by.
-
-    `name` is the qualified name to pass as a group-by, such as `listing__country_latest`; a time dimension also takes a grain suffix, as in `metric_time__month`.
-    `type` is `CATEGORICAL`, `TIME` or `ENTITY`.
-    `entity_path` is the chain of entities that qualifies the name, empty only for `metric_time`.
-    `dimension` is the name the dimension has in its semantic model.
-    For a time dimension, `granularity` is its finest grain and `queryable_granularities` every grain it can be grouped by, and `date_parts_supported` says whether date parts such as `dow` can be extracted from it.
-    `event_time` is set on the time dimension linked to the `event_time` column of its feature group.
-    """
-
-    name: str | None = None
-    type: str | None = None
-    description: str | None = None
-    label: str | None = None
-    entity_path: list[str] | None = None
-    dimension: str | None = None
-    granularity: str | None = None
-    queryable_granularities: list[str] | None = None
-    date_parts_supported: bool | None = None
-    event_time: bool = False
-
-    @classmethod
-    def from_response_json(
-        cls, json_dict: dict[str, Any] | None
-    ) -> SemanticGroupBy | None:
-        if not json_dict:
-            return None
-        return cls(**_known_fields(cls, humps.decamelize(json_dict)))
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 @public("hopsworks.semantic_layer.SemanticProject")
 class SemanticProject:
-    """Metric definitions in a HopsFS directory, compiled into builds and queried through the semantic gateway.
+    """MetricFlow definitions in a HopsFS directory, compiled into builds and queried through the semantic gateway.
 
     Get one with [`SemanticLayerApi.get_project`][hopsworks_common.core.semantic_layer_api.SemanticLayerApi.get_project].
     Discovery and queries are answered from the current build, which is the last valid one; an answer from a build older than the newest compile logs a warning.
 
-    Group-bys are qualified names such as `"listing__country_latest"` or `"metric_time__month"`.
-    A grain suffix from `__nanosecond` to `__year` sets the grain of a time dimension, and a suffix `__extract_<part>`, with `<part>` one of `year`, `quarter`, `month`, `day`, `dow` and `doy`, extracts a date part from it.
-    A dict `{"name": "metric_time", "grain": "month"}` or `{"name": "metric_time", "date_part": "dow"}` says the same explicitly.
+    A query is one statement of MetricFlow SQL: SQL over the project's datasets, entities, constellations and saved queries, named `<table>` or `<semantic project>.<table>`.
+    A metric is read with `AGG(<metric>)`, and a field across a relationship as `<relationship>.<field>`.
+    It compiles to Trino SQL over the feature groups the definitions are bound to, and runs as the caller.
 
     Example: Compile, discover and query
         ```python
@@ -435,15 +308,13 @@ class SemanticProject:
         sales = sl.get_project("sales")
 
         sales.compile()
-        print([m.name for m in sales.list_metrics()])
-        print([d.name for d in sales.dimensions(metrics=["revenue"])])
+        for metric in sales.list_metrics():
+            print(metric["name"], metric["label"])
 
         df = sales.query(
-            metrics=["revenue", "order_count"],
-            group_by=["metric_time__month", "customer__country"],
-            where=["{{ Dimension('customer__country') }} != 'XX'"],
-            order_by=["-revenue"],
-            limit=100,
+            "SELECT customer.country AS country, AGG(revenue) AS revenue "
+            "FROM orders WHERE status <> 'cancelled' "
+            "GROUP BY 1 ORDER BY 2 DESC LIMIT 100"
         )
         ```
     """
@@ -455,7 +326,6 @@ class SemanticProject:
         name: str | None = None,
         root_path: str | None = None,
         git_repository_id: int | None = None,
-        format: str | None = None,
         deployment_mode: str | None = None,
         current_build_id: int | None = None,
         latest_build: dict[str, Any] | SemanticBuild | None = None,
@@ -472,7 +342,6 @@ class SemanticProject:
         self._name = name
         self._root_path = root_path
         self._git_repository_id = git_repository_id
-        self._format = format
         self._deployment_mode = deployment_mode
         self._current_build_id = current_build_id
         self._latest_build = (
@@ -515,7 +384,6 @@ class SemanticProject:
             "name": self._name,
             "root_path": self._root_path,
             "git_repository_id": self._git_repository_id,
-            "format": self._format,
             "deployment_mode": self._deployment_mode,
             "current_build_id": self._current_build_id,
             "latest_build": self._latest_build.to_dict()
@@ -540,7 +408,7 @@ class SemanticProject:
     @public
     @property
     def id(self) -> int | None:
-        """Id of the semantic project, also the `environmentId` dbt Semantic Layer clients connect with."""
+        """Id of the semantic project, which an Arrow Flight SQL client sends as the `environmentid` header to resolve unqualified table names to it."""
         return self._id
 
     @public
@@ -552,13 +420,13 @@ class SemanticProject:
     @public
     @property
     def name(self) -> str | None:
-        """Name of the semantic project, unique within its Hopsworks project."""
+        """Name of the semantic project, unique within its Hopsworks project, which qualifies its tables in a statement as `<name>.<table>`."""
         return self._name
 
     @public
     @property
     def root_path(self) -> str | None:
-        """HopsFS directory the definitions are read from, for example a dbt project."""
+        """HopsFS directory the definitions are read from."""
         return self._root_path
 
     @public
@@ -566,12 +434,6 @@ class SemanticProject:
     def git_repository_id(self) -> int | None:
         """Id of the Hopsworks git repository holding `root_path`, whose pulls and checkouts recompile the project."""
         return self._git_repository_id
-
-    @public
-    @property
-    def format(self) -> str | None:
-        """Format of the definitions: `DBT`, `NATIVE`, `MANIFEST_JSON`, or `AUTO` to detect it from the files under `root_path`."""
-        return self._format
 
     @public
     @property
@@ -730,18 +592,16 @@ class SemanticProject:
     def update(
         self,
         root_path: str | None = None,
-        format: Literal["AUTO", "DBT", "NATIVE", "MANIFEST_JSON"] | None = None,
         deployment_mode: Literal["FOLLOW", "PINNED"] | None = None,
     ) -> SemanticProject:
-        """Change where the definitions are read from, how they are read, or which build answers queries.
+        """Change where the definitions are read from, or which build answers queries.
 
-        A new root path or format compiles the definitions again in the background, and the git repository becomes the one the new root path is in.
+        A new root path compiles the definitions again in the background, and the git repository becomes the one the new root path is in.
         A setting left as `None` keeps its value; the name cannot change.
         This object is updated in place.
 
         Parameters:
             root_path: Directory of the definitions, relative to the project, under `/hopsfs/`, or `/Projects/<project>/...`.
-            format: Format of the definitions; `AUTO` detects it from the files.
             deployment_mode: `FOLLOW` serves every new valid build; `PINNED` serves a build until another is promoted.
 
         Returns:
@@ -751,12 +611,10 @@ class SemanticProject:
             ValueError: If no setting is given.
             hopsworks.client.exceptions.RestAPIError: If the path is outside the project or the backend encounters another error.
         """
-        if root_path is None and format is None and deployment_mode is None:
-            raise ValueError(
-                "Give at least one of root_path, format and deployment_mode."
-            )
+        if root_path is None and deployment_mode is None:
+            raise ValueError("Give at least one of root_path and deployment_mode.")
         return self.update_from_response_json(
-            self._semantic_layer_api._update(self, root_path, format, deployment_mode)
+            self._semantic_layer_api._update(self, root_path, deployment_mode)
         )
 
     @public
@@ -793,26 +651,27 @@ class SemanticProject:
     @public
     @usage._method_logger
     def get_artifact(self, build_id: int | None = None) -> dict[str, Any]:
-        """The compiled document of a valid build: the definition files it was compiled from and the feature groups its semantic models were bound to.
+        """The compiled document of a valid build: the MetricFlow definitions it was compiled from and the feature groups its datasets were bound to.
 
         A build never changes, so its artifact can be kept for as long as the build is.
-        It is the place to read which feature group and columns a semantic model stands for, which the metric and dimension listings do not say.
+        It is the place to read which feature group and columns a dataset stands for, which the catalog does not say.
 
-        Example: The feature group behind each semantic model
+        Example: The feature group behind each dataset
             ```python
             artifact = sales.get_artifact()
-            for model, relation in artifact["relations"].items():
-                print(model, relation["table"], relation.get("featureGroupId"))
+            for dataset, relation in artifact["relations"].items():
+                print(dataset, relation["table"], relation.get("featureGroupId"))
             ```
 
         Parameters:
             build_id: Id of a `VALID` build of this project; by default the build that answers queries, read from the backend, so this object's `current_build_id` is updated too.
 
         Returns:
-            A dict with `formatVersion`, `format` (`DBT`, `NATIVE` or `MANIFEST_JSON`), `files` (a list of `{"path", "content"}`, every source file as compiled), `relations` (semantic model name to `{"catalog", "schema", "table", "columns"}`, with `columns` a dict of column name to type, `featureGroupId` only when the relation is a feature group and `eventTime` only when it has an event time), `timeSpines` (grain to such a relation, only from format version 2 on) and `issues` (the build's warnings).
+            A dict with `formatVersion` (3), `compiler` (`{"package", "version"}`, the MetricFlow package that compiled it), `fragments` (the definitions as compiled), `pages`, `queries` (the saved queries, as [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries] gives them), `relations` and `issues` (the build's warnings).
+            `relations` maps each dataset's name to `{"catalog", "schema", "table", "columns"}`, with `columns` a dict of column name to type, `featureGroupId` when the relation is a feature group and `sourceColumns` (feature name to table column) when a feature is named unlike its column.
 
         Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If `build_id` is not given and the project has no build that answers queries.
+            hopsworks.client.exceptions.SemanticLayerException: If `build_id` is not given and the project has no build that answers queries, or if the build's artifact is not in format version 3 with its `relations`, as the artifact of a build an earlier release compiled is not: compile the semantic project again.
             hopsworks.client.exceptions.RestAPIError: If the build is not one of this project's, is not valid and so has no artifact, or the backend encounters another error.
         """
         api = self._semantic_layer_api
@@ -828,7 +687,17 @@ class SemanticProject:
         else:
             # Looked up through this semantic project first, so a build of another one is refused.
             api._get_build(self, build_id)
-        return api._artifact(build_id)
+        artifact = api._artifact(build_id)
+        version = (artifact or {}).get("formatVersion")
+        if version != _ARTIFACT_FORMAT_VERSION or not isinstance(
+            artifact.get("relations"), dict
+        ):
+            raise SemanticLayerException(
+                f"The artifact of build {build_id} of semantic project '{self._name}' is in "
+                f"format version {version}, or lacks its relations; this client reads version "
+                f"{_ARTIFACT_FORMAT_VERSION}. Compile the semantic project again."
+            )
+        return artifact
 
     # endregion
 
@@ -839,16 +708,16 @@ class SemanticProject:
     def validate(self, files: Mapping[str, str | None] | None = None) -> SemanticBuild:
         """Check the definitions as a compile would, without storing a build or changing what answers queries.
 
-        The check is the whole compile: the YAML is parsed, the feature groups are resolved, the definitions are validated and every metric and saved query is planned.
+        The check is the whole compile: the files are parsed, each dataset's feature group is resolved, and every calculation, relationship, metric and saved query is compiled.
         `files` are laid over the files stored under `root_path`, so a draft can be checked before it is saved: keep an unconfirmed draft out of the root path, where the next background compile would pick it up.
 
-        Example: Check a drafted metric before saving it
+        Example: Check a drafted saved query before saving it
             ```python
-            with open("units_sold.yml") as draft_file:
+            with open("units_by_country.sql") as draft_file:
                 draft = draft_file.read()
-            checked = sales.validate({"models/units_sold.yml": draft})
+            checked = sales.validate({"models/units_by_country.sql": draft})
             if checked.status == "VALID":
-                sales.save_file("models/units_sold.yml", draft)
+                sales.save_file("models/units_by_country.sql", draft)
                 sales.compile()
             else:
                 for issue in checked.issues:
@@ -888,13 +757,13 @@ class SemanticProject:
         """One definition file with its text and its ETag.
 
         Parameters:
-            path: Path of the file relative to `root_path`, such as `models/metrics.yml`.
+            path: Path of the file relative to `root_path`, such as `models/orders.yml` or `models/revenue_by_country.sql`.
 
         Returns:
             The file, with `content` and `etag` filled.
 
         Raises:
-            ValueError: Before any request, for a `path` that is not relative, does not end in `.yml` or `.yaml`, has an empty, `.` or `..` component, or contains `:`, a backslash, `%`, `;` or a control character.
+            ValueError: Before any request, for a `path` that is not relative, does not end in `.yml`, `.yaml`, `.sql` or `.md`, has an empty, `.` or `..` component, or contains `:`, a backslash, `%`, `;` or a control character.
             hopsworks.client.exceptions.SemanticLayerException: With status 404 if the file does not exist, 400 for a path in a directory a compile does not read, or if the backend refuses the request for another reason.
         """
         return self._semantic_layer_api._read_file(self, path)
@@ -910,16 +779,16 @@ class SemanticProject:
         Without `etag` the file is created, and the save is refused when a file exists at `path`.
         With the `etag` of [`read_file`][hopsworks_common.semantic_layer.SemanticProject.read_file] or of an earlier save, the file is replaced, and the save is refused when it has changed since or no longer exists.
         A save does not compile: call [`compile`][hopsworks_common.semantic_layer.SemanticProject.compile] to build and serve the change at once, or leave it to the next background compile.
-        Files in a Hopsworks git repository, and those of a project compiled from a `semantic_manifest.json`, cannot be saved here.
+        Files in a Hopsworks git repository cannot be saved here.
 
         Example: Change a file that others may be editing
             ```python
-            file = sales.read_file("models/metrics.yml")
+            file = sales.read_file("models/orders.yml")
             saved = sales.save_file(file.path, file.content.replace("Revenue", "Net revenue"), etag=file.etag)
             ```
 
         Parameters:
-            path: Path of the file relative to `root_path`, ending in `.yml` or `.yaml`; missing directories are created.
+            path: Path of the file relative to `root_path`, ending in `.yml`, `.yaml`, `.sql` or `.md`; missing directories are created.
             content: Text of the file, at most 1 MiB as UTF-8.
             etag: `None` to create the file only if it does not exist, the file's ETag to replace only that version, or `"*"` to replace whatever version exists.
 
@@ -1013,7 +882,7 @@ class SemanticProject:
     def get_tags(self) -> dict[str, Any]:
         """Every tag attached to the semantic project.
 
-        Metric tags are not included: they are part of each metric's definition, in [`SemanticMetric.tags`][hopsworks_common.semantic_layer.SemanticMetric].
+        Metric tags are not included: they are part of each metric's definition, and [`list_metrics`][hopsworks_common.semantic_layer.SemanticProject.list_metrics] gives them.
 
         Returns:
             Tag schema names to tag values, empty when the project has none.
@@ -1029,36 +898,138 @@ class SemanticProject:
 
     @public
     @usage._method_logger
-    def list_metrics(
-        self, tag: str | Sequence[str] | None = None
-    ) -> list[SemanticMetric]:
-        """Every metric of the current build, or the metrics that carry every given tag.
+    def catalog(
+        self, table: str | None = None, as_member: str | None = None
+    ) -> dict[str, Any]:
+        """The tables the current build serves and their fields: everything a query can name.
+
+        A table is a dataset, an entity, a constellation or a saved query.
+        A field's `kind` says how a query reads it.
+        A `column`, `calculation`, `attribute`, `key` or `role` is selected, grouped and filtered by its name.
+        A `metric` is read with `AGG(<name>)`.
+        A `relationship`, and a `role` with a `target`, leads to the fields of its `target` table, as in `customer.country`.
+
+        Example: The fields of one table
+            ```python
+            for field in sales.catalog(table="orders")["tables"][0]["fields"]:
+                print(field["name"], field["kind"], field.get("datatype"))
+            ```
 
         Parameters:
-            tag: Tag schema names; only metrics whose definitions set all of them are listed.
+            table: Name of one table, to leave out the others.
+            as_member:
+                A member token, the value of the `X-Hopsworks-User-Token` header of a member's request to an app created with `semantic_access`.
+                The request is sent as that member in place of the process login, and the token is not kept.
 
         Returns:
-            The metrics, each with its tags.
+            A dict with `tables`, `buildId` (the build that answered) and `stale`.
+            Each table is `{"name", "type", "label", "description", "fields"}`, with `type` one of `dataset`, `entity`, `constellation` and `saved_query`.
+            Each field is `{"name", "kind", "datatype", "label", "description", "expr", "target", "tags", "groupBy"}`.
+            `groupBy` is on a metric with a window that orders by a column, and lists what a query that reads the metric must group by, as SQL.
+            A key that does not apply is left out, as `datatype`, a Trino type, is when MetricFlow cannot infer it.
 
         Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example because no build is valid yet.
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example because no build is valid yet or the table is unknown, or with status 401 when it does not accept `as_member`.
         """
-        return self._semantic_layer_api._metrics(self, _as_list(tag))
+        return self._semantic_layer_api._catalog(self, table, as_member)
 
     @public
     @usage._method_logger
-    def list_saved_queries(self) -> list[SemanticSavedQuery]:
-        """Every saved query of the current build, as its YAML defines it.
+    def list_metrics(
+        self, tags: str | Sequence[str] | None = None, as_member: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Every metric of the current build: the aggregate calculations of its datasets and the metrics of its constellations.
 
-        Run one by name with `saved_query=` on [`query`][hopsworks_common.semantic_layer.SemanticProject.query], [`sql`][hopsworks_common.semantic_layer.SemanticProject.sql] or [`create_dashboard`][hopsworks_common.semantic_layer.SemanticProject.create_dashboard].
+        A metric belongs to its table and is read from it, as in `SELECT AGG(revenue) FROM orders`.
+
+        Parameters:
+            tags: Tag schema names; only metrics whose definitions set all of them are listed.
+            as_member: A member token to send the request as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
 
         Returns:
-            The saved queries.
+            The metrics, each a dict with `name` (`<table>.<field>`), `table`, `field`, `label`, `description`, `datatype`, `expr`, `tags` (tag schema name to value) and `group_by`.
+            `group_by` lists what a query that reads the metric must group by, as SQL, such as `ordered_day` for a running total over days; it is empty for a metric that needs no grouping.
+            A value the definition does not set is `None`, and `tags` is then empty.
 
         Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example because no build is valid yet.
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example because no build is valid yet, or with status 401 when it does not accept `as_member`.
         """
-        return self._semantic_layer_api._saved_queries(self)
+        catalog = self._semantic_layer_api._catalog(self, None, as_member)
+        return _metrics(catalog, _as_list(tags))
+
+    @public
+    @usage._method_logger
+    def list_saved_queries(self, as_member: str | None = None) -> list[dict[str, Any]]:
+        """Every saved query of the current build: a named MetricFlow SQL query its owners agreed on, defined in a `.sql` file.
+
+        Run one by name with `saved_query=` on [`query`][hopsworks_common.semantic_layer.SemanticProject.query], or read it as a table in a statement of your own, as in `SELECT * FROM revenue_by_country`.
+
+        Parameters:
+            as_member: A member token to send the request as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
+
+        Returns:
+            The saved queries, each a dict with `name`, `sql` (its MetricFlow SQL), `file`, `columns` (its output column names) and `definition`, and with `label`, `description`, `tags` and `export` when its definition sets them.
+            `export` is `{"name", "exportAs", "featureGroup", "version", "enabled", "primaryKey"}`, with `schedule`, `lookback` and `eventTime` when set.
+
+        Raises:
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example because no build is valid yet, or with status 401 when it does not accept `as_member`.
+        """
+        return self._semantic_layer_api._saved_queries(self, as_member)
+
+    @public
+    @usage._method_logger
+    def search(
+        self,
+        query: str,
+        limit: int = 10,
+        offset: int = 0,
+        types: str | Sequence[str] | None = None,
+        as_member: str | None = None,
+    ) -> dict[str, Any]:
+        """Search the current build's definitions by their names, labels and descriptions.
+
+        Example: Find the metrics about revenue
+            ```python
+            found = sales.search("revenue", types=["Metric", "Calculation"])
+            objects = sales.get_objects([hit["id"] for hit in found["results"]])
+            ```
+
+        Parameters:
+            query: Text to search for.
+            limit: Maximum number of results, from 1 to 100.
+            offset: Number of results to skip: pass an answer's `next_offset` for the next page.
+            types: Object types to keep, as MetricFlow names them, such as `Dataset`, `Calculation`, `Metric` and `Page`; every type by default.
+            as_member: A member token to send the request as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
+
+        Returns:
+            A dict with `results`, `total` (the matches across every page) and `next_offset`, `None` on the last page.
+            Each result is `{"id", "type", "label", "description", "parent", "score"}`, with `id` such as `f:orders:revenue` and `parent` the id of its table.
+
+        Raises:
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example for a `limit` out of range, or with status 401 when it does not accept `as_member`.
+        """
+        return self._semantic_layer_api._search(
+            self, query, limit, offset, _as_list(types), as_member
+        )
+
+    @public
+    @usage._method_logger
+    def get_objects(
+        self, ids: str | Sequence[str], as_member: str | None = None
+    ) -> dict[str, Any]:
+        """The definitions of objects of the current build, by id.
+
+        Parameters:
+            ids: One to 100 object ids, from [`search`][hopsworks_common.semantic_layer.SemanticProject.search] or written by kind and name, such as `dataset:orders` or `metric:orders:revenue`.
+            as_member: A member token to send the request as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
+
+        Returns:
+            Each id as given to its object, a dict as MetricFlow describes that type, or to `None` when the build has no such object.
+
+        Raises:
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example for text that is not an id, or with status 401 when it does not accept `as_member`.
+        """
+        return self._semantic_layer_api._objects(self, _as_list(ids), as_member)
 
     @public
     @usage._method_logger
@@ -1075,108 +1046,6 @@ class SemanticProject:
         """
         return self._semantic_layer_api._serving(self)
 
-    @public
-    @usage._method_logger
-    def dimensions(
-        self, metrics: str | Sequence[str] | None = None
-    ) -> list[SemanticGroupBy]:
-        """Dimensions and time dimensions every one of the metrics can be grouped by.
-
-        Parameters:
-            metrics: Metric names, or `None` for the dimensions of every semantic model.
-
-        Returns:
-            The dimensions.
-
-        Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example for an unknown metric.
-        """
-        return self._semantic_layer_api._group_bys(
-            self, "dimensions", _as_list(metrics)
-        )
-
-    @public
-    @usage._method_logger
-    def entities(
-        self, metrics: str | Sequence[str] | None = None
-    ) -> list[SemanticGroupBy]:
-        """Entities every one of the metrics can be grouped by.
-
-        Parameters:
-            metrics: Metric names, or `None` for the entities of every semantic model.
-
-        Returns:
-            The entities.
-
-        Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example for an unknown metric.
-        """
-        return self._semantic_layer_api._group_bys(self, "entities", _as_list(metrics))
-
-    @public
-    @usage._method_logger
-    def group_bys(
-        self, metrics: str | Sequence[str] | None = None
-    ) -> list[SemanticGroupBy]:
-        """Everything the metrics can be grouped by: dimensions, time dimensions, entities and `metric_time`.
-
-        Parameters:
-            metrics: Metric names, or `None` for every semantic model.
-
-        Returns:
-            The group-bys.
-
-        Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example for an unknown metric.
-        """
-        return self._semantic_layer_api._group_bys(self, "group-bys", _as_list(metrics))
-
-    @public
-    @usage._method_logger
-    def compatible_metrics(
-        self, group_by: str | dict[str, Any] | Sequence[str | dict[str, Any]]
-    ) -> list[str]:
-        """Names of the metrics that can be grouped by all of the given group-bys.
-
-        Parameters:
-            group_by: Group-bys, as qualified names or dicts.
-
-        Returns:
-            The metric names.
-
-        Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request, for example for an unknown group-by.
-        """
-        return self._semantic_layer_api._compatible_metrics(
-            self, [_group_by_ref(ref) for ref in _as_list(group_by)]
-        )
-
-    @public
-    @usage._method_logger
-    def dimension_values(
-        self,
-        group_by: str | dict[str, Any],
-        metrics: str | Sequence[str] | None = None,
-        limit: int = 1000,
-    ) -> list[Any]:
-        """Distinct values of one dimension, for example to fill a filter's choices.
-
-        Parameters:
-            group_by: The dimension, as a qualified name or dict.
-            metrics: Metric names whose semantic models restrict the values, or `None` for every value.
-            limit: Maximum number of values returned.
-
-        Returns:
-            The values.
-
-        Raises:
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the request or the query fails.
-        """
-        request: dict[str, Any] = {"groupBy": _group_by_ref(group_by), "limit": limit}
-        if metrics is not None:
-            request["metrics"] = _as_list(metrics)
-        return self._semantic_layer_api._dimension_values(self, request)
-
     # endregion
 
     # region Queries
@@ -1185,257 +1054,149 @@ class SemanticProject:
     @usage._method_logger
     def sql(
         self,
-        metrics: str | Sequence[str] | None = None,
-        group_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-        where: str | Sequence[str] | None = None,
-        filters: Sequence[dict[str, Any] | tuple] | None = None,
-        having: Sequence[dict[str, Any] | tuple] | None = None,
-        order_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-        limit: int | None = None,
-        offset: int | None = None,
-        time_range: tuple | dict[str, Any] | None = None,
-        group_limit: dict[str, Any] | None = None,
+        sql: str | None = None,
+        *,
         saved_query: str | None = None,
-        apply_group_by: bool = True,
+        as_member: str | None = None,
     ) -> str:
-        """The SQL a metric query compiles to, without running it.
+        """The Trino SQL a MetricFlow SQL statement or a saved query compiles to, without running it.
 
-        A query names its metrics, or runs a saved query by name and takes the metrics from it.
-        On a saved query, `group_by`, `order_by` and `limit` replace its own when given, and `where` and `filters` are added to its filters.
-        An empty `group_by` replaces its group-bys too, asking for its totals, and an empty `order_by` drops its sort.
-        Its own order-bys by a group-by that a given `group_by` leaves out are dropped.
+        Use it to check a statement before running it, or to show how a number is computed.
 
-        A query without metrics lists the distinct values of its group-bys under its filters, read from the semantic model that reaches them all with the fewest joins; `having` and `group_limit` do not apply to it.
-        With `apply_group_by=False` it lists every row instead, one per row of that semantic model, which is how to read rows and not aggregates through the semantic layer.
-        `metric_time` among its group-bys comes from the time spine, cross joined to the rows, so each row then repeats once per time spine period the query keeps; group by the model's own time dimension, such as `order__order_ts__day`, to keep one per row.
-
-        Example: Run a saved query by month instead of its own grain
+        Example:
             ```python
-            sql = sales.sql(saved_query="revenue_by_country", group_by=["metric_time__month"])
+            print(sales.sql("SELECT AGG(revenue) FROM orders"))
             ```
 
         Parameters:
-            metrics: Metric names; leave them out with `saved_query`.
-            group_by: Group-bys, as qualified names or dicts.
-            where:
-                Text filters in MetricFlow's call syntax, such as `"{{ Dimension('listing__country_latest') }} = 'us'"`.
-                Several filters are combined with `AND`.
-            filters:
-                Structured filters, each a dict `{"group_by", "op", "value"}` or a tuple `(group_by, op, value)`.
-                `op` is one of `=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL` and `LIKE`; values are bound as literals, never parsed as SQL.
-                A date or datetime value is sent as ISO-8601; a timezone-aware one is compared in UTC.
-            having: Filters on metric values, each a dict `{"metric", "op", "value"}` or a tuple `(metric, op, value)`.
-            order_by:
-                Metric or group-by column names; a leading `-`, as in `"-revenue"`, sorts descending.
-                NULLs sort last.
-            limit: Maximum number of rows.
-            offset: Number of rows to skip.
-            time_range:
-                A `(start, end)` tuple or a `{"start", "end"}` dict of ISO-8601 strings, dates or datetimes, either of which may be `None`.
-                A timezone-aware datetime, or a string with an offset, is converted to UTC; one without is taken as UTC.
-                It keeps `metric_time` from `start` through `end`, both inclusive, each truncated to the query's time grain: a monthly query ending `2026-02-01` includes all of February.
-            group_limit: Keep only the top groups, as a dict `{"group_by", "top", "metric", "descending"}`, for example the five countries with the most revenue.
-            saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
-            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once; with `metric_time` among the group-bys each row repeats once per time spine period.
+            sql: One MetricFlow SQL query; leave it out with `saved_query`.
+            saved_query: Name of a saved query, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries], instead of `sql`.
+            as_member: A member token to send the request as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
 
         Returns:
-            The SQL statement.
+            The compiled statement, which reads only the feature groups the build is bound to.
 
         Raises:
-            ValueError: If both `metrics` and `saved_query` are given, or `apply_group_by` is `False` on a query with metrics or of a saved query.
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the query, for example for an unknown metric, group-by or saved query.
+            ValueError: Unless exactly one of `sql` and `saved_query` is given.
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the statement, for example for an unknown table, field or saved query, or with status 401 when it does not accept `as_member`.
         """
         return self._semantic_layer_api._sql(
-            self,
-            _query_request(
-                metrics,
-                group_by=group_by,
-                where=where,
-                filters=filters,
-                having=having,
-                order_by=order_by,
-                limit=limit,
-                offset=offset,
-                time_range=time_range,
-                group_limit=group_limit,
-                saved_query=saved_query,
-                apply_group_by=apply_group_by,
-            ),
+            self, _statement(sql, saved_query), as_member
         )
 
     @public
     @usage._method_logger
     def query(
         self,
-        metrics: str | Sequence[str] | None = None,
-        group_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-        where: str | Sequence[str] | None = None,
-        filters: Sequence[dict[str, Any] | tuple] | None = None,
-        having: Sequence[dict[str, Any] | tuple] | None = None,
-        order_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-        limit: int | None = None,
-        offset: int | None = None,
-        time_range: tuple | dict[str, Any] | None = None,
-        group_limit: dict[str, Any] | None = None,
-        dataframe_type: Literal["pandas", "polars", "pyarrow", "python"] = "pandas",
+        sql: str | None = None,
+        *,
         saved_query: str | None = None,
-        read_cache: bool = True,
-        apply_group_by: bool = True,
+        cache: bool = True,
+        dataframe_type: Literal[
+            "default", "pandas", "polars", "pyarrow", "python"
+        ] = "default",
+        as_member: str | None = None,
     ) -> pd.DataFrame | pl.DataFrame | pa.Table | list[dict[str, Any]]:
-        """Run a metric query on the query engine, as the caller, and return its rows.
+        """Run a MetricFlow SQL statement or a saved query on the query engine, as the caller, and return its rows.
 
-        The arguments are those of [`sql`][hopsworks_common.semantic_layer.SemanticProject.sql], including how they refine a saved query.
         Results come back as an Arrow stream when `pyarrow` is installed, which keeps column types, and as JSON otherwise.
         The gateway caps the number of rows it returns, and a result that may have been cut by the cap logs a warning.
         The gateway may answer a repeated query from its result cache, which drops a result once a feature group the query reads has a new commit; a change of the caller's access reaches the cache within a minute.
-        [`execute`][hopsworks_common.semantic_layer.SemanticProject.execute] runs the same query and also returns its SQL, the build that answered and whether the result was cut or came from the cache or an export.
+        [`execute`][hopsworks_common.semantic_layer.SemanticProject.execute] runs the same query and also returns its compiled SQL, the build that answered and whether the result was cut or came from the cache.
 
-        Example: Run a saved query, only for one country
+        Example: Revenue by month, read across a relationship
             ```python
             df = sales.query(
-                saved_query="revenue_by_country",
-                where=["{{ Dimension('customer__country') }} = 'SE'"],
+                "SELECT DATE_TRUNC('month', ordered_at) AS month, customer.country, AGG(revenue) "
+                "FROM orders GROUP BY 1, 2 ORDER BY 1"
             )
             ```
 
-        Example: List rows instead of aggregates
+        Example: Run a saved query
             ```python
-            rows = sales.query(
-                group_by=["order", "order__status", "order__order_ts__day"],
-                filters=[("order__status", "=", "open")],
-                apply_group_by=False,
-                limit=100,
-            )
+            df = sales.query(saved_query="revenue_by_country")
             ```
 
         Parameters:
-            metrics: Metric names; leave them out with `saved_query`.
-            group_by: Group-bys, as qualified names or dicts.
-            where: Text filters in MetricFlow's call syntax.
-            filters: Structured filters, each a dict `{"group_by", "op", "value"}` or a tuple `(group_by, op, value)`.
-            having: Filters on metric values, each a dict `{"metric", "op", "value"}` or a tuple `(metric, op, value)`.
-            order_by: Metric or group-by column names; a leading `-` sorts descending.
-            limit: Maximum number of rows.
-            offset: Number of rows to skip.
-            time_range: A `(start, end)` tuple or a `{"start", "end"}` dict bounding `metric_time`, both ends inclusive and truncated to the query's time grain.
-            group_limit: Keep only the top groups, as a dict `{"group_by", "top", "metric", "descending"}`.
-            dataframe_type: `pandas`, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
-            saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
-            read_cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
-            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once; with `metric_time` among the group-bys each row repeats once per time spine period.
+            sql: One MetricFlow SQL query; leave it out with `saved_query`.
+            saved_query: Name of a saved query, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries], instead of `sql`.
+            cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
+            dataframe_type: `pandas`, which `default` means too, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
+            as_member:
+                A member token to run the query as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
+                The rows are then what that member may read.
 
         Returns:
-            The rows, one column per group-by and metric.
+            The rows, one column per expression the statement selects.
 
         Raises:
-            ValueError: For an unknown `dataframe_type`, if both `metrics` and `saved_query` are given, or if `apply_group_by` is `False` on a query with metrics or of a saved query.
+            ValueError: For an unknown `dataframe_type`, or unless exactly one of `sql` and `saved_query` is given.
             ModuleNotFoundError: When `dataframe_type` is `polars` or `pyarrow` and that package is not installed.
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the query, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again.
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the statement, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again; with status 401 when the gateway does not accept `as_member`.
         """
-        return self._run(
-            dataframe_type,
-            read_cache,
-            metrics,
-            group_by=group_by,
-            where=where,
-            filters=filters,
-            having=having,
-            order_by=order_by,
-            limit=limit,
-            offset=offset,
-            time_range=time_range,
-            group_limit=group_limit,
-            saved_query=saved_query,
-            apply_group_by=apply_group_by,
-        ).rows
+        return self._run(sql, saved_query, cache, dataframe_type, as_member).rows
 
     @public
     @usage._method_logger
     def execute(
         self,
-        metrics: str | Sequence[str] | None = None,
-        group_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-        where: str | Sequence[str] | None = None,
-        filters: Sequence[dict[str, Any] | tuple] | None = None,
-        having: Sequence[dict[str, Any] | tuple] | None = None,
-        order_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-        limit: int | None = None,
-        offset: int | None = None,
-        time_range: tuple | dict[str, Any] | None = None,
-        group_limit: dict[str, Any] | None = None,
-        dataframe_type: Literal["pandas", "polars", "pyarrow", "python"] = "pandas",
+        sql: str | None = None,
+        *,
         saved_query: str | None = None,
-        read_cache: bool = True,
-        apply_group_by: bool = True,
+        cache: bool = True,
+        dataframe_type: Literal[
+            "default", "pandas", "polars", "pyarrow", "python"
+        ] = "default",
+        as_member: str | None = None,
     ) -> SemanticQueryResult:
-        """Run a metric query as [`query`][hopsworks_common.semantic_layer.SemanticProject.query] does, and return its rows together with what the gateway says about the run.
+        """Run a query as [`query`][hopsworks_common.semantic_layer.SemanticProject.query] does, and return its rows together with what the gateway says about the run.
 
-        Use it when the answer has to be explained or checked: to show the SQL behind a number, to tell a complete result from one the row cap cut, or to know whether the rows were computed now or read from the result cache or an export.
+        Use it when the answer has to be explained or checked: to show the SQL behind a number, to tell a complete result from one the row cap cut, or to know whether the rows were computed now or read from the result cache.
         The arguments, the rows and the errors are those of `query`.
 
         Example: Show the SQL behind an answer, and refuse a cut result
             ```python
-            result = sales.execute(metrics=["revenue"], group_by=["customer__country"])
+            result = sales.execute("SELECT customer.country, AGG(revenue) FROM orders GROUP BY 1")
             if result.truncated:
                 raise RuntimeError("Narrow the query: the result was cut.")
-            print(result.sql, result.build_id, result.cache, result.served_from)
+            print(result.sql, result.build_id, result.cache)
             df = result.rows
             ```
 
         Parameters:
-            metrics: Metric names; leave them out with `saved_query`.
-            group_by: Group-bys, as qualified names or dicts.
-            where: Text filters in MetricFlow's call syntax.
-            filters: Structured filters, each a dict `{"group_by", "op", "value"}` or a tuple `(group_by, op, value)`.
-            having: Filters on metric values, each a dict `{"metric", "op", "value"}` or a tuple `(metric, op, value)`.
-            order_by: Metric or group-by column names; a leading `-` sorts descending.
-            limit: Maximum number of rows.
-            offset: Number of rows to skip.
-            time_range: A `(start, end)` tuple or a `{"start", "end"}` dict bounding `metric_time`, both ends inclusive and truncated to the query's time grain.
-            group_limit: Keep only the top groups, as a dict `{"group_by", "top", "metric", "descending"}`.
-            dataframe_type: `pandas`, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
-            saved_query: Name of a saved query to run, from [`list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries].
-            read_cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
-            apply_group_by: `False` on a query without metrics keeps every row, where the default returns each combination of group-by values once; with `metric_time` among the group-bys each row repeats once per time spine period.
+            sql: One MetricFlow SQL query; leave it out with `saved_query`.
+            saved_query: Name of a saved query, instead of `sql`.
+            cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
+            dataframe_type: `pandas`, which `default` means too, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
+            as_member: A member token to run the query as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
 
         Returns:
-            The rows, and the SQL, build, truncation, cache outcome and export of the run.
+            The rows, and the compiled SQL, build, staleness, truncation and cache outcome of the run.
 
         Raises:
-            ValueError: For an unknown `dataframe_type`, if both `metrics` and `saved_query` are given, or if `apply_group_by` is `False` on a query with metrics or of a saved query.
+            ValueError: For an unknown `dataframe_type`, or unless exactly one of `sql` and `saved_query` is given.
             ModuleNotFoundError: When `dataframe_type` is `polars` or `pyarrow` and that package is not installed.
-            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the query, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again.
+            hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the statement, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again; with status 401 when the gateway does not accept `as_member`.
         """
-        return self._run(
-            dataframe_type,
-            read_cache,
-            metrics,
-            group_by=group_by,
-            where=where,
-            filters=filters,
-            having=having,
-            order_by=order_by,
-            limit=limit,
-            offset=offset,
-            time_range=time_range,
-            group_limit=group_limit,
-            saved_query=saved_query,
-            apply_group_by=apply_group_by,
-        )
+        return self._run(sql, saved_query, cache, dataframe_type, as_member)
 
     def _run(
-        self, dataframe_type: str, read_cache: bool, *args: Any, **kwargs: Any
+        self,
+        sql: str | None,
+        saved_query: str | None,
+        cache: bool,
+        dataframe_type: str,
+        as_member: str | None,
     ) -> SemanticQueryResult:
-        """Run the query `_query_request` builds from the other arguments."""
         if dataframe_type not in _DATAFRAME_TYPES:
             raise ValueError(
                 f"dataframe_type {dataframe_type!r} is not one of {', '.join(_DATAFRAME_TYPES)}."
             )
-        request = _query_request(*args, **kwargs)
-        if not read_cache:
+        request = _statement(sql, saved_query)
+        if not cache:
             request["cache"] = False
         result, answered = self._semantic_layer_api._execute(
-            self, request, arrow=HAS_PYARROW
+            self, request, arrow=HAS_PYARROW, as_member=as_member
         )
         return SemanticQueryResult(
             rows=_to_dataframe(result, dataframe_type), **answered
@@ -1449,49 +1210,67 @@ class SemanticProject:
     @usage._method_logger
     def create_dashboard(
         self,
+        table: str | None = None,
         metrics: str | Sequence[str] | None = None,
         group_by: str | Sequence[str] | None = None,
+        time_column: str | None = None,
         title: str | None = None,
         saved_query: str | None = None,
     ) -> dict[str, Any]:
-        """Build a Superset dashboard of the metrics, owned by the caller, on the caller's own semantic connection in Superset.
+        """Build a Superset dashboard of a table's metrics, owned by the caller, on the caller's own semantic connection in Superset.
 
         Each member has one such connection per Hopsworks project, on which every semantic project of the project is a schema named after it.
-        The charts read a dataset of the `metrics` table in this semantic project's schema, which runs each chart as a metric query with the caller's access, so they show the numbers [`query`][hopsworks_common.semantic_layer.SemanticProject.query] returns.
-        The dashboard has a line chart of each metric over `metric_time`, a big number with a trendline for the first metric, a table broken down by a dimension, and native filters.
+        The charts read a dataset of `table` in this semantic project's schema, which runs each chart as a query with the caller's access, so they show the numbers [`query`][hopsworks_common.semantic_layer.SemanticProject.query] returns.
+        The dashboard has a line chart of each metric over `time_column`, a big number with a trendline for the first metric, a table broken down by `group_by`, and native filters on up to three of those columns.
+        For a table without a date or timestamp column it has a big number of each metric's total instead of the charts over time.
         A dashboard of the same title that the caller owns is updated in place, keeping its id and URL, so calling this again does not duplicate it.
-        A dashboard from a saved query is built on the saved query's own table in that schema, with its metrics and group-bys.
+        A dashboard from a saved query is a table of the saved query's rows, on its own table in that schema.
+
+        Example:
+            ```python
+            dashboard = sales.create_dashboard(
+                "orders", ["revenue", "order_count"], group_by="status", time_column="ordered_at"
+            )
+            print(dashboard["url"])
+            ```
 
         Parameters:
-            metrics: Metric names, one to eight; leave them out with `saved_query`.
-            group_by: Dimensions for the breakdown table and the native filters, such as `customer__country`; without them, the first categorical dimension the metrics share.
-            title: Title of the dashboard; without one, `<semantic project>: <metric labels>`, or `<semantic project>: <saved query label>` for a saved query.
-            saved_query: Name of a saved query whose metrics and group-bys the dashboard shows, instead of `metrics` and `group_by`.
+            table: The dataset or constellation whose metrics to chart; leave it out with `saved_query`.
+            metrics: One to eight metrics of `table`, by their field names, such as `revenue`.
+            group_by:
+                Columns of `table` for the breakdown table and the native filters, by default its first text column.
+                A field of a related dataset is named by its path, such as `customer.country`.
+            time_column: The date or timestamp column of `table` the charts over time read, by default its first one.
+            title: Title of the dashboard; without one, Hopsworks names it after the semantic project and the metrics or the saved query.
+            saved_query: Name of a saved query whose columns the dashboard shows, instead of `table`, `metrics`, `group_by` and `time_column`.
 
         Returns:
             The dashboard's Superset `id`, its `title`, and the `url` that opens it through Hopsworks, such as `https://<host>/hopsworks-api/superset/superset/dashboard/12/?projectId=119`.
 
         Raises:
-            ValueError: If neither `metrics` nor `saved_query` is given, or `saved_query` is given with `metrics` or `group_by`.
+            ValueError: If `saved_query` is given with any of `table`, `metrics`, `group_by` and `time_column`, or without it unless both `table` and `metrics` are given.
             hopsworks.client.exceptions.SemanticLayerException:
-                With status 400 for an unknown metric or group-by or metrics with no time dimension in common, and 409 when the project has no valid build.
-                With status 404 and `error_code` 600001 (`SEMANTIC_LAYER_NOT_FOUND`) for an unknown saved query.
-                With status 503 and `error_code` 600014 (`SEMANTIC_LAYER_DASHBOARDS_DISABLED`) when semantic dashboards are not available: Superset 6, or Superset, its semantic dashboards or the project's Superset service off.
+                With status 404 and `error_code` 600001 (`SEMANTIC_LAYER_NOT_FOUND`) for an unknown table or saved query.
+                With status 400 for a metric or `time_column` that is not one of the table's, or a `group_by` that names no column of the table or of a dataset it has a relationship to.
+                With status 409 when the project has no valid build, or with `error_code` 600017 (`SEMANTIC_LAYER_DATASET_CONFLICT`) when the caller has a Superset dataset of the table's name that the semantic layer did not generate.
+                With status 503 and `error_code` 600014 (`SEMANTIC_LAYER_DASHBOARDS_DISABLED`) when semantic dashboards are not available: Superset, its semantic dashboards or the project's Superset service is off.
                 With status 503 and `error_code` 600015 (`SEMANTIC_LAYER_SUPERSET_ERROR`) when Superset did not answer.
         """
         if saved_query is not None:
-            if _as_list(metrics) or _as_list(group_by):
+            if table or _as_list(metrics) or _as_list(group_by) or time_column:
                 raise ValueError(
-                    "A dashboard from a saved query takes its metrics and group-bys "
-                    "from it: leave out metrics and group_by."
+                    "A dashboard from a saved query shows the saved query's columns: "
+                    "leave out table, metrics, group_by and time_column."
                 )
             request: dict[str, Any] = {"savedQuery": saved_query, "title": title}
-        elif metrics is None:
-            raise ValueError("Give metrics or saved_query.")
+        elif not table or not _as_list(metrics):
+            raise ValueError("Give table and metrics, or saved_query.")
         else:
             request = {
+                "table": table,
                 "metrics": _as_list(metrics),
                 "groupBy": _as_list(group_by),
+                "timeColumn": time_column,
                 "title": title,
             }
         response = self._semantic_layer_api._create_dashboard(
@@ -1506,12 +1285,12 @@ class SemanticProject:
     @public
     @usage._method_logger
     def explore_url(self, metric: str) -> str:
-        """A link that opens the metric in Superset's Explore view as a line chart over `metric_time`, on the caller's own semantic connection in Superset.
+        """A link that opens a metric in Superset's Explore view, on the caller's own semantic connection in Superset.
 
-        It creates the caller's dataset of the `metrics` table in this semantic project's schema on that connection, or refreshes its columns and metrics; no chart is saved until the caller saves one in Superset.
+        It creates the caller's dataset of the metric's table in this semantic project's schema on that connection, or refreshes its columns and metrics; no chart is saved until the caller saves one in Superset.
 
         Parameters:
-            metric: Name of the metric.
+            metric: Name of the metric, `<table>.<field>` as [`list_metrics`][hopsworks_common.semantic_layer.SemanticProject.list_metrics] gives it.
 
         Returns:
             The URL, through Hopsworks.
@@ -1547,7 +1326,7 @@ class SemanticProject:
         Only a Data Owner of the project can start one.
 
         Parameters:
-            name: Name of the export, from [`exports`][hopsworks_common.semantic_layer.SemanticProject.exports].
+            name: Name of the export, which is its saved query's, from [`exports`][hopsworks_common.semantic_layer.SemanticProject.exports].
             wait: Whether to block until the job execution ends.
 
         Returns:
@@ -1573,7 +1352,7 @@ class SemanticProject:
     ) -> pd.DataFrame:
         """The most recent queries run on this semantic project, newest first, one row per execution attempt.
 
-        Every query the gateway runs over REST, Arrow Flight SQL or the BI tables is recorded, failed and cancelled ones included; listings of metrics and requests that only compile SQL are not.
+        Every query the gateway runs over REST or Arrow Flight SQL is recorded, failed and cancelled ones included; catalog listings, searches and requests that only compile SQL are not.
         Members see their own queries; Data Owners see every member's, and can narrow them to one with `user`.
         History is best effort and is kept for 30 days; the request, SQL and error of a query are dropped after `semantic_query_strip_details_after_days` (7 by default).
 
@@ -1583,7 +1362,7 @@ class SemanticProject:
             user: User name whose queries to return; only Data Owners can read other users' queries.
 
         Returns:
-            One row per query with columns `execution_id`, `user`, `surface`, `build_id`, `status`, `error`, `rows`, `started_at`, `finished_at`, `duration_ms`, `cache`, `served_from`, `trino_query_id`, `request` and `sql`; `started_at` and `finished_at` are UTC timestamps.
+            One row per query with columns `execution_id`, `user`, `surface` (`REST` or `FLIGHT`), `build_id`, `status`, `error`, `rows`, `started_at`, `finished_at`, `duration_ms`, `cache`, `trino_query_id`, `request` (what was asked: the statement or the saved query) and `sql` (the compiled statement); `started_at` and `finished_at` are UTC timestamps.
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: If a filter is invalid or the backend encounters an error when handling the request.
@@ -1617,40 +1396,29 @@ class SemanticProject:
     @public
     @usage._method_logger
     def connection_info(self, ca_path: str | None = None) -> dict[str, Any]:
-        """What a dbt Semantic Layer client needs to reach this semantic project, apart from an API key.
+        """What an Arrow Flight SQL client needs to reach this semantic project, apart from an API key.
 
-        `dbt-sl-sdk` takes the Hopsworks host, an API key and `environment_id`, with the `env` variables set; the Arrow Flight SQL JDBC driver takes `jdbc_url` and the API key as `token`.
-        GraphQL at `graphql_url` serves metadata (metrics, dimensions, measures, entities, saved queries, granularities) and `compileSql`; queries run over Arrow Flight SQL at `adbc_url` or `jdbc_url`, or over REST.
-        So `dbt-sl-sdk`'s `metrics()`, `dimensions()`, `compile_sql()`, `query()` and `dimension_values()` work, the last two over ADBC, and a query sent as a GraphQL operation is refused.
-        When the cluster's certificates come from a private CA, the CA is written to `ca_path`, and `env` also points `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at it.
+        A client sends MetricFlow SQL as plain statements over Arrow Flight SQL: the JDBC driver takes `jdbc_url` and an ADBC driver `adbc_uri`, each with an API key that has the FEATURESTORE and TRINO scopes.
+        The semantic project's tables are in the schema `schema` of the catalog `catalog`.
+        A plain aggregate over a metric, such as `SUM(revenue)`, is read there as `AGG(revenue)`, for tools that write their own aggregates.
+        When the cluster's certificates come from a private CA, the CA is written to `ca_path`, for the client to trust.
 
-        Example: Query the semantic project with dbt-sl-sdk
+        Example:
             ```python
-            import os
-
             info = sales.connection_info()
-            # dbt-sl-sdk reads its DBT_SL_* variables when it is imported, so set them first.
-            os.environ.update(info["env"])
-            from dbtsl import SemanticLayerClient
-
-            dbt = SemanticLayerClient(
-                environment_id=info["environment_id"],
-                auth_token=api_key,
-                host="hopsworks.example.com",
-            )
+            print(info["jdbc_url"], info["catalog"], info["schema"], info["ca_path"])
             ```
 
         Parameters:
             ca_path: File to write the CA certificate to; by default `hopsworks_semantic_<project id>_<semantic project id>_ca.pem` in the temporary directory.
 
         Returns:
-            A dict with `environment_id`, `graphql_url`, `adbc_url`, `jdbc_url`, `flight_host`, `flight_port`, `env` (environment variable name to value) and `ca_path`, which is `None` without a private CA.
+            A dict with `semantic_project_id`, `catalog`, `schema`, `rest_url` (the gateway's REST address of this semantic project), `flight_host`, `flight_port`, `jdbc_url`, `adbc_uri` and `ca_path`, which is `None` without a private CA.
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         info = self._semantic_layer_api._connection(self)
-        env = dict(info.get("env") or {})
         ca_pem = info.get("caPem")
         if ca_pem:
             ca_path = ca_path or os.path.join(
@@ -1659,159 +1427,71 @@ class SemanticProject:
             )
             with open(ca_path, "w") as ca_file:
                 ca_file.write(ca_pem)
-            env["SSL_CERT_FILE"] = ca_path
-            env["REQUESTS_CA_BUNDLE"] = ca_path
         else:
             ca_path = None
         return {
-            "environment_id": info.get("environmentId"),
-            "graphql_url": info.get("graphqlUrl"),
-            "adbc_url": info.get("adbcUrl"),
-            "jdbc_url": info.get("jdbcUrl"),
+            "semantic_project_id": info.get("semanticProjectId"),
+            "catalog": info.get("catalog"),
+            "schema": info.get("schema"),
+            "rest_url": info.get("restUrl"),
             "flight_host": info.get("flightHost"),
             "flight_port": info.get("flightPort"),
-            "env": env,
+            "jdbc_url": info.get("jdbcUrl"),
+            "adbc_uri": info.get("adbcUri"),
             "ca_path": ca_path,
         }
 
     # endregion
 
 
-# region Request building
+# region Requests and answers
 
 
 def _as_list(value: Any) -> list[Any] | None:
     if value is None:
         return None
-    if isinstance(value, (str, dict)):
+    if isinstance(value, str):
         return [value]
     return list(value)
 
 
-def _group_by_ref(value: str | dict[str, Any]) -> dict[str, Any]:
-    """Turn a qualified group-by name or dict into the gateway's object form.
+def _statement(sql: str | None, saved_query: str | None) -> dict[str, Any]:
+    """The gateway's body for a statement or a saved query.
 
-    The suffix rule is MetricFlow's `StructuredLinkableSpecName.from_name`, extended with `__extract_<part>`, which MetricFlow accepts only in object form.
-    A name whose last segment is neither a grain nor a date part is sent whole, for the gateway to resolve.
+    Raises:
+        ValueError: Unless exactly one of the two is given.
     """
-    if isinstance(value, dict):
-        ref: dict[str, Any] = {"name": value["name"]}
-        grain = value.get("grain")
-        date_part = value.get("date_part", value.get("datePart"))
-        if grain:
-            ref["grain"] = grain.lower()
-        if date_part:
-            ref["datePart"] = date_part.lower()
-        return ref
-    name, dunder, suffix = value.rpartition("__")
-    suffix = suffix.lower()
-    if dunder and suffix in _GRAINS:
-        return {"name": name, "grain": suffix}
-    if dunder and suffix.startswith(_DATE_PART_PREFIX):
-        return {"name": name, "datePart": suffix[len(_DATE_PART_PREFIX) :]}
-    return {"name": value}
-
-
-def _order_by(value: str | dict[str, Any]) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return {"name": value["name"], "descending": bool(value.get("descending"))}
-    if value.startswith("-"):
-        return {"name": value[1:], "descending": True}
-    return {"name": value, "descending": False}
-
-
-def _filter(value: dict[str, Any] | tuple) -> dict[str, Any]:
-    if isinstance(value, dict):
-        group_by = value.get("group_by", value.get("groupBy"))
-        op, operand = value["op"], value.get("value")
-    else:
-        group_by, op, *rest = value
-        operand = rest[0] if rest else None
-    result = {"groupBy": _group_by_ref(group_by), "op": op.upper()}
-    if operand is not None:
-        result["value"] = (
-            [_instant(v) for v in operand]
-            if isinstance(operand, (list, tuple, set))
-            else _instant(operand)
-        )
-    return result
-
-
-def _having(value: dict[str, Any] | tuple) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return {"metric": value["metric"], "op": value["op"], "value": value["value"]}
-    metric, op, operand = value
-    return {"metric": metric, "op": op, "value": operand}
-
-
-def _instant(value: Any) -> Any:
-    """A date or datetime as ISO-8601; any other value unchanged."""
-    if isinstance(value, datetime.date):
-        return value.isoformat()
-    return value
-
-
-def _time_range(value: tuple | dict[str, Any]) -> dict[str, str]:
-    start, end = (
-        (value.get("start"), value.get("end")) if isinstance(value, dict) else value
-    )
-    bounds = {"start": _instant(start), "end": _instant(end)}
-    return {key: bound for key, bound in bounds.items() if bound is not None}
-
-
-def _group_limit(value: dict[str, Any]) -> dict[str, Any]:
-    group_by = value.get("group_by", value.get("groupBy"))
-    return {
-        "groupBy": [_group_by_ref(ref) for ref in _as_list(group_by) or []],
-        "top": value["top"],
-        "metric": value["metric"],
-        "descending": bool(value.get("descending", True)),
-    }
-
-
-def _query_request(
-    metrics: str | Sequence[str] | None,
-    group_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-    where: str | Sequence[str] | None = None,
-    filters: Sequence[dict[str, Any] | tuple] | None = None,
-    having: Sequence[dict[str, Any] | tuple] | None = None,
-    order_by: str | dict[str, Any] | Sequence[str | dict[str, Any]] | None = None,
-    limit: int | None = None,
-    offset: int | None = None,
-    time_range: tuple | dict[str, Any] | None = None,
-    group_limit: dict[str, Any] | None = None,
-    saved_query: str | None = None,
-    apply_group_by: bool = True,
-) -> dict[str, Any]:
-    """Build the gateway's `Query` body, leaving out every argument that is `None` and `applyGroupBy` unless it is `False`."""
-    if saved_query is not None and _as_list(metrics):
+    if (sql is None) == (saved_query is None):
         raise ValueError(
-            f"Saved query '{saved_query}' names its own metrics: leave out metrics."
+            "Give exactly one of sql, a MetricFlow SQL query, and saved_query, the name of one."
         )
-    if not apply_group_by and (saved_query is not None or _as_list(metrics)):
-        raise ValueError(
-            "apply_group_by=False lists the rows of a query without metrics: "
-            "leave out metrics and saved_query."
-        )
-    request: dict[str, Any] = {
-        "metrics": None if saved_query is not None else _as_list(metrics) or [],
-        "savedQuery": saved_query,
-        "groupBy": None
-        if group_by is None
-        else [_group_by_ref(ref) for ref in _as_list(group_by)],
-        "where": _as_list(where),
-        "filters": None if filters is None else [_filter(f) for f in filters],
-        "having": None if having is None else [_having(h) for h in having],
-        "orderBy": None
-        if order_by is None
-        else [_order_by(o) for o in _as_list(order_by)],
-        "limit": limit,
-        "offset": offset,
-        "timeRange": None if time_range is None else _time_range(time_range),
-        "groupLimit": None if group_limit is None else _group_limit(group_limit),
-        "applyGroupBy": None if apply_group_by else False,
-    }
-    return {key: value for key, value in request.items() if value is not None}
+    return {"sql": sql} if saved_query is None else {"savedQuery": saved_query}
+
+
+def _metrics(catalog: dict[str, Any], tags: list[str] | None) -> list[dict[str, Any]]:
+    """The `metric` fields of a catalog answer, those that carry every one of `tags`."""
+    metrics = []
+    for table in catalog.get("tables") or []:
+        for declared in table.get("fields") or []:
+            if declared.get("kind") != "metric":
+                continue
+            carried = declared.get("tags") or {}
+            if any(tag not in carried for tag in tags or []):
+                continue
+            metrics.append(
+                {
+                    "name": f"{table['name']}.{declared['name']}",
+                    "table": table["name"],
+                    "field": declared["name"],
+                    "label": declared.get("label"),
+                    "description": declared.get("description"),
+                    "datatype": declared.get("datatype"),
+                    "expr": declared.get("expr"),
+                    "tags": carried,
+                    "group_by": declared.get("groupBy") or [],
+                }
+            )
+    return metrics
 
 
 # endregion

@@ -215,7 +215,8 @@ Use the same pattern for charts (key on `slice_name`) and dashboards
 ### Metrics from the semantic layer
 
 When a semantic project ([hops-semantic](../../data/hops-semantic/SKILL.md)) defines the metric a chart shows, chart it from the semantic layer instead of deriving it again from the feature group, so every dashboard shows the same number.
-`hops semantic dashboard` builds a dashboard of metrics on the member's own semantic connection; how to tell whether there is one, and the rules for each case: [references/semantic_layer.md](references/semantic_layer.md).
+On the member's own semantic connection each semantic project is a schema over Arrow Flight SQL, with one table per dataset, constellation, entity and saved query, and a chart reads a metric as `AGG("<metric>")`.
+`hops semantic dashboard <name> --table <table> --metric <metric>` builds a dashboard of a table's metrics there; how to tell whether there is a connection, and the rules for each case: [references/semantic_layer.md](references/semantic_layer.md).
 
 ---
 
@@ -442,7 +443,8 @@ no program: `hops semantic dashboard` builds it (§2).
   the system's repository, under `<slug>/dashboards/`, instead of the user's home.
 - **Metric charts** ([references/semantic_layer.md](references/semantic_layer.md)):
   a chart names a `SEMANTIC_DATASETS` entry as its `dataset`, the caller's dataset of the
-  semantic project's metrics; without a semantic connection, a `METRIC_DATASETS` entry.
+  table that holds the metric; without a semantic connection, a `METRIC_DATASETS` entry
+  over the SQL a MetricFlow SQL statement or a saved query compiles to.
 
 ```bash
 python ~/dashboards/customers-overview.py            # create or update, prints the URL
