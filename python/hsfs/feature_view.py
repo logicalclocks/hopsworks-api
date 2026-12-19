@@ -760,10 +760,10 @@ class FeatureView:
                 Number of worker processes used to apply transformation functions in parallel during batch scoring.
                 When greater than one, the worker pool is pre-spawned here so the first batch call does not pay the spawn and engine-init latency.
         """
-        self._serving_training_dataset_version = training_dataset_version
         self._batch_scoring_server._init_batch_scoring(
             self, training_dataset_version=training_dataset_version
         )
+        self._serving_training_dataset_version = training_dataset_version
         self._transformation_n_processes = n_processes
         self._warmup_transformation_workers(n_processes)
 
@@ -5499,16 +5499,19 @@ class FeatureView:
             for feature in features
             if feature.on_demand_transformation_function is None
         }
+        feature_types = {feature.name: feature.type for feature in features}
         fv._on_demand_transformation_execution_graph = (
             transformation_execution_dag.TransformationExecutionDAG(
                 fv._on_demand_transformation_functions,
                 schema_feature_names=schema_feature_names,
+                feature_types=feature_types,
             )
         )
         fv._model_dependent_transformation_execution_graph = (
             transformation_execution_dag.TransformationExecutionDAG(
                 fv.transformation_functions,
                 schema_feature_names=schema_feature_names,
+                feature_types=feature_types,
             )
         )
 
@@ -5819,6 +5822,7 @@ class FeatureView:
             write_options: Options for writing the log.
             training_dataset_version:
                 Version of the training dataset.
+                Defaults to the version that transformed `logging_data`, when it was retrieved with `logging_data=True`.
                 If training dataset version is definied in `init_serving` or `init_batch_scoring`, or model has training dataset version, or training dataset version was cached, then the version will be used, otherwise defaults to None.
             model: Hopsworks model associated with the log.
             model_name:
@@ -5949,6 +5953,7 @@ class FeatureView:
             if tracing._enabled
             else tracing._NO_SPAN
         )
+        logging_meta_data = getattr(logging_data, "hopsworks_logging_metadata", None)
         with span:
             return self._feature_view_engine._log_features(
                 self,
@@ -5965,6 +5970,9 @@ class FeatureView:
                 write_options=write_options,
                 training_dataset_version=(
                     training_dataset_version
+                    or (
+                        logging_meta_data and logging_meta_data.training_dataset_version
+                    )
                     or self._serving_training_dataset_version
                     or (model.training_dataset_version if model else None)
                     or self.get_last_accessed_training_dataset()
@@ -6970,15 +6978,16 @@ class FeatureView:
 
     def _get_label_column_names(
         self, training_dataset_version: int | None = None
-    ) -> set[str]:
+    ) -> list[str]:
         """Label column names as of the given training dataset version."""
         version = self._schema_training_dataset_version(training_dataset_version)
         if version not in self.__label_column_names:
-            self.__label_column_names[version] = {
+            # In the order of the schema, which is the one positional predictions have.
+            self.__label_column_names[version] = [
                 feature.name
                 for feature in self._cached_training_dataset_schema(version)
                 if feature.label
-            }
+            ]
         return self.__label_column_names[version]
 
     def _get_transformed_feature_names(
@@ -7004,14 +7013,15 @@ class FeatureView:
     ) -> list[str]:
         """Untransformed feature names as of the given training dataset version.
 
-        The names come from the feature view's own features rather than the training dataset schema, but which of them are labels does depend on the version.
+        The names come from the feature view's own features rather than the training dataset schema, but which of them are computed from a label does depend on the version.
         """
         version = self._schema_training_dataset_version(training_dataset_version)
         if version not in self.__untransformed_feature_names:
             self.__untransformed_feature_names[version] = [
                 feature.name
                 for feature in self.features
-                if feature.name not in self._get_label_column_names(version)
+                if not feature.label
+                and feature.name not in self._get_label_column_names(version)
                 and feature.name not in self.training_helper_columns
                 and feature.name not in self.inference_helper_columns
             ]
@@ -7041,7 +7051,7 @@ class FeatureView:
         return {**valid_features, root_event_time: feature.type}
 
     @property
-    def _label_column_names(self) -> set[str]:
+    def _label_column_names(self) -> list[str]:
         """Label column names for the training dataset version currently in use."""
         return self._get_label_column_names()
 

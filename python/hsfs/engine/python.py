@@ -2154,10 +2154,14 @@ class Engine:
             A new DataFrame containing only the transformed output columns,
             indexed by the input DataFrame's index.
         """
-        if (
-            udf.execution_mode._get_current_execution_mode(online=online)
-            == UDFExecutionMode.PANDAS
-        ):
+        execution_mode = udf.execution_mode._get_current_execution_mode(online=online)
+        if execution_mode == UDFExecutionMode.ARROW:
+            return self._apply_arrow_udf(
+                hopsworks_udf=udf,
+                dataframe=dataframe,
+                engine_type=engine_type,
+            )
+        if execution_mode == UDFExecutionMode.PANDAS:
             return self._apply_pandas_udf(
                 hopsworks_udf=udf,
                 dataframe=dataframe,
@@ -2170,6 +2174,28 @@ class Engine:
             online=online,
             engine_type=engine_type,
         )
+
+    def _apply_arrow_udf(
+        self,
+        hopsworks_udf: HopsworksUdf,
+        dataframe: pd.DataFrame | pl.DataFrame,
+        engine_type: str | None = None,
+    ) -> pd.DataFrame | pl.DataFrame:
+        """Apply an Arrow UDF to a dataframe.
+
+        A polars dataframe is passed and returned without a conversion to pandas.
+
+        Returns:
+            A dataframe of the same kind with the transformed columns only.
+
+        Raises:
+            hopsworks.client.exceptions.TransformationFunctionException: If a feature has no Arrow type, or the result is not what the UDF declares.
+        """
+        # Never the online wrapper: it leaves NaN in place, and a dataframe column has to hold one kind of missing value.
+        result = hopsworks_udf._get_udf(online=False, engine_type=engine_type)(
+            *(dataframe[feature] for feature in hopsworks_udf.transformation_features)
+        )
+        return result.to_frame() if len(hopsworks_udf.return_types) == 1 else result
 
     def _apply_python_udf(
         self,

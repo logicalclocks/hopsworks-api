@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+import contextlib
+
 import pytest
 from hopsworks_common import request_metrics, tracing
 from hsfs import engine, transformation_function
@@ -125,10 +127,9 @@ def _server(mocker, graphs):
     return server
 
 
-def _apply(server, amount=60):
-    return server._apply_transformation(
-        {"amount": amount, "fee": 1}, request_parameter={}
-    )
+def _apply(server, *amounts):
+    rows = [{"amount": amount, "fee": 1} for amount in amounts or (60,)]
+    return server._apply_transformation(rows, request_parameters=[{}] * len(rows))
 
 
 def _outputs(graph):
@@ -157,10 +158,10 @@ class TestDisabled:
     def test_transforms_without_reading_a_clock(self, mocker, graphs, telemetry_off):
         clock = mocker.patch.object(transformation_telemetry.time, "perf_counter_ns")
         server = _server(mocker, graphs)
-        traced = mocker.spy(server, "_apply_transformation_traced")
+        traced = mocker.spy(server, "_transformation_row")
         child_span = mocker.spy(tracing, "_child_span")
 
-        _, encoded = _apply(server)
+        _, [encoded] = _apply(server)
 
         assert 1210 in encoded.values()
         assert server._telemetry is None
@@ -192,7 +193,7 @@ class TestEnabled:
             tracing._request_scope(1),
         ):
             _apply(server)
-            _apply(server, amount=70)
+            _apply(server, 70)
 
         spans = telemetry_on.get_finished_spans()
         names = [span.name for span in spans]
@@ -225,6 +226,36 @@ class TestEnabled:
             == 2
         )
 
+    @pytest.mark.parametrize("sampled", [True, False])
+    def test_a_batch_is_one_call_of_each_function(
+        self, mocker, graphs, telemetry_on, sampled
+    ):
+        server = _server(mocker, graphs)
+        span = (
+            trace.get_tracer("test").start_as_current_span("predict")
+            if sampled
+            else contextlib.nullcontext()
+        )
+
+        with span, tracing._request_scope(1):
+            _, encoded = _apply(server, 60, 70, 80)
+
+        # Sampling a request does not change what it computes.
+        assert [list(row.values())[-1] for row in encoded] == [1210, 1410, 1610]
+        names = [span.name for span in telemetry_on.get_finished_spans()]
+        assert names.count("doubled") == names.count("scaled") == int(sampled)
+        metrics = _metrics()
+        assert _sample(metrics, "hopsworks_transformations_calls_total") == 1
+        assert (
+            _sample(
+                metrics,
+                "hopsworks_transformation_function_calls_total",
+                transformation="doubled",
+                outputs="doubled",
+            )
+            == 1
+        )
+
     def test_only_the_serving_vector_server_is_timed(self, mocker, telemetry_on):
         # A batch scoring server of the same feature view version would replace the serving one's series.
         mocker.patch.object(
@@ -237,11 +268,10 @@ class TestEnabled:
         server = vector_server.VectorServer.__new__(vector_server.VectorServer)
         server._feature_view_name = FEATURE_VIEW
         server._feature_view_version = VERSION
-        server._training_dataset_version = None
 
-        server._init_transformation(entity)
+        server._init_transformation(entity, None)
         assert server._telemetry is None
-        server._init_transformation(entity, timed=True)
+        server._init_transformation(entity, None, timed=True)
         assert server._telemetry is not None
 
     def test_separate_phase_passes_each_trace_the_first_row(
@@ -272,7 +302,7 @@ class TestEnabled:
             trace.get_tracer("test").start_as_current_span("predict"),
             tracing._request_scope(1),
         ):
-            _, encoded = _apply(server)
+            _, [encoded] = _apply(server)
         assert 1210 in encoded.values()
         clock.assert_not_called()
         assert telemetry_on.get_finished_spans()[:-1] == ()
