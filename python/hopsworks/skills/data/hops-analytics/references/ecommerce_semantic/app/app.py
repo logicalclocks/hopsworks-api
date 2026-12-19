@@ -3,17 +3,24 @@
 
 A chat over the ecommerce semantic layer. A person asks about the shop's sales in plain language, such
 as "net revenue by region per month this year" or "which customer segment had the highest average
-order value last quarter?", and the app has an LLM translate the question into a semantic layer query,
-checks every name in it against the semantic project's catalog, runs it, and shows the answer as a
-chart and a table, with the query, one sentence on what it shows, and its SQL. A follow-up ("only
-Europe", "by quarter instead") refines the previous query. The query of an answer can be edited in
-place (metrics, group-bys, filters, time range) and run again without the LLM, and the catalog panel
-lists every metric and dimension with its description.
+order value last quarter?", and the app has an LLM translate the question into a query plan, checks
+every name in it against the semantic project's catalog, writes it as MetricFlow SQL, has the gateway
+compile it and then run it, and shows the answer as a chart and a table, with the plan, one sentence
+on what it shows, its MetricFlow SQL and the SQL it compiled to. A follow-up ("only Europe", "by
+quarter instead") refines the previous query. The query of an answer can be edited in place (table,
+metrics, group-bys, filters, time range) and run again without the LLM, and the catalog panel lists
+every table with its metrics and fields.
 
-The LLM only writes the query: it sees the question and the catalog, which lists the values of each
-categorical dimension with at most 60 of them, and never a query's result or the engine's error text.
-The filters it writes are bound as literals, never run as SQL (translator.py). Queries run on Trino as the member
-who started the app, so they see what that member can read.
+The LLM only writes the plan: it sees the question and the catalog, which lists the values of each
+text field with at most 60 of them, and never a query's result or the engine's error text. The app
+writes the SQL itself, with the plan's filter values as typed literals (translator.py).
+
+Every read of data runs as the member who asks, so they see what they can read themselves, and never
+what the member who started the app can. The app is created with `semantic_access`: the Hopsworks proxy
+then puts a token of the member in the X-Hopsworks-User-Token header of each of their requests, which
+the app passes to the semantic layer as `as_member`. A request without one, such as a public-link
+visitor's, is answered 401. The sampled values are kept a few minutes, apart for each member and for
+each build of the semantic project; the token is neither kept nor logged.
 
 The LLM is the model Hopsworks gives the app on the project's LLM gateway: the one picked for the app,
 or the project default model. The app calls it with its own serving key, so no endpoint and no API key
@@ -28,6 +35,7 @@ knowing it.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import decimal
 import json
@@ -36,11 +44,12 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -50,16 +59,24 @@ import translator
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
 SETTINGS = json.loads((HERE / "app.json").read_text(encoding="utf-8"))
-# A new build can add metrics: the catalog is read again after this long.
-CATALOG_SECONDS = 600
+# The member's token for the semantic layer, which the proxy sets and no client can.
+TOKEN_HEADER = "X-Hopsworks-User-Token"
+NO_TOKEN = (
+    "This app answers only project members, each with their own access to the data. "
+    "Log in to Hopsworks and open the app from the project; a public link cannot ask it."
+)
+REFUSED_TOKEN = "Hopsworks did not accept your session. Reload the page, or log in again."
+# How long a member's sampled field values are kept: as long as a member token lives, so a lost
+# access shows within that time.
+VALUES_SECONDS = 300
 LLM_TIMEOUT_S = 90
 # A Data owner can set the project default model while the app runs: the LLM is looked up again after this long.
 LLM_SECONDS = 300
 
 app = FastAPI(title="Ask the shop", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
-_catalog: dict[str, Any] = {}
-_catalog_lock = threading.Lock()
+_sampled: dict[tuple[str, int | None], dict[str, Any]] = {}
+_sampled_lock = threading.Lock()
 _llm_found: dict[str, Any] = {}
 _llm_lock = threading.Lock()
 
@@ -92,14 +109,95 @@ def _semantic_project():
     return found
 
 
-def catalog() -> translator.Catalog:
-    with _catalog_lock:
-        if _catalog.get("until", 0) < time.monotonic():
-            _catalog["value"] = translator.catalog_from(
-                _semantic_project(), SETTINGS.get("examples", [])
-            )
-            _catalog["until"] = time.monotonic() + CATALOG_SECONDS
-        return _catalog["value"]
+class Member:
+    """The semantic project as the member of one request: every call carries their token."""
+
+    def __init__(self, project, token: str):
+        self._project = project
+        self._token = token
+
+    def catalog(self) -> dict[str, Any]:
+        return self._project.catalog(as_member=self._token)
+
+    def sql(self, statement: str) -> str:
+        return self._project.sql(statement, as_member=self._token)
+
+    def query(self, statement: str, dataframe_type: str = "python") -> Any:
+        return self._project.query(
+            statement, dataframe_type=dataframe_type, as_member=self._token
+        )
+
+    def execute(self, statement: str, dataframe_type: str = "python") -> Any:
+        return self._project.execute(
+            statement, dataframe_type=dataframe_type, as_member=self._token
+        )
+
+
+@dataclass
+class Visit:
+    """One request's member, and what that member may name in a query."""
+
+    semantic: Member
+    catalog: translator.Catalog
+
+
+def _subject(token: str) -> str | None:
+    """The member a token names. Nothing here checks its signature: read it only once the gateway accepted the token."""
+    try:
+        claims = token.split(".")[1]
+        decoded = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))
+        return decoded.get("sub") or None
+    except (IndexError, ValueError, AttributeError):
+        return None
+
+
+def _values_of(member: str | None, build: int | None) -> dict:
+    """The field values sampled as `member` from `build`, to read and add to; empty, and not kept, without a member."""
+    if member is None:
+        return {}
+    now = time.monotonic()
+    with _sampled_lock:
+        for key in [k for k, kept in _sampled.items() if kept["until"] < now]:
+            del _sampled[key]
+        kept = _sampled.setdefault(
+            (member, build), {"until": now + VALUES_SECONDS, "values": {}}
+        )
+        return kept["values"]
+
+
+def _refusal(err: Exception, other: int) -> HTTPException:
+    """The semantic layer's refusal as the app's answer, with status `other` unless the token or the access was refused."""
+    status = getattr(err, "status_code", None)
+    if status == 401:
+        return HTTPException(401, REFUSED_TOKEN)
+    return HTTPException(403 if status == 403 else other, str(err))
+
+
+def visit(request: Request, response: Response) -> Visit:
+    """The member behind a request, whose token the gateway accepts; 401 without one."""
+    token = request.headers.get(TOKEN_HEADER)
+    if not token:
+        raise HTTPException(401, NO_TOKEN)
+    response.headers["Cache-Control"] = "no-store"
+    semantic = Member(_semantic_project(), token)
+    try:
+        # Asked on every request: the gateway checks the token, and the values kept for the
+        # member it names are read only after that.
+        answer = semantic.catalog()
+    except Exception as err:
+        raise _refusal(err, 502) from err
+    return Visit(
+        semantic,
+        translator.catalog_from(
+            answer,
+            semantic,
+            SETTINGS.get("examples", []),
+            _values_of(_subject(token), answer.get("buildId")),
+        ),
+    )
+
+
+Visitor = Annotated[Visit, Depends(visit)]
 
 
 def _unit(metric: dict[str, Any]) -> str:
@@ -177,23 +275,10 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def _run(query: dict[str, Any]) -> dict[str, Any]:
-    """Rows and SQL of a checked query."""
-    project = _semantic_project()
-    args = translator.sdk_arguments(query)
-    rows = project.query(**args, dataframe_type="python")
-    columns = [*query["group_by"], *query["metrics"]]
-    return {
-        "columns": columns,
-        "rows": [[_plain(row.get(c)) for c in columns] for row in rows],
-        "sql": project.sql(**args),
-    }
-
-
 def _answer(
-    query: dict[str, Any], result: dict[str, Any], attempts: int
+    catalog: translator.Catalog, query: dict[str, Any], result: dict[str, Any], attempts: int
 ) -> dict[str, Any]:
-    metrics = catalog().metrics
+    metrics = catalog.tables[query["table"]].metrics
     return {
         "kind": "answer",
         "query": query,
@@ -201,6 +286,7 @@ def _answer(
         "units": {m: _unit(metrics[m]) for m in query["metrics"]},
         "labels": {m: metrics[m]["label"] for m in query["metrics"]},
         **result,
+        "rows": [[_plain(value) for value in row] for row in result["rows"]],
     }
 
 
@@ -217,9 +303,9 @@ def index() -> FileResponse:
 
 
 @app.get("/api/catalog")
-def get_catalog() -> dict:
-    """The metrics and dimensions a question can use, the example questions, and whether an LLM is set."""
-    found = catalog()
+def get_catalog(visitor: Visitor) -> dict:
+    """The tables a question can use with their metrics and fields, the example questions, and whether an LLM is set."""
+    found = visitor.catalog
     client, model, problem = _llm()
     return {
         "semantic_project": SETTINGS["semantic_project"],
@@ -229,16 +315,25 @@ def get_catalog() -> dict:
             "problem": problem,
         },
         "examples": found.examples,
-        "metrics": [
-            {"name": n, "unit": _unit(m), **m} for n, m in sorted(found.metrics.items())
+        "tables": [
+            {
+                "name": table.name,
+                "label": table.label,
+                "description": table.description,
+                "metrics": [
+                    {"name": n, "unit": _unit(m), **m}
+                    for n, m in sorted(table.metrics.items())
+                ],
+                "fields": [{"name": n, **f} for n, f in sorted(table.fields.items())],
+            }
+            for table in sorted(found.tables.values(), key=lambda t: t.name)
         ],
-        "dimensions": [{"name": n, **d} for n, d in sorted(found.dimensions.items())],
     }
 
 
 @app.post("/api/ask")
-def ask(body: Ask) -> dict:
-    """A question in plain language, translated into a semantic layer query and run."""
+def ask(body: Ask, visitor: Visitor) -> dict:
+    """A question in plain language, translated into MetricFlow SQL, compiled and run as the member who asks."""
     problem = _llm()[2]
     if problem:
         raise HTTPException(
@@ -246,15 +341,19 @@ def ask(body: Ask) -> dict:
             f"The app has no LLM on the project's LLM gateway: {problem} "
             "Queries edited by hand still run.",
         )
-    found = catalog()
-    outcome = translator.translate(
-        _chat,
-        found,
-        body.question,
-        body.history,
-        _run,
-        dt.datetime.now(dt.timezone.utc).date(),
-    )
+    try:
+        outcome = translator.translate(
+            _chat,
+            visitor.catalog,
+            body.question,
+            body.history,
+            visitor.semantic,
+            dt.datetime.now(dt.timezone.utc).date(),
+        )
+    except Exception as err:
+        if getattr(err, "status_code", None) != 401:
+            raise
+        raise HTTPException(401, REFUSED_TOKEN) from err
     if "clarify" in outcome:
         return {
             "kind": "clarify",
@@ -267,21 +366,22 @@ def ask(body: Ask) -> dict:
             "message": outcome["error"],
             "attempts": outcome["attempts"],
         }
-    return _answer(outcome["query"], outcome["result"], outcome["attempts"])
+    return _answer(
+        visitor.catalog, outcome["query"], outcome["result"], outcome["attempts"]
+    )
 
 
 @app.post("/api/run")
-def run(body: Run) -> dict:
-    """A query edited in the UI, checked and run without the LLM."""
-    query, problems = translator.check(body.query, catalog())
+def run(body: Run, visitor: Visitor) -> dict:
+    """A query edited in the UI, checked, compiled and run as the member who asks, without the LLM."""
+    query, problems = translator.check(body.query, visitor.catalog)
     if problems:
         raise HTTPException(400, "; ".join(problems))
     try:
-        return _answer(query, _run(query), 0)
-    except HTTPException:
-        raise
+        result = translator.run(query, visitor.catalog, visitor.semantic)
     except Exception as err:  # noqa: BLE001 - the gateway's reason is the answer
-        raise HTTPException(400, str(err)) from err
+        raise _refusal(err, 400) from err
+    return _answer(visitor.catalog, query, result, 0)
 
 
 if __name__ == "__main__":

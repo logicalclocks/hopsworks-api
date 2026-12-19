@@ -104,7 +104,7 @@ Jobs of different cadences write different tables, so run them at the same time 
 `select count(*), to_hex(checksum(row(<columns>))) from <table>` is the same before and after a run that changed nothing.
 Run `hops factory system status <slug>` and fix anything it flags.
 **Semantic layer.**
-If the dbt project in `dbt/` contains `semantic_models:`, register and test `<layer>_silver` as described in the Semantic layer section of **hops-analytics** `references/gold-marts.md`.
+If the layer has metric definitions in `semantic/`, register and test `<layer>_silver` as described in the Semantic layer section of **hops-analytics** `references/gold-marts.md`.
 Record its `id` from `hops --json semantic show <layer>_silver` in `outputs.semantic_project.id`, and `created: true` there when a build of this layer created it with `hops semantic create`.
 Set `outputs.applied_spec` to the spec just built (`sources` names and versions, `tasks`, `extra_tasks`, `engine`, `schedule`, `layer.lifecycle`, `history`, `deletes`, `schema_changes`, `late_data`, `quality`, `freshness`), set `layer.status: built`, and report the silver tables, the job, its schedule and the checks, in a few lines.
 

@@ -5,7 +5,7 @@ description: Use when building an ontology system with the `ontology` factory or
 
 # Ontology systems
 
-An ontology system reads the project's feature groups, among them the tables of its SQL data sources mounted as external feature groups, compiles them with an LLM into business terms, generates a semantic project of metrics and dimensions over them, and answers questions about the data through the Hopsworks semantic layer.
+An ontology system reads the project's feature groups, among them the tables of its SQL data sources mounted as external feature groups, compiles them with an LLM into business terms, generates a semantic project of datasets and metrics over them, and answers questions about the data through the Hopsworks semantic layer.
 Each system of the `ontology` factory is one ontology, named by its slug:
 
 | Part | Name |
@@ -17,8 +17,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, with documents `<slug>-documents` (scheduled), and with a UI language other than English `<slug>-translate` |
 | The app's text in its UI language, only with a UI language other than English | `ui/messages.<language>.json` in the system's directory, which `<slug>-translate` writes with the system's LLM before the app first starts and after each move to a new app commit |
 | Sources | external feature groups mounted from a data source's tables, reached through the project's Trino catalog of the data source, and cached, stream or external feature groups picked directly; `system.yaml` records each catalog and mount with whether the system created it |
-| Semantic project | named in `ontology.yaml` (`<slug_>` by default), root `Resources/ontology/<slug>/semantic`, `FOLLOW` or `PINNED`, recorded in `system.yaml` by its id; or an existing dbt project of the project that the system adopted, at its own root and in its own mode, recorded `created: false` |
-| Time spine | `time_spine_day` v1, created by the build when the project has none |
+| Semantic project | named in `ontology.yaml` (`<slug_>` by default), root `Resources/ontology/<slug>/semantic`, `FOLLOW` or `PINNED`, recorded in `system.yaml` by its id; or an existing semantic project of the project that the system adopted, at its own root and in its own mode, recorded `created: false` |
 | Documents (online feature groups), only with documents | `<slug_>_passages` v1: the documents' passages and their embeddings, in an embedding index; `<slug_>_documents` v1: one row per file; `<slug_>_document_pages` v1: the PDF pages without text, skipped or scanned; `system.yaml` records them under `documents.writes` |
 | Entity aliases (online feature groups) | `<slug_>_<term>_<key>_entity_alias` v1: every spelling of a term's entities in the sources, and the entity it names; `<slug_>_<term>_<key>_entity_vectors` v1: their embeddings, personal data left out. `<slug_>` is the slug with underscores, and `<key>` is 8 hex digits of the term's id, so a renamed term keeps its groups |
 | Ontology graph (relate) | the store: `checkpoint-<id>` directories in `relate/graph/` of the system's directory, which whoever can read that directory reads: only the owner when it is in their home folder; the project's copy, which every member reads: `checkpoint-<generation>-v<version>-<id>` directories in `/hopsfs/Resources/ontology/<slug>/graph/` |
@@ -134,35 +133,37 @@ hops app url <slug>                                            # the app: catalo
 
 The app is also the App view of the system on its Factory page, at `/hopsworks-api/pythonapp/<project>/<slug>/`.
 
-Chat answers through the semantic layer, as the member who runs the app: it picks metrics, group-bys, filters and a time range from what the served build offers, or a listing of rows with no metric, and the semantic layer plans the SQL, which Trino runs.
-`hops ontology ask` prints the answer, the semantic query (its kind, the project and build, the metrics and the rest of the request), the planned SQL and the rows.
+Chat answers through the semantic layer, as the member who asks: it picks metrics, group-bys, filters and a time range from the served build's catalog, or a listing of rows with no metric, renders them as one MetricFlow SQL statement, and the semantic layer compiles that to the SQL Trino runs.
+A group-by is named by its path, as the catalog and MetricFlow SQL write it (`customer.city.name`), a date with its grain after a colon (`order_date:month`, `DATE_TRUNC('month', order_date)` in the statement); a time range bounds the date the table is reported by, and the answer's columns have plain names (`state_province_name`, `order_date_month`).
+`hops ontology ask` prints the answer, the semantic query (its kind, the project and build, the metrics and the rest of the request), the compiled SQL and the rows.
 With documents, chat also answers from what they state: a question about them alone (kind `document`), or a query's result with what the documents say beside it, in one reply; each statement a document makes is numbered, and `ask` prints the citations under the answer, each with its document, place, quote and the link that opens the file, and `--json` carries them as `passages`.
 A citation says where a statement came from, not that it is right.
 A question no metric answers comes back with a drafted metric, `pending_confirmation`, in words and as YAML: only the member who asked sees it and confirms it, naming its hash.
-Confirmation saves it as `models/drafted/<metric>.yml` and compiles; it is then `completed` with the answer, `pending_promotion` in a `PINNED` project until a Data owner promotes the build, or `failed` with the semantic layer's message.
+Before it is offered, a value it compares a column with is written as the column holds it, and its question's query runs once with the expression written into it, so a definition Trino cannot run is drafted again.
+Confirmation saves it as `models/drafted/<dataset>.<metric>.yml` and compiles; it is then `completed` with the answer, `pending_promotion` in a `PINNED` project until a Data owner promotes the build, or `failed` with the semantic layer's message, the file taken out again when the metric's query cannot run once the build serves it.
 A draft that computes a metric the project serves is refused with the reason.
 Chat, its earlier turns and the dashboard treat a column tagged as personal data like any other: they group, filter and show by what the served build offers over it.
 
-The MCP server (`hopsworks-mcp`) has the same reads as tools, each taking the slug as `system`: `check_readiness`, `search_terms`, `get_term`, `get_term_columns`, `get_term_metrics` (a term's metrics and dimensions), `list_system_metrics` (every metric of the system's semantic project), `describe_table`, `check_answerable` (a cheap pre-flight), `ask_question` (slow: tens of seconds, steps reported as progress; its `passages` are the answer's citations), `list_documents` and `list_document_items` (what the documents state).
+The MCP server (`hopsworks-mcp`) has the same reads as tools, each taking the slug as `system`: `check_readiness`, `search_terms`, `get_term`, `get_term_columns`, `get_term_metrics` (a term's metrics and the fields over its columns), `list_system_metrics` (every metric of the system's semantic project), `describe_table`, `check_answerable` (a cheap pre-flight), `ask_question` (slow: tens of seconds, steps reported as progress; its `passages` are the answer's citations), `list_documents` and `list_document_items` (what the documents state).
 Prefer a term's metrics to inventing arithmetic, and check readiness when an answer comes back empty.
 
 The CLI and the tools reach the app through the Hopsworks app proxy with a proxy token minted for the caller, so the app sees the caller's name and applies the caller's project role.
 
 ## The semantic project
 
-Compile generates the system's semantic project from the ontology, in the dbt format, under `Resources/ontology/<slug>/semantic`.
-The factory can adopt an existing dbt project of the project instead (`semantic_project` with `root` and `adopted: true` in `ontology.yaml`): compile writes `models/generated.yml` there beside what members wrote, never its `dbt_project.yml`, refuses a project whose `models/generated.yml` another system generated, and deleting the system keeps it.
+Compile generates the system's semantic project from the ontology, as `knowledge:` YAML and saved-query `.sql` files, under `Resources/ontology/<slug>/semantic`.
+The factory can adopt an existing semantic project of the project instead (`semantic_project` with `root` and `adopted: true` in `ontology.yaml`): compile writes `models/generated.yml` there beside what members wrote, refuses a project whose `models/generated.yml` another system generated, and deleting the system keeps it.
 
 | File | Written by |
 | --- | --- |
-| `dbt_project.yml`, `models/time_spine.yml` | compile, once |
-| `models/generated.yml` | compile, replaced whole at every run: a semantic model per feature group, entities from keys and joins, dimensions from columns, the metrics the LLM proposes, the suggested questions as saved queries |
-| `models/drafted/<metric>.yml` | the app, when a member confirms a drafted metric |
+| `models/generated.yml` | compile, replaced whole at every run: a dataset per feature group with its primary key, relationships from the joins, under `meta.ontology.time` the date its metrics are reported by and why (`order_date`, or `sales_orders.order_date` over a relationship), and the metrics the LLM proposes as aggregate calculations and ratios over `AGG`, each named uniquely within its dataset |
+| `models/saved/<name>.sql` | compile: the certified suggested questions, as saved queries whose header names the system; members' own saved queries may sit beside them |
+| `models/drafted/<dataset>.<metric>.yml` | the app, when a member confirms a drafted metric |
 | any other file under `models/` | members, in Hopsworks; compile never touches it |
 
 Compile defines over a column tagged as personal data what it defines over any other column.
 A member adds or changes a definition in a file of their own under `models/`; it is compiled with the rest, and the graph mirrors the served build, so the app lists it with origin `authored` next to the `generated` and `drafted` ones.
-The graph's `Metric` nodes, with `READS` to the tables and columns they read, and each column's `dimension` mirror the served build.
+The graph's `Metric` nodes, with `READS` to the tables and columns they read, and each column's `dimension`, the served build's field over it, mirror the served build.
 
 ## Query the ontology graph
 
@@ -230,7 +231,7 @@ hops ontology restore <slug> <checkpoint id>     # publish that generation again
 | --- | --- |
 | Data owner | everything: compilation and PII settings, reset, restore, tags and rules, prompts, analytics, chat, drafted metrics, documents: add files for indexing, certify, reject, scan, kinds, with quotes |
 | Data scientist | read, catalog edits, saved analyses, chat, drafted metrics, documents: certify, reject, scan, kinds, with quotes |
-| Observer, Feature store restricted | the catalog and tags, read-only, without sample values, and what the documents state without quotes; no chat, since chat answers with the login of the member who runs the app |
+| Observer, Feature store restricted | the catalog and tags, read-only, without sample values, and what the documents state without quotes; no chat |
 | Not a member | refused |
 
 Only Data owners and Data scientists can mint the proxy token, so only they can use `hops ontology` and the MCP tools; `hops ontology checkpoint` alone also answers an Observer, and anyone on a cluster that mints no proxy token, from the project's copy.
@@ -256,13 +257,12 @@ Only Data owners and Data scientists can mint the proxy token, so only they can 
 - the app and its tables, the jobs, `<slug>-translate` among them, and the entity resolution groups (only those whose description says `ontology system <slug>; term <term id>` with this system's slug and that no other system's `system.yaml` names, so a system whose slug extends this one's, `sales-eu` for `sales`, keeps its own);
 - the semantic project, by the id `system.yaml` records and only while the project of that name still has that id and root, and the definitions members wrote under its root, which the delete lists before it asks; an adopted project, recorded `created: false`, is kept;
 - the Trino catalogs and the mounted feature groups the system created, never those it found, and a deleted catalog's connection secret when it is among the caller's secrets (else the delete says whose it is);
-- the time spine when the system created it and no other semantic project is left;
 - a cloned `ontology-<commit>` environment when no other system names it and no job, app or deployment runs in it (never `python-agent-pipeline` or `python-feature-pipeline`);
-- the system's directory with the graph store and the vectors store in it, `Resources/<slug>`, and `Resources/ontology/<slug>`, the project's copy of the graph and the semantic project's root; of all three, the root of a semantic project that is still registered stays with the directories that lead to it, such as an adopted one or one a member created again under it, and a directory inside such a root stays whole, such as `Resources/<slug>` while a dbt project is rooted at `Resources`.
+- the system's directory with the graph store and the vectors store in it, `Resources/<slug>`, and `Resources/ontology/<slug>`, the project's copy of the graph and the semantic project's root; of all three, the root of a semantic project that is still registered stays with the directories that lead to it, such as an adopted one or one a member created again under it, and a directory inside such a root stays whole, such as `Resources/<slug>` while a semantic project is rooted at `Resources`.
 
 When the system's directory keeps such a root, its `system.yaml` stays until the registry entry is removed, so a delete that stops there can be run again.
 A directory that holds the system's code directory or another registered system's code stays whole, and so does one that overlaps a pipeline input; whatever another system's `system.yaml` names is kept.
-While the `system.yaml` of another registered system cannot be read, the delete keeps what that system could use (feature groups, feature views, data sources, mounts, catalogs, the time spine, a shared environment, the semantic project and the directories the pipelines write), keeps the repository, the code directory and the registry entry, and exits 1; run it again once that `system.yaml` can be read.
+While the `system.yaml` of another registered system cannot be read, the delete keeps what that system could use (feature groups, feature views, data sources, mounts, catalogs, a shared environment, the semantic project and the directories the pipelines write), keeps the repository, the code directory and the registry entry, and exits 1; run it again once that `system.yaml` can be read.
 A system of a clone of the factory is deleted the same way.
 The data sources and the example's tables are kept, and so are the shared models and deployments while another system names them; they go with the last one only when their description names it.
 

@@ -11,17 +11,16 @@ source it reused or a base environment it runs on.
 system named ``ontology`` deletes only its own copy in it.
 An ontology system's jobs record what they create (HWORKS-3744 plan D49): its
 semantic project by id and root, and each Trino catalog and mounted feature
-group with whether the system created it; its build records the time spine
-likewise. Only what is recorded as created is deleted, the semantic project
-only while the project of that name is still the recorded one, and a mount
-only while its feature group has the recorded id. An ontology system is one
-whose build records ``system_type: ontology``, which a clone of the factory
-keeps under its own name. Of the directories the teardown of an ontology
-system, or of any system that records a semantic project, deletes, its code
-directory included, the root of each semantic project that stays registered
-stays, such as an adopted one (``created: false``) rooted in
+group with whether the system created it. Only what is recorded as created is
+deleted, the semantic project only while the project of that name is still the
+recorded one, and a mount only while its feature group has the recorded id. An
+ontology system is one whose build records ``system_type: ontology``, which a
+clone of the factory keeps under its own name. Of the directories the teardown
+of an ontology system, or of any system that records a semantic project,
+deletes, its code directory included, the root of each semantic project that
+stays registered stays, such as an adopted one (``created: false``) rooted in
 ``Resources/<slug>``, with the directories that lead to it, and a directory
-inside such a root stays whole, such as ``Resources/<slug>`` while a dbt
+inside such a root stays whole, such as ``Resources/<slug>`` while a semantic
 project is rooted at ``Resources``.
 
 Every step treats an asset that is already gone as done, and the steps run
@@ -138,7 +137,6 @@ ORDER = [
     "model",
     "feature view",
     "semantic project",
-    "time spine",
     "mount",
     "feature group",
     "catalog",
@@ -151,15 +149,17 @@ ORDER = [
 # What system.yaml records as the system's own, so their names need not carry the slug.
 _RECORDED = {
     "semantic project",
-    "time spine",
     "mount",
     "catalog",
     "shared environment",
     "dashboard",
 }
-# What the semantic project's generator and the factory write under its root; anything else is a member's.
-_GENERATED = {"dbt_project.yml", "models/time_spine.yml", "models/generated.yml"}
+# What an ontology system's compile writes under its semantic project's root; anything else is a member's.
+_GENERATED = {"models/generated.yml"}
 _DRAFTED = "models/drafted/"
+# Compile writes the certified questions here as saved queries, beside any a member wrote; the first line of its own names the system.
+_SAVED = "models/saved/"
+_SAVED_MARK = "meta={'ontology': {'system': "
 # The environment ontology systems share when the image does not ship the pinned app.
 _SHARED_ENV = "ontology-"
 
@@ -170,7 +170,6 @@ SHARED_KINDS = frozenset(
         "feature view",
         "data source",
         "mount",
-        "time spine",
         "catalog",
         "shared environment",
         "semantic project",
@@ -628,15 +627,6 @@ def _ontology_records(doc: dict, slug: str) -> list[Asset]:
             )
     else:
         found.append(Asset("semantic project", f"{_stem(slug)}*", owned_by=slug))
-    spine = doc.get("time_spine") or {}
-    if spine.get("created") and spine.get("feature_group"):
-        found.append(
-            Asset(
-                "time spine",
-                str(spine["feature_group"]),
-                _version(spine.get("version")),
-            )
-        )
     recorded = doc.get("sources") or {}
     for mount in recorded.get("mounts") or []:
         if mount.get("created") and mount.get("feature_group"):
@@ -725,12 +715,9 @@ def _references(doc: dict) -> set[Asset]:
             node.get("connector"), str
         ):
             found.add(Asset("data source", node["connector"]))
-    # An ontology system lists the groups it mounted and its time spine under those kinds, and every other system reads them as feature groups.
+    # An ontology system lists the groups it mounted under that kind, and every other system reads them as feature groups.
     for name, version in groups:
-        found.update(
-            Asset(kind, name, version)
-            for kind in ("feature group", "mount", "time spine")
-        )
+        found.update(Asset(kind, name, version) for kind in ("feature group", "mount"))
     env = (doc.get("env") or {}).get("name")
     if isinstance(env, str):
         found.add(Asset("shared environment", env))
@@ -1412,24 +1399,15 @@ class Deleter:
             layer._delete_by_id(found.id)
         return "deleted" if mine else "gone"
 
-    def _time_spine(self, asset: Asset) -> str:
-        """Delete the time spine unless a semantic project is left in the project, since any of them may read it."""
-        left = [
-            p.name for p in self.project.get_semantic_layer_api().get_projects() or []
-        ]
-        if left:
-            return f"kept {asset}: the semantic projects {', '.join(sorted(left))} may read it"
-        return self._mount(asset)
-
     def _mount(self, asset: Asset) -> str:
-        """Delete the feature group of the name and version; a mount only while it is the group system.yaml records by id, since a member may have replaced it under the same name and version."""
+        """Delete the mounted feature group while it is the one system.yaml records by id, since a member may have replaced it under the same name and version."""
         try:
             group = self.fs.get_feature_group(asset.name, asset.version)
         except Exception as exc:
             if _missing(exc):
                 return "gone"
             raise
-        if asset.kind == "mount" and group is not None:
+        if group is not None:
             if asset.id is None:
                 return (
                     f"kept {asset}: system.yaml does not record its feature group id, "
@@ -1751,11 +1729,16 @@ def authored_definitions(project: Any, asset: Asset) -> list[str]:
     files = rest._send_request(
         "GET", ["project", rest._project_id, "semantic", "projects", found.id, "files"]
     )
-    return sorted(
-        path
-        for path in (str(f.get("path")) for f in (files or {}).get("files") or [])
-        if path not in _GENERATED and not path.startswith(_DRAFTED)
-    )
+
+    def generated(path: str) -> bool:
+        if path in _GENERATED or path.startswith(_DRAFTED):
+            return True
+        if not path.startswith(_SAVED):
+            return False
+        return _SAVED_MARK in (found.read_file(path).content or "").split("\n", 1)[0]
+
+    paths = (str(f.get("path")) for f in (files or {}).get("files") or [])
+    return sorted(path for path in paths if not generated(path))
 
 
 # region GitHub repository

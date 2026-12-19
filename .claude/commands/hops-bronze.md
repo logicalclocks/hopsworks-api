@@ -62,19 +62,18 @@ Record each in `outputs.tables` (`name`, `version`, `cadence`, `primary_key`, `e
 
 ### semantic
 
-With a `semantic_project`: the metrics are defined in its `path`, a dbt project in this directory, over the fact tables the generator writes, never over the raw bronze tables, which hold duplicate deliveries and every version of a row.
-For each grain in `semantic_project.time_spine.grains` (`day` when it names none), unless `hops fg list` shows `time_spine_<grain>`, write it with `hops semantic time-spine create --start <semantic_project.time_spine.start> --end <semantic_project.time_spine.end> --grain <grain>`; `dbt/models/time_spine.yml` declares each.
+With a `semantic_project`: the metrics are defined in its `path`, `knowledge:` YAML and saved queries in this directory (**hops-semantic**), over the fact tables the generator writes, never over the raw bronze tables, which hold duplicate deliveries and every version of a row.
 Register it, `hops semantic create <name> --path "$(pwd)/<semantic_project.path>"`, then `hops semantic compile <name> --wait`; an `INVALID` build lists each issue at its file and line: fix the definitions, record why in `decisions`, and compile again.
-Then `hops semantic test <name>`, which runs every metric once on Trino and exits 1 on any failure.
-For each metric in `reconcile`, query its total over all time (`hops semantic query <name> --metrics <metric> -o json`) and run its SQL on Trino (`hops trino query --catalog delta --schema <project>_featurestore "<sql>"`, the project name lowercased); the two must be equal, to the cent for money.
+Then `hops semantic test <name>`, which runs every metric once on Trino, compiles every saved query and exits 1 on any failure.
+For each metric in `reconcile`, named `<table>.<field>`, query its total over all time (`hops semantic query <name> "SELECT AGG(<field>) AS total FROM <table>" -o json`) and run its SQL on Trino (`hops trino query --catalog delta --schema <project>_featurestore "<sql>"`, the project name lowercased); the two must be equal, to the cent for money.
 A mismatch is a defect in the definitions or the generator: find it, fix it, and reconcile again.
-Run the saved queries (`hops semantic saved-queries <name>`, then `hops semantic query <name> --saved-query <saved query> --limit 5`) and check each returns rows.
+Run the saved queries (`hops semantic saved-queries <name>`, then `hops semantic query <name> --saved-query <saved query>`) and check each returns rows.
 Record `outputs.semantic_project` (`name`, `id` from `hops --json semantic show <name>`, the serving `build`, the number of `metrics` from `hops semantic metrics <name>`, and `created: true` when a build of this layer created it) and each reconciliation in `outputs.reconciled` (`metric`, `semantic`, `sql`, `match`).
 
 ### dashboard
 
 With a `dashboard`: run its program here, `python <dashboard.program>`, which builds the Superset dashboard of the semantic project's metrics, or updates it in place, and prints one JSON line with its `id`, `title`, `url` and the charts that returned no rows (`empty`), exiting 1 when there are any.
-Its charts read the semantic layer through the member's semantic connection in Superset, or, where Superset has none, datasets over the metric queries' SQL on Trino; the program picks.
+Its charts read the semantic layer through the member's semantic connection in Superset, or, where Superset has none, datasets over the SQL its MetricFlow SQL statements compile to, on Trino; the program picks.
 An empty chart is a defect to fix, in the program or the definitions, before going on.
 Record it in `outputs.dashboards` as `{name, id, url, script, charts}`, `name` its title in Superset and `id` a number: the layer's delete removes a dashboard by its id while it still has that title.
 
@@ -90,6 +89,6 @@ Record each in `outputs.jobs` (`{name, cadence, cron, environment, tables}`).
 Wait for the first catch-up run of the most frequent cadence to finish (`hops job history <slug>-<cadence>`), then check from its log that it wrote its window and from the table that the rows of that window are there.
 Run the daily job once by hand for the last full day only when no daily window has run yet and the user wants it now: it writes yesterday's changes, which the next scheduled run would also write, and a rerun of the same window rewrites the same rows.
 Check the duplicate deliveries a silver layer will have to remove, for the clickstream example: `SELECT count(*) - count(DISTINCT click_id) FROM clickstream_clicks_1` (same catalog and schema) is about 0.001% of the clicks.
-With a `semantic_project`, reconcile `clicks` and `sessions` again: the hourly runs write the fact tables too, so the totals still agree.
+With a `semantic_project`, reconcile `sessions.click_count` and `sessions.sessions` again: the hourly runs write the fact tables too, so the totals still agree.
 Run `hops factory system status <slug>` and fix anything it flags.
 Set `outputs.applied_spec` to the spec just built (`generator`, `tables`, `schedule`, `semantic_project`, `dashboard`, `layer.lifecycle`), set `layer.status: built`, and report the tables with their rows, the jobs with their schedules, the semantic project with its number of metrics and the reconciled totals, the dashboard's URL, and that the bronze tables are ready for a silver layer (**From Template > Analytics > Silver layer**), in a few lines.

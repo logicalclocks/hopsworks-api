@@ -13,10 +13,10 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-"""The semantic layer as tools an agent's model calls: governed metrics, discovered and queried by dimension and time grain.
+"""The semantic layer as tools an agent's model calls: governed metrics, found by search and queried with MetricFlow SQL.
 
-The tools have the names and arguments of the Hopsworks MCP server's, which follow dbt-mcp's, and answer with the same CSV text.
-They are read only: an agent lists and queries what a semantic project serves, and never compiles or edits it.
+The tools have the names and arguments of the Hopsworks MCP server's and answer with the same text.
+They are read only: an agent searches and queries what a semantic project serves, and never compiles or edits it.
 
 A query runs on Trino as the user the deployment runs as, not as the person in the conversation, so every caller of the agent sees what that user can read.
 """
@@ -117,9 +117,9 @@ def _sentence(err: Exception) -> str:
     detail = _full_stop(detail)
     if code == "SEMANTIC_LAYER_INVALID_QUERY":
         return (
-            f"The query was refused: {detail} Call list_metrics for the metric names "
-            "and get_dimensions for what those metrics can be grouped and filtered by, "
-            "then ask again."
+            f"The query was refused: {detail} Call list_metrics for the metrics and "
+            "their tables, and get_semantic_catalog for the fields of a table, then "
+            "correct the statement and ask again."
         )
     if code == "SEMANTIC_LAYER_NO_VALID_BUILD":
         return (
@@ -166,8 +166,8 @@ def _noted(text: str, notes: list[str] | None = None) -> str:
         text = text[: -len(cut)]
         notes.insert(
             0,
-            f"the answer was cut at {MAX_RESPONSE_CHARS} characters, so rows are missing. "
-            "Ask for fewer rows with a limit, filters or fewer group-bys.",
+            f"the answer was cut at {MAX_RESPONSE_CHARS} characters, so some of it is missing. "
+            "Ask for less with a LIMIT, a WHERE clause or fewer columns.",
         )
     if not notes:
         return text
@@ -213,7 +213,7 @@ def split_notes(answer: str) -> tuple[str, list[str]]:
 def _answer(call) -> str:
     """Run a tool body, turning a refusal into a sentence instead of an exception.
 
-    A tool that raises is read by the model as a broken tool and called again; a sentence that says what was wrong, such as an unknown group-by, is something it can act on.
+    A tool that raises is read by the model as a broken tool and called again; a sentence that says what was wrong, such as an unknown field, is something it can act on.
     """
     try:
         return _noted(call())
@@ -248,7 +248,6 @@ def _query_span(semantic_project: str):
                 conventions.SEMANTIC_STALE: result.stale,
                 conventions.SEMANTIC_TRUNCATED: result.truncated,
                 conventions.SEMANTIC_CACHE: result.cache,
-                conventions.SEMANTIC_SERVED_FROM: result.served_from,
             }
             try:
                 for key, value in values.items():
@@ -260,29 +259,41 @@ def _query_span(semantic_project: str):
         yield record
 
 
-def _run_query(semantic_project: str, **kwargs: Any) -> str:
+def _run_query(
+    semantic_project: str,
+    limit: int,
+    sql: str | None = None,
+    saved_query: str | None = None,
+) -> str:
     from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
         _frame_csv,
     )
 
     sp = _semantic_project(semantic_project)
     with _query_span(semantic_project) as record:
-        result = sp.execute(dataframe_type="pandas", **kwargs)
+        result = sp.execute(sql, saved_query=saved_query, dataframe_type="pandas")
         record(result)
     notes = []
+    rows = result.rows
+    if len(rows) > limit:
+        notes.append(
+            f"the query returned {len(rows)} rows and these are the first {limit}. "
+            "Add a LIMIT, a WHERE clause or group by less to see the rest."
+        )
+        rows = rows.head(limit)
     if result.truncated:
         # A result that exactly fills the limit is flagged too, so the flag is not proof of more.
         notes.append(
             "the result reached the semantic layer's row limit, so there may be more "
-            "rows than these. Narrow the query with filters, fewer group-bys or a "
-            "limit before drawing a conclusion from it."
+            "rows than it returned. Narrow the query with a WHERE clause, a LIMIT or "
+            "fewer GROUP BY columns before drawing a conclusion from it."
         )
     if result.stale:
         notes.append(
             "the newest definitions of this semantic project have not compiled, so an "
             "older build answered."
         )
-    return _noted(_frame_csv(result.rows), notes)
+    return _noted(_frame_csv(rows), notes)
 
 
 @public
@@ -311,9 +322,9 @@ def list_semantic_projects() -> str:
 
 @public
 def list_metrics(semantic_project: str, tag: list[str] | None = None) -> str:
-    """List the metrics a semantic project serves, as CSV with the columns name, type, label, description and tags.
+    """List the metrics a semantic project serves, as CSV with the columns table, metric, label, description, datatype, expr and tags.
 
-    Call this first: the other tools take metric names from it.
+    Call this first: a metric is read from its table with `SELECT AGG(<metric>) FROM <table>`, and get_semantic_catalog lists what that table can be grouped and filtered by.
 
     Args:
         semantic_project: name of the semantic project.
@@ -325,16 +336,97 @@ def list_metrics(semantic_project: str, tag: list[str] | None = None) -> str:
             _metrics_csv,
         )
 
-        return _metrics_csv(_semantic_project(semantic_project), tag=tag)
+        return _metrics_csv(_semantic_project(semantic_project), tags=tag)
+
+    return _answer(call)
+
+
+@public
+def get_semantic_catalog(semantic_project: str, table: str | None = None) -> str:
+    """List the fields of a semantic project's tables, as CSV with the columns table, type, field, kind, datatype, target and description.
+
+    `kind` says how a statement reads a field: a column, calculation, attribute, key or role by its name, a metric with `AGG(<field>)`, and a relationship, or a role with a target, as `<field>.<a field of the target table>`.
+
+    Args:
+        semantic_project: name of the semantic project.
+        table: name of one table, from list_metrics; without it every table is listed.
+    """
+
+    def call() -> str:
+        from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
+            _catalog_csv,
+        )
+
+        return _catalog_csv(_semantic_project(semantic_project).catalog(table=table))
+
+    return _answer(call)
+
+
+@public
+def search_semantic_layer(
+    semantic_project: str,
+    query: str,
+    types: list[str] | None = None,
+    limit: int = 10,
+    offset: int = 0,
+) -> str:
+    """Search a semantic project's definitions by name, label and description, as CSV with the columns id, type, label, description, parent and score.
+
+    Use it to find the tables and fields a question is about; `parent` is the id of a field's table, and get_semantic_objects gives the definition behind an `id`.
+
+    Args:
+        semantic_project: name of the semantic project.
+        query: words to search for, such as `revenue` or `customer country`.
+        types: object types to keep, such as `Dataset`, `Calculation`, `Metric`, `Relationship` or `Page`; every type by default.
+        limit: maximum number of results, from 1 to 100.
+        offset: number of results to skip, to read the next page.
+    """
+
+    def call() -> str:
+        from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
+            _search_csv,
+        )
+
+        found = _semantic_project(semantic_project).search(
+            query, limit=limit, offset=offset, types=types
+        )
+        notes = []
+        if found.get("next_offset") is not None:
+            notes.append(
+                f"{found.get('total')} results match; ask again with offset "
+                f"{found['next_offset']} for the next ones."
+            )
+        return _noted(_search_csv(found), notes)
+
+    return _answer(call)
+
+
+@public
+def get_semantic_objects(semantic_project: str, ids: list[str]) -> str:
+    """Return the definitions of objects of a semantic project as JSON, each id to its definition, or to null when there is none.
+
+    A definition has the object's label, description and `spec`: a calculation's or a metric's expression, a relationship's target and key, a dataset's primary key.
+
+    Args:
+        semantic_project: name of the semantic project.
+        ids: one to 100 ids, from search_semantic_layer or written by kind and name, such as `dataset:orders`, `metric:orders:revenue` or `entity:customer`.
+    """
+
+    def call() -> str:
+        from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
+            _objects_json,
+        )
+
+        return _objects_json(_semantic_project(semantic_project).get_objects(ids))
 
     return _answer(call)
 
 
 @public
 def list_saved_queries(semantic_project: str) -> str:
-    """List the saved queries of a semantic project, as CSV with the columns name, label, description, metrics and group_by.
+    """List the saved queries of a semantic project, as CSV with the columns name, label, description, columns and sql.
 
-    A saved query is a named metric query its owners agreed on; run one with query_saved_query.
+    A saved query is a named query its owners agreed on; run one with run_saved_query, or read it as a table in a statement, `SELECT ... FROM <name>`.
 
     Args:
         semantic_project: name of the semantic project.
@@ -351,175 +443,56 @@ def list_saved_queries(semantic_project: str) -> str:
 
 
 @public
-def get_dimensions(semantic_project: str, metrics: list[str]) -> str:
-    """List the dimensions every one of the metrics can be grouped and filtered by, as CSV.
+def query_semantic_layer(semantic_project: str, sql: str, limit: int = 100) -> str:
+    """Run one MetricFlow SQL query and return its rows as CSV, one column per selected expression.
 
-    The columns are name, type, granularities, entity_path and description.
-    A time dimension, `metric_time` included, takes a grain suffix in a query, such as `metric_time__month`.
-
-    Args:
-        semantic_project: name of the semantic project.
-        metrics: metric names, from list_metrics.
-    """
-
-    def call() -> str:
-        from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
-            _dimensions_csv,
-        )
-
-        return _dimensions_csv(_semantic_project(semantic_project), metrics)
-
-    return _answer(call)
-
-
-@public
-def get_entities(semantic_project: str, metrics: list[str] | None = None) -> str:
-    """List the entities, the keys that join the data, which metrics can also be grouped by, as CSV.
-
-    The columns are name, entity_path and description.
+    Answer a question about a metric with this rather than with SQL over the tables or from memory: the definitions hold the joins and aggregations the metric's owners agreed on.
+    MetricFlow SQL is SQL over the semantic project's tables: read a metric with `AGG(<metric>)`, and a field of a related table as `<relationship>.<field>`, with no JOIN.
+    For example: `SELECT customer.country, DATE_TRUNC('month', ordered_at) AS month, AGG(revenue) FROM orders WHERE status = 'paid' GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 20`.
 
     Args:
         semantic_project: name of the semantic project.
-        metrics: metric names, or none for every entity.
+        sql: one SELECT statement over the tables and fields of get_semantic_catalog.
+        limit: maximum number of rows returned to you; the statement's own LIMIT bounds what is computed.
     """
-
-    def call() -> str:
-        from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
-            _entities_csv,
-        )
-
-        return _entities_csv(_semantic_project(semantic_project), metrics)
-
-    return _answer(call)
+    return _answer(lambda: _run_query(semantic_project, limit, sql=sql))
 
 
 @public
-def get_dimension_values(
-    semantic_project: str,
-    dimension: str,
-    metrics: list[str] | None = None,
-    limit: int = 100,
-) -> str:
-    """List the distinct values of a dimension, for example to write a filter, as one CSV column.
+def run_saved_query(semantic_project: str, name: str, limit: int = 100) -> str:
+    """Run a saved query and return its rows as CSV, one column per column of the saved query.
 
-    Args:
-        semantic_project: name of the semantic project.
-        dimension: qualified dimension name, such as `customer__country`.
-        metrics: metric names whose data restricts the values, or none for every value.
-        limit: maximum number of values.
-    """
-
-    def call() -> str:
-        from hopsworks_common.core.semantic_layer_text import (  # noqa: PLC0415
-            _dimension_values_csv,
-        )
-
-        return _dimension_values_csv(
-            _semantic_project(semantic_project), dimension, metrics=metrics, limit=limit
-        )
-
-    return _answer(call)
-
-
-@public
-def query_metrics(
-    semantic_project: str,
-    metrics: list[str],
-    group_by: list[str] | None = None,
-    where: list[str] | None = None,
-    order_by: list[str] | None = None,
-    limit: int | None = 100,
-) -> str:
-    """Run a metric query and return its rows as CSV, one column per group-by and metric.
-
-    Answer a question about a metric with this rather than with SQL or from memory: the definitions hold the joins, filters and aggregations the metric's owners agreed on.
-
-    Args:
-        semantic_project: name of the semantic project.
-        metrics: metric names, from list_metrics.
-        group_by: qualified group-bys from get_dimensions, such as `metric_time__month` or `customer__country`; a time dimension takes a grain suffix from `__day` to `__year`.
-        where: filters, combined with AND, such as `{{ Dimension('customer__country') }} = 'SE'` or `{{ TimeDimension('metric_time', 'month') }} >= '2026-01-01'`.
-        order_by: metric or group-by names; a leading `-` sorts descending.
-        limit: maximum number of rows.
-    """
-    return _answer(
-        lambda: _run_query(
-            semantic_project,
-            metrics=metrics,
-            group_by=group_by,
-            where=where,
-            order_by=order_by,
-            limit=limit,
-        )
-    )
-
-
-@public
-def query_saved_query(
-    semantic_project: str,
-    name: str,
-    group_by: list[str] | None = None,
-    where: list[str] | None = None,
-    limit: int | None = 100,
-) -> str:
-    """Run a saved query and return its rows as CSV, one column per group-by and metric.
-
-    Prefer a saved query that answers the question to composing one with query_metrics.
+    Prefer a saved query that answers the question to writing a statement with query_semantic_layer.
 
     Args:
         semantic_project: name of the semantic project.
         name: name of the saved query, from list_saved_queries.
-        group_by: qualified group-bys that replace the saved query's own; an empty list asks for its totals, and none keeps its own.
-        where: filters added to the saved query's own with AND, as for query_metrics.
-        limit: maximum number of rows; it replaces the saved query's own limit.
+        limit: maximum number of rows returned to you.
     """
-    return _answer(
-        lambda: _run_query(
-            semantic_project,
-            saved_query=name,
-            group_by=group_by,
-            where=where,
-            limit=limit,
-        )
-    )
+    return _answer(lambda: _run_query(semantic_project, limit, saved_query=name))
 
 
 @public
-def get_metrics_compiled_sql(
-    semantic_project: str,
-    metrics: list[str],
-    group_by: list[str] | None = None,
-    where: list[str] | None = None,
-    order_by: list[str] | None = None,
-    limit: int | None = 100,
-) -> str:
-    """Return the SQL a metric query compiles to, without running it, to explain how a number is computed.
+def get_compiled_sql(semantic_project: str, sql: str) -> str:
+    """Return the Trino SQL a MetricFlow SQL query compiles to, without running it, to check a statement or explain how a number is computed.
 
     Args:
         semantic_project: name of the semantic project.
-        metrics: metric names, from list_metrics.
-        group_by: qualified group-bys, as for query_metrics.
-        where: filters, as for query_metrics.
-        order_by: metric or group-by names; a leading `-` sorts descending.
-        limit: maximum number of rows.
+        sql: one MetricFlow SQL query, as for query_semantic_layer.
     """
-    return _answer(
-        lambda: _semantic_project(semantic_project).sql(
-            metrics, group_by=group_by, where=where, order_by=order_by, limit=limit
-        )
-    )
+    return _answer(lambda: _semantic_project(semantic_project).sql(sql))
 
 
 #: The tools that take a semantic project's name, in the order a model uses them.
 SEMANTIC_TOOLS = (
     list_metrics,
-    get_dimensions,
-    get_entities,
-    get_dimension_values,
+    get_semantic_catalog,
+    search_semantic_layer,
+    get_semantic_objects,
     list_saved_queries,
-    query_metrics,
-    query_saved_query,
-    get_metrics_compiled_sql,
+    query_semantic_layer,
+    run_saved_query,
+    get_compiled_sql,
 )
 
 _PROJECT_PARAM = "semantic_project"
@@ -590,7 +563,7 @@ def semantic_tools(
 
     ``include`` registers a subset by name, for example an agent that may run only the saved queries its owners agreed on::
 
-        semantic_tools("langgraph", "sales", include=("list_saved_queries", "query_saved_query"))
+        semantic_tools("langgraph", "sales", include=("list_saved_queries", "run_saved_query"))
 
     A query runs as the user the deployment runs as, whoever is in the conversation: do not give these tools to an agent whose callers may see less than that user.
 

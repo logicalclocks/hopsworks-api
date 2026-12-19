@@ -310,6 +310,13 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     "app follows the project default.",
 )
 @click.option(
+    "--semantic-access",
+    is_flag=True,
+    help="Let the app query the semantic layer as the member who sends each request: "
+    "the proxy puts a token of theirs in the X-Hopsworks-User-Token header, which the "
+    "app passes on as as_member. A public-link visitor and a Streamlit app get none.",
+)
+@click.option(
     "--start",
     is_flag=True,
     help="Start the app immediately after creation (blocks until serving).",
@@ -343,6 +350,7 @@ def app_create(
     memory: int,
     cores: float,
     llm: dict[str, str] | None,
+    semantic_access: bool,
     start: bool,
     overwrite: bool,
 ) -> None:
@@ -376,6 +384,7 @@ def app_create(
         memory: Memory in MB.
         cores: CPU cores.
         llm: The model of the project's LLM gateway the app's code gets, or None to follow the project default.
+        semantic_access: Whether the app gets each member's semantic layer token with their requests.
         start: When True, start the app and wait for serving.
         overwrite: When True, replace the app or job of the same name
             instead of refusing to create the app.
@@ -462,6 +471,8 @@ def app_create(
     # The project default is what an app follows without a pick, so only another model is sent.
     if llm is not None and llm["source"] != "DEFAULT":
         create_kwargs["llm"] = llm
+    if semantic_access:
+        create_kwargs["semantic_access"] = True
     if overwrite:
         create_kwargs["overwrite"] = True
     create_kwargs = _accepted_kwargs(apps.create_app, create_kwargs)

@@ -528,6 +528,10 @@ class TestAppTables:
         assert self._app(mocker, signIdentity=True).sign_identity is True
         assert self._app(mocker).sign_identity is False
 
+    def test_semantic_access_from_response(self, mocker):
+        assert self._app(mocker, semanticAccess=True).semantic_access is True
+        assert self._app(mocker).semantic_access is False
+
     def test_older_app_is_not_managed(self, mocker):
         app = self._app(mocker)
         assert app.managed_db is False

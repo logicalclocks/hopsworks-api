@@ -69,7 +69,6 @@ Besides the phase blocks, record these keys exactly as shown, here for the slug 
 The schedules are for `daily`; `weekly` is `0 0 2 ? * MON`, `0 30 2 ? * MON` and `0 0 3 ? * MON`, and `on_demand` records no `schedule`; the `documents` pipeline is there only with documents, and the `translate` pipeline only with a UI language other than `en`.
 The `agent` deployment is the system's chat agent, which every system has; a rebuild keeps the name its `system.yaml` records, as step 1 of the [app](#app) phase says.
 The example has every model local: with neither `llm_mode` nor `llm_fast_mode` local leave out `model` and the `nemotronllm` deployment; with `embedding_mode` not local leave out the `nemotronembed` deployment and record `embedding_model` and any deployment of it as the README's models phase does, none for an embedding model on the gateway.
-`time_spine.created` is true only when the sources phase created the feature group.
 
 ```yaml
 app: {name: sales-ontology, url: /hopsworks-api/pythonapp/<project>/sales-ontology/}
@@ -85,7 +84,6 @@ features:
   writes:
     - {feature_group: "sales_ontology_*_entity_alias", version: 1}
     - {feature_group: "sales_ontology_*_entity_vectors", version: 1}
-time_spine: {feature_group: time_spine_day, version: 1, created: true}
 embedding_model: {name: Nemotron_3_5_Embed_1B_BF16, version: <imported version>}
 model: {name: NVIDIA_Nemotron_3_5_Lightning_30B_A3B_FP8, version: <imported version>}
 serving:
@@ -96,7 +94,7 @@ serving:
 ```
 
 The jobs record the rest, and nothing else writes it: the ingest job's sources stage records each Trino catalog and each mounted feature group under `sources.catalogs` and `sources.mounts`, with `created: true` for what it made and `created: false` for what it found; compile records the semantic project as `semantic_project: {id, name, root, created}`; the documents job records its three feature groups under `documents.writes`.
-`hops factory system delete <slug> --assets` deletes by these records: the semantic project by its id, the documents groups, and only the catalogs, mounts and time spine the system created.
+`hops factory system delete <slug> --assets` deletes by these records: the semantic project by its id, the documents groups, and only the catalogs and mounts the system created.
 An adopted semantic project is recorded with `created: false`, and the delete keeps it and the files under its root.
 Of the system's directory, `Resources/$SLUG` and `Resources/ontology/$SLUG`, the delete keeps the root of every semantic project still registered with the directories that lead to it, and keeps whole one that lies inside such a root.
 When the system's directory keeps such a root, its `system.yaml` stays until the registry entry is removed, so a delete that stops there can be run again.
@@ -241,7 +239,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    Above about 30,000 passages, also tell the user that the passages live in the cluster's OpenSearch, whose memory bounds them ([Large document sets](#large-document-sets)).
    Above about 200 files that are not `other`, tell the user too that the extraction reads at most 200 sections a run, so their terms and processes reach the ontology over several runs, while their passages are searchable after the first.
 6. **The semantic project.** A new one, `{create: true}` with or without a `name`, or an older name: compile creates it under `Resources/ontology/$SLUG/semantic`, and stops when a project of its name is already rooted elsewhere, so check that `project.get_semantic_layer_api().get_project(<name>)` is None or rooted there.
-   An existing one, `{create: false, name, id}`, is adopted: compile writes its `models/generated.yml` into it, beside what members wrote there, never creates it or writes its `dbt_project.yml`, and deleting the system keeps it and the files under its root, also a root in `Resources/$SLUG` or in the system's directory, whose other files the delete removes, and keeps whole a directory of the system that lies inside its root, such as `Resources/$SLUG` under a project rooted at `Resources`.
+   An existing one, `{create: false, name, id}`, is adopted: compile writes its `models/generated.yml` into it, beside what members wrote there, never creates it, and deleting the system keeps it and the files under its root, also a root in `Resources/$SLUG` or in the system's directory, whose other files the delete removes, and keeps whole a directory of the system that lies inside its root, such as `Resources/$SLUG` under a project rooted at `Resources`.
    Check it:
 
    ```python
@@ -258,11 +256,11 @@ The app records the `documents` pipeline too when it creates the documents job f
            first = generated.split("\n", 1)[0] or "empty"
        except SemanticLayerException as err:
            first = "none yet" if err.status_code == 404 else f"unreadable: {err}"
-       print("id matches:", found.id == ID, "format:", found.format, "mode:", found.deployment_mode)
+       print("id matches:", found.id == ID, "mode:", found.deployment_mode)
        print("root:", found.root_path, "generated.yml:", first)
    ```
 
-   Refuse, setting `reqs` `unmet` with the reason: a project not found, or found with another id, since another project has its name now; one not in the `DBT` format; one rooted in a member's home under `Users/`, which the other members cannot read; and one whose `generated.yml` begins with anything but `# Generated from the ontology of system <slug>.`, since another system writes it.
+   Refuse, setting `reqs` `unmet` with the reason: a project not found, or found with another id, since another project has its name now; one rooted in a member's home under `Users/`, which the other members cannot read; and one whose `generated.yml` begins with anything but `# Generated from the ontology of system <slug>.`, since another system writes it.
    Its root must be readable by every member and editable by the system's members: a confirmed drafted metric is saved under its `models/drafted/` as the member who runs the app.
    `requirements.semantic_mode` does not apply to it: it keeps its own mode.
 7. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
@@ -427,6 +425,9 @@ for name in [SLUG] + [f"{SLUG}-{job}" for job in ("ingest", "compile", "embed", 
     job = jobs.get_job(name)
     if job is not None:
         job.config["environmentName"] = ENV
+        if name == SLUG:
+            # The app queries the semantic project as the member who asks.
+            job.config["semanticAccess"] = True
         job.save()
         print(name, jobs.get_job(name).config["environmentName"])
 translate = jobs.get_job(f"{SLUG}-translate")
@@ -888,6 +889,7 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
        db_access=True,
        idle_scale_to_zero=False,
        sign_identity=True,                     # the app reads each caller's name, and so their project role, from the proxy
+       semantic_access=True,                   # the proxy adds each member's semantic layer token, so queries run as that member
        description=f"Ontology app of the ontology system {SLUG}",
    )
    print(app.name, app.state)
@@ -1015,16 +1017,7 @@ Record the new language in the `app` block, and the job under `features.pipeline
 
 ## sources
 
-1. **The time spine.** A cumulative or offset metric needs the day time spine, `time_spine_day` version 1, which the semantic project's `models/time_spine.yml` binds by name.
-   When `hops fg list` has none, create it, which takes seconds:
-
-   ```bash
-   hops semantic time-spine create --start 2000-01-01 --end 2040-12-31
-   ```
-
-   Record `time_spine: {feature_group: time_spine_day, version: 1, created: <true when you created it, false when it was there>}`.
-   `hops factory system delete` deletes the spine only when the system created it and no other semantic project remains in the project, since any of them may read it.
-2. **The jobs.** Create the five jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
+1. **The jobs.** Create the five jobs, each a PYTHON job in `$ENV` with 2 cores, 4096 MB and no GPU, whose default arguments name `ontology.yaml` by its project-relative path:
 
    ```python
    import hopsworks
@@ -1059,7 +1052,7 @@ Record the new language in the `app` block, and the job under `features.pipeline
    ```
 
    A scheduled run starts as the job's creator, so record each job's creator.
-3. **Ingest.** Run it; the first ingest of a source takes a few minutes, most of it the wait for a new catalog:
+2. **Ingest.** Run it; the first ingest of a source takes a few minutes, most of it the wait for a new catalog:
 
    ```bash
    hops job run $SLUG-ingest --wait
@@ -1072,11 +1065,11 @@ Record the new language in the `app` block, and the job under `features.pipeline
    It reads a table some feature group already reads through that feature group, and extends only the mounts it created: a column the source gained is added to them, and a changed key or type stops the stage, since it needs a new version of the feature group.
    It records each catalog and each mount in this phase's block, `sources.catalogs` and `sources.mounts`, with `created: true` for what it made and `created: false` for what it found; never edit them.
    Then ingest reads the feature groups and their features into the catalog, detects personal data when `pii_detection` is on, embeds them into the vectors store, and starts `<slug>-compile` as it ends.
-4. **When the stage stops.** Its log says why, and the phase is `unmet` with that reason:
+3. **When the stage stops.** Its log says why, and the phase is `unmet` with that reason:
    - **Static catalogs**: the stage created the catalog and stopped with the time of Trino's next restart, after which Trino loads it. An administrator can apply it sooner: in Cluster settings, Query Engine, select the catalog under the pending catalogs, approve it and press **Restart Trino**, which interrupts running queries. Say so in the report, and resume this phase after that time or once the administrator has restarted Trino; never restart Trino.
    - **No catalog, and a Data scientist's run**: a Data owner creates the catalog from the data source, or runs the job once.
    - **A changed key or type** of a mount the system created: a new version of the feature group is needed; tell the user.
-5. **Check.** The run ends `SUCCEEDED` (else `hops job logs $SLUG-ingest --stdout`); `sources.catalogs` in `system.yaml` has an entry for every `data_source` entry; every mount in `sources.mounts` exists at its version (`fs.get_feature_group(name, version)`); `hops ontology status <slug>` lists every source with its tables (`sources`) and the feature store with `catalog_present` true; and no `Published the vectors as generation <n>, built for graph generation <m>` line of `hops job logs $SLUG-ingest --stdout` ends with `(behind it)`, which would mean an embedding failed and `hops job run $SLUG-embed --wait` embeds what it left out.
+4. **Check.** The run ends `SUCCEEDED` (else `hops job logs $SLUG-ingest --stdout`); `sources.catalogs` in `system.yaml` has an entry for every `data_source` entry; every mount in `sources.mounts` exists at its version (`fs.get_feature_group(name, version)`); `hops ontology status <slug>` lists every source with its tables (`sources`) and the feature store with `catalog_present` true; and no `Published the vectors as generation <n>, built for graph generation <m>` line of `hops job logs $SLUG-ingest --stdout` ends with `(behind it)`, which would mean an embedding failed and `hops job run $SLUG-embed --wait` embeds what it left out.
 
 Record, besides what the job wrote into the block:
 
@@ -1223,12 +1216,12 @@ It sends many LLM calls, to both roles as [Which LLM role each step uses](#which
 
 Compile profiles each feature group through Trino, finds keys and joins, writes the terms, their column attributes and the semantic foreign keys into the graph, and then generates the semantic project:
 
-- **The project.** One per system, in the dbt format, named as `ontology.yaml`'s `semantic_project` says, with its root `Resources/ontology/<slug>/semantic`, which every member can read, recorded in `system.yaml` as `semantic_project: {id, name, root, created}`.
-  An adopted project keeps its root, mode and `dbt_project.yml`, is recorded with `created: false`, and is refused while its `models/generated.yml` was generated from another system.
-- **Its files.** `dbt_project.yml` and `models/time_spine.yml`, written once; `models/generated.yml`, every semantic model, entity, dimension, measure and metric compile generates, replaced whole at each run in one save; `models/drafted/<metric>.yml`, the metrics members confirm in chat; anything else under `models/`, what members write themselves, which compile never touches.
-- **What it generates.** A semantic model per feature group, entities from its key and the joins, a dimension per column (time dimensions at the grain of a day), the measures and metrics the LLM proposes from the numeric columns, each kept only if the project still validates and the metric answers a one-row query, and the suggested questions as saved queries. A column tagged as personal data is defined like any other; the job log lists what was left out, and why.
+- **The project.** One per system, named as `ontology.yaml`'s `semantic_project` says, with its root `Resources/ontology/<slug>/semantic`, which every member can read, recorded in `system.yaml` as `semantic_project: {id, name, root, created}`.
+  An adopted project keeps its root and mode, is recorded with `created: false`, and is refused while its `models/generated.yml` was generated from another system.
+- **Its files.** `models/generated.yml`, the `knowledge:` YAML of every dataset, relationship and calculation compile generates, replaced whole at each run in one save; `models/saved/<name>.sql`, the certified suggested questions as saved queries, each naming the system in its header; `models/drafted/<name>.yml`, the metrics members confirm in chat; anything else under `models/`, what members write themselves, which compile never touches.
+- **What it generates.** A dataset per feature group, read with `ref()` and pinned to its version in `meta.hopsworks`, with its primary key, a relationship per join it found, and the calculations the LLM proposes from the numeric columns, ratios and derived metrics as `AGG` expressions, each kept only if the project still validates and the metric answers a one-row query, and the suggested questions as MetricFlow SQL queries. A column tagged as personal data is defined like any other; the job log lists what was left out, and why.
 - **Serving.** In `FOLLOW` the semantic layer serves each valid build; in `PINNED` compile promotes the first valid build once, and from then on a Data owner promotes builds in Hopsworks.
-  Then the graph mirrors the served build: a `Metric` node per metric, with `READS` to what it reads, and on each column the group-by over it.
+  Then the graph mirrors the served build's catalog: a `Metric` node per metric, with `READS` to what it reads, and on each column the `<dataset>.<field>` a statement reads it by.
 
 Then check the exit conditions, reading the accepted generation read-only:
 
@@ -1279,7 +1272,7 @@ Ask the questions: for `wwi` the five in `$REF/examples/wwi/questions.yaml`, oth
 time hops ontology ask $SLUG "How many orders were placed in March 2025?" --json
 ```
 
-Each answer has its text, `semantic_query` (the kind, `metric_query` or `listing`, and the metrics, group-bys, filters and time range the chat asked of the semantic project, with the project and the build that answered), the SQL the semantic layer planned, which is the statement Trino ran, and its rows (at most 100, with `truncated`).
+Each answer has its text, `semantic_query` (the kind, `metric_query` or `listing`, and the metrics, group-bys, filters and time range the chat asked of the semantic project, with the project and the build that answered), the SQL the semantic layer compiled the request's MetricFlow SQL to, which is the statement Trino ran, and its rows (at most 100, with `truncated`).
 For `wwi`, compare each with `answer` in `questions.yaml`; its `sql` is the reference query over the source tables.
 A question asked without `--conversation-id` is answered on its own, with no earlier turns.
 Asked in a conversation (`--conversation-id <uuid>`), a follow-up changes the earlier query, and a question about what was shown runs no query: `semantic_query.kind` is then `redraw` (the earlier rows drawn again), `about_result` (answered from those rows and the served definitions) or `no_earlier_turn`, and `semantic_query.refers_to` names the turn.
@@ -1294,13 +1287,13 @@ time hops ontology ask $SLUG "What does <one of those terms> mean?" --json
 
 The answer's `semantic_query.kind` is `document`, or a query's kind with `with_documents` true, and its `passages` hold at least one with a `number`, which its text cites as `[<number>]`, the `name` of one of the system's documents and the `quote`; `hops ontology documents list $SLUG` lists the documents.
 An answer without such a passage sets `verify` `unmet` with the question and the answer's kind.
-With `proxy_tokens: disabled` in the `app` block, `hops ontology ask` is refused: ask each of these questions through the chat agent instead, with the block below, one conversation a question.
-The reply's `metadata["ontology"]` then holds what the record needs, the `kind`, the `metrics`, the `sql` and the `rows` of its semantic query, and a drafted metric's name as `draft` with `state` `pending_confirmation`; the answer is `reply.text` up to its last line, the link to the kept answer; and the documents' question passes when `reply.citations` holds a passage, whose `title` is one of the system's documents.
+With `proxy_tokens: disabled` in the `app` block, `hops ontology ask` is refused, and so is a question through the chat agent, which runs as the member only while the app keeps the token the app proxy sent it for them.
+Ask the user to ask these questions and the follow-up below on the app's **Chat** page, which does that, and to paste each answer with its kind and SQL; leave out the block below.
 Take the term to ask about from what the documents run reported, since `hops ontology documents items` is refused too.
 
 Then ask again through the chat agent, as the app's **Chat** page does, the first of these questions whose answer ran a query (its kind is `metric_query` or `listing`), and a follow-up in the same conversation.
 Never ask again a question that drafted a metric, which would draft it a second time under another name.
-With `proxy_tokens: disabled` that question was already asked through the agent: send only the follow-up, in its conversation.
+The app answers the agent as the member who asks, with a token the app proxy sends it on the member's own requests, so `keep_token` has the app keep it, for four minutes, before each question.
 
 ```python
 import os
@@ -1315,18 +1308,26 @@ REF = "/opt/hopsworks-api/python/hopsworks/skills/data/hops-ontology/references/
 
 sys.path.insert(0, REF)
 from agent_deployment import name_for
+from hopsworks_common.core import ontology_api
+
+
+def keep_token():
+    ontology_api._post(SLUG, "api/agent-chat/turn", {})
+
 
 AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
 member = pathlib.Path(os.environ["HOPSFS_USER_HOME_DIR"]).name   # the agent answers for a member of the project
 agent = hopsworks.login().get_agent_serving().get_agent(AGENT)
+keep_token()
 first = agent.chat("<the first question that ran a query>", subject=member, timeout=300)
 print(first.text)
+keep_token()
 again = agent.chat("Show that as a table", conversation_id=first.conversation_id, subject=member, timeout=300)
 print(again.text)
 ```
 
 The first reply is the answer `hops ontology ask` gave, ending with a link to the kept answer in the app, and the second says it shows the first one's result again with no query run: the agent reaches the app, and the conversation carries from one question to the next.
-A reply that says the app is not answering, or that names no member, sets `verify` `unmet` with that reply.
+A reply that says the app is not answering, that names no member, or that the app keeps no member token sets `verify` `unmet` with that reply.
 
 Then run `hops ontology status <slug>` (exits 0 when ready; left out with `proxy_tokens: disabled`) and `hops factory system status <slug>`, fix what fails, and run them again.
 
@@ -1342,7 +1343,7 @@ verify:
 ```
 
 With `proxy_tokens: disabled`, tell the user that the `hops ontology` commands, but `checkpoint`, and the MCP tools are refused on this cluster until an administrator sets the variable `hopsable_proxy_enabled` to `true` or upgrades Hopsworks to 5.3, whose Terminals need no such variable, and that the app, its chat and the agent need nothing of it.
-Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that its **Chat** page is the chat of the system's agent deployment, which keeps each member's conversations, so a question can refer to an earlier answer, and takes a thumbs up or down on a reply, recorded with the turn's trace on the agent's page in Hopsworks, that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, or an adopted one at its own root, that a chat answer with rows can be kept on the app's **Dashboard**, shared by the Data owners and Data scientists, and refreshed there without the LLM, and that Observers and Feature store restricted members get the catalog read-only, no chat and no dashboard, since both answer with the login of the member who runs the app.
+Tell the user where the app is (`hops app url <slug>`, and the system's App view in the Factory), that its **Chat** page is the chat of the system's agent deployment, which keeps each member's conversations, so a question can refer to an earlier answer, and takes a thumbs up or down on a reply, recorded with the turn's trace on the agent's page in Hopsworks, that `hops ontology ask` and the MCP tools ask it from a terminal, that the semantic project can be opened and extended in Hopsworks under `Resources/ontology/<slug>/semantic`, or an adopted one at its own root, that a chat answer with rows can be kept on the app's **Dashboard**, shared by the Data owners and Data scientists, and refreshed there without the LLM, and that Observers and Feature store restricted members get the catalog read-only, no chat and no dashboard.
 With documents, tell them too that what the documents state is used at once, with its citation, and that a Data owner or Data scientist certifies or rejects it on the app's **Documents** page or with `hops ontology documents certify` and `reject`.
 With `ui` in `ontology.yaml`, tell them that the app's own text is in that language, that text from its server, the chat's answers and the data stay as they are, and, when `<slug>-translate` failed, that the app shows English until it runs again ([The UI language](#the-ui-language)).
 Tell them that a Data owner adds files for indexing later in the app's **Data** view, and that the **Terms** page's **Compact** list certifies or removes many Terms at once, as `hops ontology terms certify` and `remove` do.
