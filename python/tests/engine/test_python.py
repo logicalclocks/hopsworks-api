@@ -2415,6 +2415,116 @@ class TestPython:
         assert result[1].name == "col2"
         assert result[2].name == "date"
 
+    def test_cast_decimals_to_declared_pandas_read_back(self):
+        # Arrange
+        features = [
+            feature.Feature(name="amount", type="decimal(12,2)"),
+            feature.Feature(name="price", type="decimal(10, 2)"),
+        ]
+        df = pd.DataFrame(
+            {
+                "amount": [decimal.Decimal("123.45"), decimal.Decimal("1.5"), None],
+                "price": [decimal.Decimal("9.99"), decimal.Decimal("1.000"), None],
+            }
+        )
+
+        # Act
+        result = python.Engine._cast_decimals_to_declared(df, features)
+
+        # Assert
+        assert result["amount"].dtype == pd.ArrowDtype(pa.decimal128(12, 2))
+        assert result["price"].dtype == pd.ArrowDtype(pa.decimal128(10, 2))
+        assert result["amount"].tolist()[:2] == [
+            decimal.Decimal("123.45"),
+            decimal.Decimal("1.50"),
+        ]
+        assert result["amount"].isna().tolist() == [False, False, True]
+        assert [
+            f.type for f in python.Engine()._parse_schema_feature_group(result)
+        ] == [
+            "decimal(12,2)",
+            "decimal(10,2)",
+        ]
+        # The caller's dataframe keeps its columns.
+        assert df["amount"].dtype == object
+
+    def test_cast_decimals_to_declared_pandas_arrow_dtype(self):
+        # Arrange
+        features = [feature.Feature(name="amount", type="decimal(12,2)")]
+        df = pd.DataFrame(
+            {
+                "amount": pd.Series(
+                    [decimal.Decimal("1.25")], dtype=pd.ArrowDtype(pa.decimal128(4, 2))
+                )
+            }
+        )
+
+        # Act
+        result = python.Engine._cast_decimals_to_declared(df, features)
+
+        # Assert
+        assert result["amount"].dtype == pd.ArrowDtype(pa.decimal128(12, 2))
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            # More decimal places than the declared scale.
+            [decimal.Decimal("1.005")],
+            # More integer digits than the declared precision leaves room for.
+            [decimal.Decimal("12345678901.5")],
+            # Not decimals at all.
+            [1.5],
+            ["1.50"],
+        ],
+    )
+    def test_cast_decimals_to_declared_pandas_does_not_fit(self, values):
+        # Arrange
+        features = [feature.Feature(name="amount", type="decimal(12,2)")]
+        df = pd.DataFrame({"amount": values})
+
+        # Act
+        result = python.Engine._cast_decimals_to_declared(df, features)
+
+        # Assert
+        assert result is df
+
+    @pytest.mark.parametrize("declared", ["decimal", "decimal(10)", "double"])
+    def test_cast_decimals_to_declared_pandas_no_precision_and_scale(self, declared):
+        # Arrange
+        features = [feature.Feature(name="amount", type=declared)]
+        df = pd.DataFrame({"amount": [decimal.Decimal("1.5")]})
+
+        # Act
+        result = python.Engine._cast_decimals_to_declared(df, features)
+
+        # Assert
+        assert result is df
+
+    @pytest.mark.skipif(
+        not HAS_POLARS,
+        reason="Polars is not installed.",
+    )
+    def test_cast_decimals_to_declared_polars(self):
+        # Arrange
+        features = [
+            feature.Feature(name="amount", type="decimal(12,2)"),
+            feature.Feature(name="too_wide", type="decimal(3,2)"),
+        ]
+        df = pl.DataFrame(
+            {
+                "amount": [decimal.Decimal("123.45"), None],
+                "too_wide": [decimal.Decimal("123.45"), None],
+            }
+        )
+
+        # Act
+        result = python.Engine._cast_decimals_to_declared(df, features)
+
+        # Assert
+        assert result.schema["amount"] == pl.Decimal(12, 2)
+        assert result.schema["too_wide"] == df.schema["too_wide"]
+        assert result["amount"].to_list() == [decimal.Decimal("123.45"), None]
+
     def test_parse_schema_training_dataset(self):
         # Arrange
         python_engine = python.Engine()

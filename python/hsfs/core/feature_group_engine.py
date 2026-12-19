@@ -134,6 +134,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
         )
+        feature_dataframe = engine._get_instance()._cast_decimals_to_declared(
+            feature_dataframe, feature_group.columns
+        )
         dataframe_features = engine._get_instance()._parse_schema_feature_group(
             feature_dataframe, feature_group.time_travel_format
         )
@@ -267,6 +270,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
     ):
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
+        )
+        feature_dataframe = engine._get_instance()._cast_decimals_to_declared(
+            feature_dataframe, feature_group.columns
         )
         dataframe_features = engine._get_instance()._parse_schema_feature_group(
             feature_dataframe,
