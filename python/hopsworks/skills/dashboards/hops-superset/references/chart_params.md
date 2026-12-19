@@ -162,6 +162,8 @@ params = {
 }
 ```
 
+`order_by_cols` names a column, or a metric the dataset has saved (`count`); naming an adhoc metric by its label makes the whole dashboard fail with "Found invalid orderby options". To sort an aggregate table by an adhoc metric, drop `order_by_cols` and give the metric itself: `"timeseries_limit_metric": REVENUE_METRIC, "order_desc": True`. Superset's own page checks this; `chart info` and the MCP service's `get_chart_data` and `get_chart_preview` build their own queries and pass.
+
 ### pivot_table_v2
 
 ```python

@@ -265,6 +265,36 @@ def test_the_inventory_reads_outputs_recorded_by_kind():
     ]
 
 
+def test_a_dashboard_keeps_the_tables_it_reads_and_deletes_what_it_made():
+    """The Dashboard factory's system.yaml: reads under data.reads, its app, Superset dashboard and blueprint data under outputs."""
+    doc = {
+        "requirements": {"system_type": "dashboard"},
+        "data": {
+            "reads": [
+                {"feature_group": "orders", "version": 1},
+                {"feature_group": "pipeworks_order_lines", "version": 1},
+            ],
+            "queries": ["orders"],
+            "metrics": ["net_revenue"],
+        },
+        "dashboard": {"kind": "superset", "dashboards": [{"name": "Sales", "id": 7}]},
+        "app": {"name": "sales-overview"},
+        "outputs": {
+            "apps": [{"name": "sales-overview"}],
+            "dashboards": [{"name": "Sales", "id": 7}],
+            "feature_groups": [{"name": "pipeworks_order_lines", "version": 1}],
+            "jobs": [{"name": "sales-overview-generate"}],
+        },
+    }
+
+    found = _kinds(teardown.inventory(doc, "sales-overview"))
+    assert ("dashboard", "Sales", None, 7) in found
+    assert ("app", "sales-overview", None, None) in found
+    assert ("job", "sales-overview-generate", None, None) in found
+    assert ("feature group", "pipeworks_order_lines", 1, None) in found
+    assert not [f for f in found if f[0] == "feature group" and f[1] == "orders"]
+
+
 def test_an_output_whose_name_does_not_carry_the_slug_goes_only_if_the_system_made_it():
     planned, kept = teardown.plan(
         {"outputs": [{"kind": "model", "name": "embedder"}]}, "rag-papers", {}
@@ -289,6 +319,19 @@ def test_an_output_another_system_records_too_is_kept():
 
     assert "kept feature group rag_papers_chunks v1: search names it too" in kept
     assert not [a for a in planned if a.kind == "feature group"]
+
+
+def test_a_semantic_project_a_dashboard_reads_is_kept():
+    ontology = {
+        "requirements": {"system_type": "ontology"},
+        "semantic_project": {"name": "shop", "id": 4, "root": "shop/semantic"},
+    }
+    dashboard = {"data": {"reads": [{"semantic_project": "shop"}]}}
+
+    planned, kept = teardown.plan(ontology, "shop", {"shop-board": dashboard})
+
+    assert any(k.startswith("kept semantic project shop") for k in kept), kept
+    assert not [a for a in planned if a.kind == "semantic project"]
 
 
 def test_a_layers_outputs_are_not_read_as_a_builds():

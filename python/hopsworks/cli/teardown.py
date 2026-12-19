@@ -712,6 +712,9 @@ def _references(doc: dict) -> set[Asset]:
             found.add(Asset("feature view", node["feature_view"]))
         if isinstance(node.get("catalog"), str):
             found.add(Asset("catalog", node["catalog"]))
+        # A semantic project the system reads, as a dashboard records it under data.reads.
+        if isinstance(node.get("semantic_project"), str):
+            found.add(Asset("semantic project", node["semantic_project"]))
         # A data source the system reads, whether it created it or reused it.
         named_source = path[-1:] == ("connector",) or path == ("ingestion", "sources")
         if named_source and isinstance(node.get("name"), str):
