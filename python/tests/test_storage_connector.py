@@ -451,6 +451,21 @@ class TestGlueConnector:
         assert options["s3.access-key-id"] == "ak"
         assert options["warehouse"] == "s3://ralfsbucket/iceberg-warehouse"
 
+    def test_catalog_id_round_trips_and_names_the_glue_catalog(self):
+        sc = storage_connector.StorageConnector.from_response_json(
+            {
+                "id": 2,
+                "name": "test_glue",
+                "featurestoreId": 67,
+                "storageConnectorType": "GLUE",
+                "catalogId": "123456789012",
+            }
+        )
+
+        assert sc.to_dict()["catalogId"] == "123456789012"
+        assert sc.catalog_options()["glue.id"] == "123456789012"
+        assert sc.pyiceberg_catalog_options()["glue.id"] == "123456789012"
+
     def test_get_tables_defaults_to_connector_database(self, mocker):
         # Arrange — get_tables() with no argument uses the connector's database.
         sc = storage_connector.GlueConnector(

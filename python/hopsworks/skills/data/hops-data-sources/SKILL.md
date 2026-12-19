@@ -148,6 +148,12 @@ Files a connector points at (`--key-path`, truststores, keystores, wallets) are 
 **Confirm before deleting.** `hops datasource delete` removes the storage connector and every feature group on it irreversibly; confirm the exact name with the user, and never delete one that feature groups still read from unless they asked.
 `--keep-data` (Hopsworks 5.3+) keeps the offline data of its feature groups on an S3, GCS or Glue data source.
 
+## Keep the table in Glue and the files on S3 or GCS
+
+A Glue data source can be the catalog of a feature group whose files are on an S3 or GCS data source: `DataSource(storage_connector=<S3 or GCS>, catalog=<Glue>, ...)`.
+`fg.update_catalog(<Glue>)` moves an existing feature group there and keeps its data and history; it cannot be undone.
+Both need Hopsworks 5.3+ and Python; read [references/glue-catalog.md](references/glue-catalog.md) first.
+
 ## Tag a data source
 
 Schematized tags classify a data source (owner, source system, sensitivity) and make it findable in search.

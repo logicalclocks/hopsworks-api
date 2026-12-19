@@ -128,6 +128,7 @@ fg = fs.get_or_create_feature_group(
 | `zorder_by=["a","b"]` | Z-order clustering, max 4 columns (ICEBERG / HUDI only) |
 | `sort_order=["a asc","b desc"]` | Persistent Iceberg write sort order (ICEBERG only) |
 | `bucket_index={"field":"id","num_buckets":16}` | Hudi bucket index (HUDI only) |
+| `data_source=DataSource(storage_connector=..., catalog=...)` | Files on S3 or GCS, table in an AWS Glue catalog (Hopsworks 5.3+; `references/glue-catalog.md` in **hops-data-sources**); `fg.update_catalog(...)` moves an existing feature group there |
 
 ### Online table indexes
 

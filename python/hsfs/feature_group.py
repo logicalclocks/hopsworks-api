@@ -1795,6 +1795,65 @@ class FeatureGroupBase:
         return self
 
     @public
+    def update_catalog(
+        self,
+        catalog: sc.StorageConnector,
+        storage_connector: sc.StorageConnector | None = None,
+        database: str | None = None,
+        table: str | None = None,
+    ) -> FeatureGroupBase | FeatureGroup | ExternalFeatureGroup:
+        """Move the feature group under an external catalog, keeping its data and history.
+
+        The feature group keeps its id, features, commits, statistics, online data and feature views.
+        A feature group on an S3 or GCS data source keeps its folder.
+        Its catalog table is `table` in `database`, by default `<name>_<version>` in the catalog's database.
+        A table that already exists must be at the feature group's folder and in its format; otherwise Hopsworks registers the folder in the catalog, as on create.
+
+        A feature group on an AWS Glue data source alone already has its table in that catalog.
+        Pass that Glue data source as `catalog` and an S3 data source whose root holds the table as `storage_connector`: the feature group then reads its files through the S3 data source.
+
+        The catalog of a feature group that has one cannot be changed or removed.
+
+        Example: Move a feature group on S3 under a Glue catalog
+            ```python
+            fg = fs.get_feature_group("transactions", version=1)
+            fg.update_catalog(fs.get_data_source("glue_catalog").storage_connector)
+            ```
+
+        Example: Read a feature group on a Glue data source through an S3 data source
+            ```python
+            fg.update_catalog(
+                fs.get_data_source("glue").storage_connector,
+                storage_connector=fs.get_data_source("s3_lake").storage_connector,
+            )
+            ```
+
+        Warning: Stop the writers of an ICEBERG feature group first
+            After the move, writes commit through the catalog.
+            A job or client that loaded the feature group before the move still writes by path, and its commits do not reach the catalog table.
+
+        Info: Safe update
+            This method updates the feature group safely.
+            In case of failure your local metadata object will be kept unchanged.
+
+        Parameters:
+            catalog: The AWS Glue data source to keep the feature group's table in.
+            storage_connector: The S3 data source to read the files through, for a feature group on a Glue data source alone.
+            database: The catalog database of the table.
+            table: The name of the catalog table.
+
+        Returns:
+            The updated feature group object.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend refuses the move, for example because the feature group already has a catalog or the catalog table is not at its folder.
+        """
+        self._feature_group_engine._update_catalog(
+            self, catalog, storage_connector, database, table
+        )
+        return self
+
+    @public
     def update_features(
         self, features: feature.Feature | list[feature.Feature]
     ) -> FeatureGroupBase | FeatureGroup | ExternalFeatureGroup | SpineGroup:
