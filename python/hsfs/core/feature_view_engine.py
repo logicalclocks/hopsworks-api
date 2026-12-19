@@ -27,6 +27,7 @@ from hopsworks_common.client import exceptions
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core import project_members_api
 from hopsworks_common.core.constants import HAS_NUMPY
+from hopsworks_common.util import _warn_without_failing
 from hsfs import (
     engine,
     feature,
@@ -39,6 +40,7 @@ from hsfs.constructor.filter import Filter, Logic
 from hsfs.constructor.inference_spine import SPINE_DIR, InferenceSpine
 from hsfs.constructor.query import Query
 from hsfs.core import (
+    feature_store_api,
     feature_view_api,
     keywords_api,
     query_constructor_api,
@@ -1914,7 +1916,38 @@ class FeatureViewEngine:
         return job
 
     def _get_feature_logging(self, fv):
-        return self._feature_view_api._get_feature_logging(fv.name, fv.version)
+        feature_logging = self._feature_view_api._get_feature_logging(
+            fv.name, fv.version
+        )
+        self._warn_if_deployment_logs_are_lost(fv, feature_logging)
+        return feature_logging
+
+    def _warn_if_deployment_logs_are_lost(self, fv, feature_logging) -> None:
+        """Warn when a view on a satellite cluster logs through the realtime transport.
+
+        A deployment's logging sidecar sends those rows to the cluster's own Kafka, which has no topic for them, so they are dropped without an error.
+        The job transport writes them to HopsFS instead.
+        """
+        if feature_logging is None or feature_logging.transport != "realtime":
+            return
+        try:
+            feature_store = feature_store_api.FeatureStoreApi()._get_fetched(
+                fv.featurestore_id
+            )
+        except Exception:
+            # The warning is advice: a lookup that fails must not fail the call.
+            _logger.debug(
+                "Could not tell where the online tables of feature store %s are.",
+                fv.featurestore_id,
+                exc_info=True,
+            )
+            return
+        if feature_store._external_online_store:
+            _warn_without_failing(
+                f"Feature view {fv.name} version {fv.version} logs through the 'realtime' transport, but its feature store is on {feature_store._online_store_location()}, "
+                "where rows logged from a deployment are not delivered. "
+                "The 'job' transport delivers them: create the view with logging_transport='job', or switch with delete_log(transport='job'), which drops the rows logged so far."
+            )
 
     def _get_logging_fg(self, fv, transformed):
         feature_logging = self._get_feature_logging(fv)

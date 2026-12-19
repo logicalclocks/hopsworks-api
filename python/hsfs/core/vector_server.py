@@ -44,8 +44,10 @@ from hopsworks_common.core.constants import (
     polars_not_installed_message,
 )
 from hopsworks_common.core.type_systems import _create_extended_type
+from hopsworks_common.util import _warn_without_failing
 from hsfs.client import exceptions, online_store_rest_client
 from hsfs.core import (
+    feature_store_api,
     online_store_rest_client_engine,
     online_store_sql_engine,
     transformation_telemetry,
@@ -519,6 +521,40 @@ class VectorServer:
             optional_config=config_rest_client,
             reset_client=reset_rest_client,
         )
+        self._warn_if_rest_reads_another_online_store()
+
+    def _warn_if_rest_reads_another_online_store(self) -> None:
+        """Warn when the REST client would read this view's own feature groups from the cluster's RonDB REST server while their online tables are elsewhere.
+
+        That server answers lookups for tables it does not hold with no row, so every feature vector comes back as `None` without an error.
+        Feature groups shared from another feature store are left out: the cluster's server is the right one for a central project's tables.
+        """
+        if not any(
+            fg.feature_store_id == self._feature_store_id
+            for fg in self._parent_feature_groups
+        ):
+            return
+        if not online_store_rest_client._get_instance()._uses_default_host():
+            return
+        try:
+            feature_store = feature_store_api.FeatureStoreApi()._get_fetched(
+                self._feature_store_id
+            )
+        except Exception:
+            # The warning is advice: a lookup that fails must not fail serving.
+            _logger.debug(
+                "Could not tell where the online tables of feature store %s are.",
+                self._feature_store_id,
+                exc_info=True,
+            )
+            return
+        if feature_store._external_online_store:
+            location = feature_store._online_store_location()
+            _warn_without_failing(
+                f"Feature view {self._feature_view_name} version {self._feature_view_version} has feature groups whose online tables are on {location}, "
+                "but the REST client uses this cluster's online store REST server, which does not hold them, so feature vectors come back as None. "
+                f"Use the SQL client, or set the REST server of {location} with config_rest_client={{'host': ...}}."
+            )
 
     def _check_missing_request_parameters(
         self, features: dict[str, Any], request_parameters: dict[str, Any]

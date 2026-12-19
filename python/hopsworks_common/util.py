@@ -639,6 +639,27 @@ def _warn_knative_deployment_loaded(name: str) -> None:
     )
 
 
+# Messages logged in place of a warning, each once per process as the default filter shows a warning once.
+_logged_warnings: set[str] = set()
+
+
+def _warn_without_failing(message: str, stacklevel: int = 1) -> None:
+    """Warn about a call that went through, without failing it when warnings are configured to raise.
+
+    Under `-W error` or `warnings.simplefilter("error")` the message is logged instead, once per process.
+
+    Parameters:
+        message: The warning text.
+        stacklevel: As for `warnings.warn`, counted from the caller of this function.
+    """
+    try:
+        warnings.warn(message, UserWarning, stacklevel=stacklevel + 1)
+    except Warning:
+        if message not in _logged_warnings:
+            _logged_warnings.add(message)
+            _logger.warning(message)
+
+
 @also_available_as("hopsworks.util.JobWarning")
 class JobWarning(Warning):
     pass

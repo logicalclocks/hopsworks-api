@@ -161,6 +161,8 @@ class TestVectorServer:
 
         server = VectorServer.__new__(VectorServer)
         server._feature_store_name = "test_featurestore"
+        server._feature_store_id = 99
+        server._parent_feature_groups = []
         entity = mocker.Mock()
         entity.name = "fv_test"
         entity.version = 1

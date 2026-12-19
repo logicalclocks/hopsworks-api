@@ -164,6 +164,7 @@ class OnlineStoreRestClientSingleton:
         self._auth: client.auth.OnlineStoreKeyAuth
         self._pool: urllib3.PoolManager | None = None
         self._current_config: dict[str, Any]
+        self._default_host: str | None = None
         self._base_url: furl
         self._endpoint_urls: dict[tuple[str, ...], str] = {}
         self._timeout_seconds: float = (
@@ -220,6 +221,7 @@ class OnlineStoreRestClientSingleton:
                     "Retrieving default configuration for Online Store REST Client."
                 )
             self._current_config = self._get_default_client_config()
+            self._default_host = self._current_config[self.HOST]
         if optional_config:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug(
@@ -797,6 +799,10 @@ class OnlineStoreRestClientSingleton:
         This the url of the RonDB REST Server and should not be confused with the Opensearch Vector DB which also serves as an Online Store for features belonging to Feature Group containing embeddings.
         """
         return self._base_url
+
+    def _uses_default_host(self) -> bool:
+        """Whether requests go to the cluster's own RonDB REST server, the host the client chooses when none is configured."""
+        return self._current_config[self.HOST] == self._default_host
 
     @property
     def current_config(self) -> dict[str, Any]:
