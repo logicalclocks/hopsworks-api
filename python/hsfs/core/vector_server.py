@@ -232,6 +232,7 @@ class VectorServer:
             feat.name for feat in features if feat.inference_helper_column
         ]
         self._transformed_feature_vector_col_name: list[str] = None
+        self._label_names: set[str] = set()
         self._skip_fg_ids = skip_fg_ids or set()
         self._serving_keys = serving_keys or []
         self._required_serving_keys = []
@@ -291,7 +292,6 @@ class VectorServer:
         self._serving_initialized = False
         # Closed before anything else can fail, so a failed re-init leaves no pool open and connections never double while two clients exist.
         self._release_sql_client()
-        self._training_dataset_version = training_dataset_version
 
         self._parent_feature_groups = entity.get_parent_feature_groups().accessible
 
@@ -334,7 +334,7 @@ class VectorServer:
             external = client._is_external()
         # `init_prepared_statement` should be the last because other initialisations
         # has to be done successfully before it is able to fetch feature vectors.
-        self._init_transformation(entity, timed=True)
+        self._init_transformation(entity, training_dataset_version, timed=True)
         self._set_return_feature_value_handlers(features=entity.features)
 
         if self._init_rest_client and self.__all_feature_groups_online:
@@ -358,26 +358,31 @@ class VectorServer:
         entity: feature_view.FeatureView | training_dataset.TrainingDataset,
         training_dataset_version: int,
     ):
-        self._training_dataset_version = training_dataset_version
-        self._init_transformation(entity)
+        self._init_transformation(entity, training_dataset_version)
         self._serving_initialized = True
 
     def _init_transformation(
         self,
         entity: feature_view.FeatureView,
+        training_dataset_version: int | None,
         timed: bool = False,
     ):
         # attach transformation functions
         model_dependent_transformations = tf_engine_mod.TransformationFunctionEngine._get_ready_to_use_transformation_fns(
-            entity,
-            self._training_dataset_version,
+            entity, training_dataset_version, update_feature_view=True
         )
+        # Set only now, so that a failed initialisation leaves the version and the functions of the one before.
+        self._training_dataset_version = training_dataset_version
 
-        # Filter out model-dependent transformation functions that use label features. Only the first label feature is checked since a transformation function using label feature can only contain label features.
+        # Filter out the model-dependent transformation functions that use a label, or something computed from one.
+        labels = tf_exec_dag_mod.TransformationExecutionDAG(
+            model_dependent_transformations
+        )._names_derived_from(entity.labels)
+        self._label_names = labels
         self._model_dependent_transformation_functions = [
             tf
             for tf in model_dependent_transformations
-            if tf.hopsworks_udf.transformation_features[0] not in entity.labels
+            if labels.isdisjoint(tf.hopsworks_udf.transformation_features)
         ]
 
         # The feature view carries the complete on-demand chain, including the
@@ -391,8 +396,9 @@ class VectorServer:
             for feature in entity.features
             if feature.on_demand_transformation_function
         ]
-        # Built from the names above, so it cannot outlive them.
+        # Built from the names and functions above, so they cannot outlive them.
         self.__required_feature_names = None
+        self._transformed_feature_vector_col_name = None
         self.__rest_projections = {}
         self.__native_reads = {}
 
@@ -401,14 +407,17 @@ class VectorServer:
         )
         # Rebuild the transformation DAG for on-demand and model-dependent transformation functions.
         # This is necessary because the transformation functions will be updated with required statistics.
+        feature_types = {feature.name: feature.type for feature in entity.features}
         self._on_demand_transformation_functions_execution_graph = (
             tf_exec_dag_mod.TransformationExecutionDAG(
-                self._on_demand_transformation_functions
+                self._on_demand_transformation_functions,
+                feature_types=feature_types,
             )
         )
         self._model_dependent_transformation_functions_execution_graph = (
             tf_exec_dag_mod.TransformationExecutionDAG(
-                self._model_dependent_transformation_functions
+                self._model_dependent_transformation_functions,
+                feature_types=feature_types,
             )
         )
         # Built only for serving, where the model server set tracing up: a batch scoring server of the same feature view version would replace its series.
@@ -1480,6 +1489,7 @@ class VectorServer:
         if (
             len(self.model_dependent_transformation_functions) > 0
             or len(self.on_demand_transformation_functions) > 0
+            or logging_meta_data is not None
         ):
             feature_dict, encoded_feature_dict = self._apply_transformation(
                 result_dict.copy(),
@@ -2227,6 +2237,10 @@ class VectorServer:
                 n_processes=n_processes,
             )
             if logging_meta_data:
+                # The lookup before this can have waited while the server was initialised again.
+                logging_meta_data.training_dataset_version = (
+                    self._training_dataset_version
+                )
                 logging_meta_data.transformed_features.append(
                     [
                         encoded_feature_dict.get(fname, None)
@@ -2334,6 +2348,10 @@ class VectorServer:
                     observer=observer,
                 )
             if logging_meta_data:
+                # The lookup before this can have waited while the server was initialised again.
+                logging_meta_data.training_dataset_version = (
+                    self._training_dataset_version
+                )
                 logging_meta_data.transformed_features.append(
                     [
                         encoded_feature_dict.get(fname, None)
@@ -2876,25 +2894,18 @@ class VectorServer:
     @property
     def transformed_feature_vector_col_name(self):
         if self._transformed_feature_vector_col_name is None:
-            dropped_features = []
-            output_column_names = []
-            for (
-                transformation_function
-            ) in self._model_dependent_transformation_functions:
-                if transformation_function.hopsworks_udf.dropped_features:
-                    dropped_features += (
-                        transformation_function.hopsworks_udf.dropped_features
-                    )
-                output_column_names += (
-                    transformation_function.hopsworks_udf.output_column_names
+            dropped_features, column_order = (
+                tf_engine_mod.TransformationFunctionEngine._transformed_column_layout(
+                    self._model_dependent_transformation_functions_execution_graph,
+                    self._feature_vector_col_name,
+                    None,
                 )
-
+            )
             self._transformed_feature_vector_col_name = [
-                feature
-                for feature in self._feature_vector_col_name
-                if feature not in dropped_features
+                name
+                for name in column_order
+                if name not in dropped_features and name not in self._label_names
             ]
-            self._transformed_feature_vector_col_name.extend(output_column_names)
         return self._transformed_feature_vector_col_name
 
     @property

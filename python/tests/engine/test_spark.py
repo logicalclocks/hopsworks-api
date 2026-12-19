@@ -53,6 +53,7 @@ from hsfs.core import (
 from hsfs.core.constants import GE_MAJOR, HAS_GREAT_EXPECTATIONS
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
+from hsfs.core.transformation_function_engine import TransformationFunctionEngine
 from hsfs.engine import spark
 from hsfs.hopsworks_udf import udf
 from hsfs.serving_key import ServingKey
@@ -7150,6 +7151,145 @@ class TestSpark:
 
         assert result.schema == expected_spark_df.schema
         assert result.collect() == expected_spark_df.collect()
+
+    @pytest.mark.parametrize("mode", ["python", "pandas", "arrow"])
+    def test_apply_transformation_function_drops_like_the_python_engine(
+        self, mocker, mode
+    ):
+        # The output that another function drops goes, the one that replaced its own dropped input stays.
+        mocker.patch("hopsworks_common.client._get_instance")
+        hopsworks_common.connection._hsfs_engine_type = "spark"
+        spark_engine = spark.Engine()
+
+        @udf(int, mode=mode)
+        def same(value):
+            return value
+
+        @udf(int, mode=mode, drop=["value"])
+        def same_and_drop(value):
+            return value
+
+        graph = TransformationExecutionDAG(
+            [
+                transformation_function.TransformationFunction(
+                    99,
+                    hopsworks_udf=function,
+                    transformation_type=TransformationType.MODEL_DEPENDENT,
+                )
+                for function in (
+                    same("x").alias("y"),
+                    same_and_drop("y").alias("z"),
+                    same_and_drop("w").alias("w"),
+                )
+            ]
+        )
+        frame = spark_engine._spark_session.createDataFrame(
+            pd.DataFrame({"x": [1], "w": [5], "v": [6]})
+        )
+
+        result = spark_engine._apply_transformation_function(graph, frame)
+        kept = spark_engine._apply_transformation_function(
+            graph, frame, expected_features={"y"}
+        )
+
+        assert set(result.columns) == {"x", "v", "z", "w"}
+        assert result.first().asDict() == {"x": 1, "v": 6, "z": 1, "w": 5}
+        assert set(kept.columns) == {"x", "v", "y", "z", "w"}
+
+    def test_apply_transformation_function_leaves_the_context_of_the_function(
+        self, mocker
+    ):
+        # A server reads the context of the same function, also while Spark transforms a batch.
+        mocker.patch("hopsworks_common.client._get_instance")
+        hopsworks_common.connection._hsfs_engine_type = "spark"
+        spark_engine = spark.Engine()
+
+        @udf(int, mode="python")
+        def add(value, context):
+            return value + context["offset"]
+
+        function = transformation_function.TransformationFunction(
+            99,
+            hopsworks_udf=add("x").alias("y"),
+            transformation_type=TransformationType.MODEL_DEPENDENT,
+        )
+        function.hopsworks_udf.transformation_context = {"offset": 100}
+        graph = TransformationExecutionDAG([function])
+        frame = spark_engine._spark_session.createDataFrame(pd.DataFrame({"x": [1]}))
+
+        with_own = spark_engine._apply_transformation_function(graph, frame)
+        with_other = spark_engine._apply_transformation_function(
+            graph, frame, transformation_context={"offset": 1000}
+        )
+
+        assert with_own.first()["y"] == 101
+        assert with_other.first()["y"] == 1001
+        assert function.hopsworks_udf.transformation_context == {"offset": 100}
+
+    def test_fit_transform_keeps_a_dropped_output_for_later_statistics(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        hopsworks_common.connection._hsfs_engine_type = "spark"
+        spark_engine = spark.Engine()
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        mocker.patch("hsfs.engine._get_instance", return_value=spark_engine)
+
+        @udf(int, mode="python")
+        def same(value):
+            return value
+
+        @udf(int, mode="python", drop=["value"])
+        def same_and_drop(value):
+            return value
+
+        @udf(float, mode="python")
+        def centred(value, statistics=TransformationStatistics("value")):  # noqa: B008
+            return value - statistics.value.mean
+
+        functions = [
+            transformation_function.TransformationFunction(
+                99,
+                hopsworks_udf=function,
+                transformation_type=TransformationType.MODEL_DEPENDENT,
+            )
+            for function in (
+                same("x").alias("a"),
+                same_and_drop("a").alias("b"),
+                centred("a").alias("c"),
+            )
+        ]
+        view = mocker.Mock(
+            transformation_functions=functions,
+            _model_dependent_transformation_execution_graph=TransformationExecutionDAG(
+                functions
+            ),
+        )
+        training_dataset = mocker.Mock()
+        statistics_engine = training_dataset._statistics_engine
+        statistics_engine._compute_transformation_fn_statistics_no_save.side_effect = (
+            lambda features, _, frame: mocker.Mock(
+                feature_descriptive_statistics=[
+                    FeatureDescriptiveStatistics(
+                        feature_name=name,
+                        mean=float(frame.toPandas()[name].mean()),
+                    )
+                    for name in features
+                ]
+            )
+        )
+        statistics_engine._save_transformation_fn_statistics.side_effect = (
+            lambda values, *_: mocker.Mock(feature_descriptive_statistics=values)
+        )
+
+        result = TransformationFunctionEngine._fit_transform_train(
+            training_dataset,
+            view,
+            spark_engine._spark_session.createDataFrame(pd.DataFrame({"x": [1, 3]})),
+        )
+
+        assert [row.asDict() for row in result.orderBy("x").collect()] == [
+            {"x": 1, "b": 1, "c": -1.0},
+            {"x": 3, "b": 3, "c": 1.0},
+        ]
 
     def test_get_udf_spark_snapshots_statistics_per_call(self):
         # Spark batch UDFs serialize lazily, so _get_udf() must return a wrapper
