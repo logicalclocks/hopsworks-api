@@ -539,9 +539,10 @@ class _Opt:
 
     ``kind`` is ``str``, ``int``, ``flag`` (sent only when set), ``bool`` (an
     on/off pair, sent only when either is given), ``args`` (repeatable
-    ``key=value``, sent as the connector's argument list), ``file`` (a local
-    file whose text is sent, so a key never has to be pasted) or ``path`` (a
-    local file the spec's ``prepare`` handles, not sent as a field).
+    ``key=value``, sent as the connector's argument list), ``list`` (a
+    comma-separated value, sent as a list of its trimmed, non-empty items),
+    ``file`` (a local file whose text is sent, so a key never has to be pasted)
+    or ``path`` (a local file the spec's ``prepare`` handles, not sent as a field).
     A ``secret`` option also reads ``HOPSWORKS_DS_<CONNECTOR>_<OPTION>`` and
     accepts ``-`` for stdin, so the value never has to be an argument.
     """
@@ -737,7 +738,7 @@ def _check_rest(v: dict[str, Any]) -> str | None:
 _CRM_NEEDS = {
     "HUBSPOT": ("--api-key",),
     "PIPEDRIVE": ("--api-key",),
-    "SALESFORCE": ("--api-key", "--user", "--password"),
+    "SALESFORCE": (),
     "FRESHDESK": ("--api-key", "--domain"),
     "FACEBOOK_ADS": ("--api-key", "--account-id"),
     "GOOGLE_ANALYTICS": ("--key-path", "--property-id"),
@@ -749,30 +750,85 @@ _CRM_NEEDS = {
         "--refresh-token",
     ),
     "SHOPIFY": ("--shop-url",),
+    "ZENDESK": ("--subdomain",),
+    "SERVICENOW": ("--instance",),
+    "STRIPE": ("--api-key",),
+    "SLACK": ("--api-key",),
+    "NOTION": ("--api-key",),
 }
 # Shopify takes a private app password, or an app's client ID and secret (a token is
 # minted at each run).
 _SHOPIFY_AUTH = ("--private-app-password", "--client-id", "--client-secret")
+# What each --auth-method needs; the first is the default the backend stores when
+# none is sent, and the flags of the type's other methods are refused.
+_CRM_AUTH_NEEDS = {
+    "SALESFORCE": {
+        "PASSWORD": ("--user", "--password", "--api-key"),
+        "OAUTH_CLIENT_CREDENTIALS": ("--domain", "--client-id", "--client-secret"),
+    },
+    "ZENDESK": {
+        "API_TOKEN": ("--email", "--api-key"),
+        "OAUTH_TOKEN": ("--api-key",),
+        "OAUTH_CLIENT_CREDENTIALS": ("--client-id", "--client-secret"),
+    },
+    "SERVICENOW": {
+        "BASIC": ("--user", "--password"),
+        "OAUTH_CLIENT_CREDENTIALS": ("--client-id", "--client-secret"),
+        "OAUTH_PASSWORD": ("--client-id", "--client-secret", "--user", "--password"),
+        "API_KEY": ("--api-key",),
+    },
+}
+# What an --auth-method may also take; the type's other methods refuse it.
+_CRM_AUTH_OPTIONAL = {"ZENDESK": {"OAUTH_CLIENT_CREDENTIALS": ("--scopes",)}}
+_CRM_OPTIONAL = {"SLACK": ("--channels",)}
 
 
-_CRM_FLAGS = frozenset(
-    f for flags in (*_CRM_NEEDS.values(), _SHOPIFY_AUTH) for f in flags
-)
+def _crm_allowed(crm: str) -> set[str]:
+    allowed = {*_CRM_NEEDS[crm], *_CRM_OPTIONAL.get(crm, ())}
+    if crm == "SHOPIFY":
+        allowed.update(_SHOPIFY_AUTH)
+    methods = _CRM_AUTH_NEEDS.get(crm, {})
+    if methods:
+        allowed.add("--auth-method")
+        allowed.update(f for flags in methods.values() for f in flags)
+        allowed.update(
+            f for flags in _CRM_AUTH_OPTIONAL.get(crm, {}).values() for f in flags
+        )
+    return allowed
+
+
+_CRM_FLAGS = frozenset(f for crm in _CRM_NEEDS for f in _crm_allowed(crm))
 
 
 def _check_crm(v: dict[str, Any]) -> str | None:
     crm = v["crm_type"]
-    allowed = set(_CRM_NEEDS[crm]) | (set(_SHOPIFY_AUTH) if crm == "SHOPIFY" else set())
     problem = _needs(v, f"--crm-type {crm}", *_CRM_NEEDS[crm]) or _refuses(
-        v, f"--crm-type {crm}", *sorted(_CRM_FLAGS - allowed)
+        v, f"--crm-type {crm}", *sorted(_CRM_FLAGS - _crm_allowed(crm))
     )
-    if problem or crm != "SHOPIFY":
+    if problem:
         return problem
-    if _given(v, "--client-id") or _given(v, "--client-secret"):
-        return _needs(v, "--client-id", "--client-id", "--client-secret") or _refuses(
-            v, "--client-id", "--private-app-password"
+    if crm == "SHOPIFY":
+        if _given(v, "--client-id") or _given(v, "--client-secret"):
+            return _needs(
+                v, "--client-id", "--client-id", "--client-secret"
+            ) or _refuses(v, "--client-id", "--private-app-password")
+        return _needs(v, f"--crm-type {crm}", "--private-app-password")
+    methods = _CRM_AUTH_NEEDS.get(crm)
+    if not methods:
+        return None
+    method = v.get("auth_method") or next(iter(methods))
+    if method not in methods:
+        return (
+            f"--crm-type {crm} does not take --auth-method {method}; "
+            f"pick one of {', '.join(methods)}."
         )
-    return _needs(v, f"--crm-type {crm}", "--private-app-password")
+    context = f"--crm-type {crm} --auth-method {method}"
+    optional = _CRM_AUTH_OPTIONAL.get(crm, {})
+    others = {f for flags in (*methods.values(), *optional.values()) for f in flags} - {
+        *methods[method],
+        *optional.get(method, ()),
+    }
+    return _needs(v, context, *methods[method]) or _refuses(v, context, *sorted(others))
 
 
 def _check_mongodb(v: dict[str, Any]) -> str | None:
@@ -1561,13 +1617,35 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--api-key",
                 "apiKey",
-                "API key or token. Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY.",
+                "API key or token: for SALESFORCE the security token, "
+                "for ZENDESK the API token or OAuth access token, "
+                "for STRIPE the secret key, for SLACK a bot or user token, "
+                "for NOTION the internal integration secret. "
+                "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
+                "for SALESFORCE and ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "and for SERVICENOW only with --auth-method API_KEY.",
                 secret=True,
             ),
-            _Opt("--user", "username", "User name, for SALESFORCE."),
-            _Opt("--password", "password", "Password, for SALESFORCE.", secret=True),
+            _Opt(
+                "--user",
+                "username",
+                "User name, for SALESFORCE with --auth-method PASSWORD, "
+                "and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
+            ),
+            _Opt(
+                "--password",
+                "password",
+                "Password, for SALESFORCE with --auth-method PASSWORD, "
+                "and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
+                secret=True,
+            ),
             _Opt("--account-id", "accountId", "Ad account id, for FACEBOOK_ADS."),
-            _Opt("--domain", "domain", "Account domain, for FRESHDESK."),
+            _Opt(
+                "--domain",
+                "domain",
+                "Account domain, for FRESHDESK. For SALESFORCE with --auth-method "
+                "OAUTH_CLIENT_CREDENTIALS, the org's My Domain, such as acme.my.salesforce.com.",
+            ),
             _Opt(
                 "--key-path",
                 "keyPath",
@@ -1603,13 +1681,67 @@ _SPECS: dict[str, _Spec] = {
                 "--client-id",
                 "clientId",
                 "App client ID, for SHOPIFY: each run mints a token valid 24 h from issuance. "
-                "The shop URL must then be https://<shop>.myshopify.com.",
+                "The shop URL must then be https://<shop>.myshopify.com. "
+                "Also for SALESFORCE (the connected app's consumer key) and ZENDESK "
+                "with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
             ),
             _Opt(
                 "--client-secret",
                 "clientSecret",
-                "App client secret, for SHOPIFY with --client-id.",
+                "App client secret, for SHOPIFY with --client-id, "
+                "SALESFORCE and ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
                 secret=True,
+            ),
+            _Opt(
+                "--subdomain",
+                "subdomain",
+                "Account subdomain, the <subdomain> of <subdomain>.zendesk.com, for ZENDESK.",
+            ),
+            _Opt(
+                "--email",
+                "email",
+                "Email of the agent to authenticate as, for ZENDESK with --auth-method API_TOKEN.",
+            ),
+            _Opt(
+                "--instance",
+                "instance",
+                "Instance name (dev12345), host, or https:// and the host without a path, for SERVICENOW.",
+            ),
+            _Opt(
+                "--auth-method",
+                "authMethod",
+                "How the source signs in. "
+                "SALESFORCE: PASSWORD (default, with --user, --password and --api-key) "
+                "or OAUTH_CLIENT_CREDENTIALS (--domain, --client-id, --client-secret; "
+                "each run mints a token valid for the connected app's session timeout). "
+                "ZENDESK: API_TOKEN (default, with --email and --api-key), "
+                "OAUTH_TOKEN (--api-key) or OAUTH_CLIENT_CREDENTIALS "
+                "(--client-id, --client-secret, optionally --scopes; "
+                "each run mints a token valid 24 h). "
+                "SERVICENOW: BASIC (default, with --user and --password), "
+                "OAUTH_CLIENT_CREDENTIALS (--client-id, --client-secret), "
+                "OAUTH_PASSWORD (all four) or API_KEY (--api-key).",
+                choices=tuple(
+                    dict.fromkeys(
+                        m for methods in _CRM_AUTH_NEEDS.values() for m in methods
+                    )
+                ),
+            ),
+            _Opt(
+                "--scopes",
+                "scopes",
+                "Space-separated read scopes the OAuth client allows, such as tickets:read users:read, "
+                "for ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS; read if left out.",
+            ),
+            _Opt(
+                "--channels",
+                "channels",
+                "Comma-separated channel names or IDs whose messages are read, for SLACK. "
+                "Left out, every public channel the token can read; "
+                "a bot token reads only the channels it was added to.",
+                kind="list",
             ),
         ),
         check=_check_crm,
@@ -2054,6 +2186,8 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
                 continue
             if opt.kind == "args":
                 value = _parse_arguments(opt.flag, value)
+            elif opt.kind == "list":
+                value = [item.strip() for item in value.split(",") if item.strip()]
             elif opt.kind == "file":
                 value = _file_text(value)
             _set_path(body, opt.json, value)
@@ -2797,7 +2931,21 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
         name: Connector name.
         database: Database name.
     """
+    from hsfs.storage_connector import CRMAndAnalyticsConnector
+
     ds = _data_source(ctx, name)
+    connector = ds.storage_connector
+    if isinstance(connector, CRMAndAnalyticsConnector) and connector._is_notion():
+        try:
+            databases = connector.notion_databases()
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(f"Could not list tables: {exc}") from exc
+        # The id is the table to ingest; the title only helps tell them apart.
+        output.print_table(
+            ["TABLE", "TITLE"],
+            [[d["id"], d["title"] or "(untitled)"] for d in databases],
+        )
+        return
     try:
         tables = ds.get_tables(database=database)
     except Exception as exc:  # noqa: BLE001

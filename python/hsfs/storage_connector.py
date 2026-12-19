@@ -1058,6 +1058,11 @@ class StorageConnector(ABC):
                     "Please provide a database name."
                 )
         if self.type == StorageConnector.CRM:
+            if isinstance(self, CRMAndAnalyticsConnector) and self._is_notion():
+                return [
+                    ds.DataSource(table=database["id"], storage_connector=self)
+                    for database in self._data_source_api._get_notion_databases(self)
+                ]
             data: DataSourceData = self._data_source_api._get_crm_resources(self)
             return [
                 ds.DataSource(table=resource, storage_connector=self)
@@ -5918,6 +5923,11 @@ class CRMSource(Enum):
     GOOGLE_ADS = "google_ads"
     GOOGLE_ANALYTICS = "google_analytics"
     SHOPIFY = "shopify"
+    ZENDESK = "zendesk"
+    SERVICENOW = "servicenow"
+    STRIPE = "stripe"
+    SLACK = "slack"
+    NOTION = "notion"
 
 
 class CRMAndAnalyticsConnector(StorageConnector):
@@ -5948,6 +5958,12 @@ class CRMAndAnalyticsConnector(StorageConnector):
         private_app_password: str | None = None,
         client_id: str | None = None,
         client_secret: str | None = None,
+        subdomain: str | None = None,
+        email: str | None = None,
+        instance: str | None = None,
+        auth_method: str | None = None,
+        channels: list[str] | None = None,
+        scopes: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -5969,6 +5985,12 @@ class CRMAndAnalyticsConnector(StorageConnector):
         self._private_app_password = private_app_password
         self._client_id = client_id
         self._client_secret = client_secret
+        self._subdomain = subdomain
+        self._email = email
+        self._instance = instance
+        self._auth_method = auth_method
+        self._channels = channels
+        self._scopes = scopes
 
     @property
     def api_key(self):
@@ -5988,6 +6010,10 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def domain(self):
+        """Account domain, for Freshdesk.
+
+        For Salesforce's `OAUTH_CLIENT_CREDENTIALS` auth method, the org's My Domain host, such as `acme.my.salesforce.com`.
+        """
         return self._domain
 
     @property
@@ -6040,13 +6066,89 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def client_id(self):
-        """App client ID, for Shopify's client-credentials grant."""
+        """App client ID, for Shopify's client-credentials grant and the OAuth auth methods of Salesforce, Zendesk and ServiceNow.
+
+        For Salesforce, the connected app's consumer key.
+        """
         return self._client_id
 
     @property
     def client_secret(self):
-        """App client secret, for Shopify's client-credentials grant."""
+        """App client secret, for Shopify's client-credentials grant and the OAuth auth methods of Salesforce, Zendesk and ServiceNow.
+
+        For Salesforce, the connected app's consumer secret.
+        """
         return self._client_secret
+
+    @property
+    def subdomain(self) -> str | None:
+        """Account subdomain, the `<subdomain>` of `<subdomain>.zendesk.com`, for Zendesk."""
+        return self._subdomain
+
+    @property
+    def email(self) -> str | None:
+        """Email of the agent to authenticate as, for Zendesk's `API_TOKEN` auth method."""
+        return self._email
+
+    @property
+    def instance(self) -> str | None:
+        """Instance name (`dev12345`), host, or `https://` and the host without a path, for ServiceNow."""
+        return self._instance
+
+    @property
+    def auth_method(self) -> str | None:
+        """How the source signs in, for Salesforce (`PASSWORD`, `OAUTH_CLIENT_CREDENTIALS`), Zendesk (`API_TOKEN`, `OAUTH_TOKEN`, `OAUTH_CLIENT_CREDENTIALS`) and ServiceNow (`BASIC`, `OAUTH_CLIENT_CREDENTIALS`, `OAUTH_PASSWORD`, `API_KEY`).
+
+        Left out on create, the backend stores the type's default, `PASSWORD`, `API_TOKEN` or `BASIC`.
+        With Zendesk's `OAUTH_CLIENT_CREDENTIALS`, each run mints a token valid 24 hours from the client ID and secret.
+        With Salesforce's `OAUTH_CLIENT_CREDENTIALS`, each run mints a token at the My Domain in `domain`, valid for the connected app's session timeout.
+        """
+        return self._auth_method
+
+    @property
+    def channels(self) -> list[str] | None:
+        """Channel names or IDs whose messages are read, for Slack; none or empty reads every public channel the token can read.
+
+        The `channels` and `users` resources list every channel and user the token can see, whatever this selects.
+        """
+        return self._channels
+
+    def _is_notion(self) -> bool:
+        crm_type = getattr(self._crm_type, "value", self._crm_type)
+        return isinstance(crm_type, str) and crm_type.upper() == "NOTION"
+
+    @public
+    def notion_databases(self) -> list[dict[str, str]]:
+        """List the databases shared with a Notion data source's integration.
+
+        A Notion data source ingests a database by its id; `get_tables()` lists the same databases by id only.
+
+        Example:
+            ```python
+            notion = fs.get_storage_connector("notion")
+
+            for database in notion.notion_databases():
+                print(database["id"], database["title"])
+            ```
+
+        Returns:
+            One dict per database, with its `id` and its `title`, which is empty for an untitled database, sorted by title.
+
+        Raises:
+            ValueError: If the data source is not a Notion one.
+            hopsworks.client.exceptions.RestAPIError: If Notion refuses the integration secret or cannot be reached.
+        """
+        if not self._is_notion():
+            raise ValueError("Only a Notion data source lists Notion databases.")
+        return self._data_source_api._get_notion_databases(self)
+
+    @property
+    def scopes(self) -> str | None:
+        """Space-separated read scopes a Zendesk OAuth client credentials token is minted with, such as `tickets:read users:read`.
+
+        Left out, the backend asks for `read`; the OAuth client must allow the scopes asked for.
+        """
+        return self._scopes
 
     def to_dict(self) -> dict[str, Any]:
         crm_type = (
@@ -6074,6 +6176,12 @@ class CRMAndAnalyticsConnector(StorageConnector):
                 "privateAppPassword": self._private_app_password,
                 "clientId": self._client_id,
                 "clientSecret": self._client_secret,
+                "subdomain": self._subdomain,
+                "email": self._email,
+                "instance": self._instance,
+                "authMethod": self._auth_method,
+                "channels": self._channels,
+                "scopes": self._scopes,
             }
         )
         return payload
