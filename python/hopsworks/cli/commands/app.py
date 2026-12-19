@@ -103,6 +103,7 @@ def app_info(ctx: click.Context, name: str) -> None:
         ["Routing", _routing_text(a)],
         ["Readiness", getattr(a, "readiness_probe_path", None) or "Default"],
         ["Database access", "Yes" if getattr(a, "db_access", True) else "No"],
+        ["Agent traces", "Kept" if getattr(a, "agent_tracing", False) else "Off"],
         ["Scale to zero when idle", _idle_text(a)],
         ["Monitoring", _monitoring_state_text(a)],
         ["Monitoring routes", _monitoring_routes_text(a)],
@@ -264,6 +265,15 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     ),
 )
 @click.option(
+    "--agent-tracing/--no-agent-tracing",
+    default=None,
+    help=(
+        "Keep the spans the app's agent exports with OpenTelemetry in the project's agent "
+        "trace feature groups, through the collector agent deployments get. Unset: on for a "
+        "python-agent-pipeline environment, off for others."
+    ),
+)
+@click.option(
     "--idle-scale-to-zero/--no-idle-scale-to-zero",
     default=None,
     help=(
@@ -335,6 +345,7 @@ def app_create(
     app_base_path: str | None,
     readiness_probe_path: str | None,
     db_access: bool,
+    agent_tracing: bool | None,
     idle_scale_to_zero: bool | None,
     idle_cooldown_seconds: int | None,
     cold_start_timeout_seconds: int | None,
@@ -367,6 +378,7 @@ def app_create(
         readiness_probe_path: Optional readiness probe path override.
         db_access: Whether the app gets the project's online feature store
             database (MYSQL_*). Trino access (TRINO_*) does not depend on it.
+        agent_tracing: Whether the app's agent spans are kept; None leaves it to the environment.
         idle_scale_to_zero: Scale the app to zero when idle and wake it on the next request;
             None leaves the choice to the cluster (on wherever it has KEDA).
         idle_cooldown_seconds: Quiet seconds before an idle app scales to zero.
@@ -446,6 +458,8 @@ def app_create(
         create_kwargs["readiness_probe_path"] = readiness_probe_path
     if not db_access:
         create_kwargs["db_access"] = False
+    if agent_tracing is not None:
+        create_kwargs["agent_tracing"] = agent_tracing
     has_idle_timeouts = (
         idle_cooldown_seconds is not None or cold_start_timeout_seconds is not None
     )
@@ -716,6 +730,7 @@ def _app_to_dict(a: Any) -> dict[str, Any]:
         "proxy_path_mode": getattr(a, "proxy_path_mode", None),
         "readiness_probe_path": getattr(a, "readiness_probe_path", None),
         "db_access": bool(getattr(a, "db_access", True)),
+        "agent_tracing": bool(getattr(a, "agent_tracing", False)),
         "idle_scale_to_zero": bool(getattr(a, "idle_scale_to_zero", False)),
         "idle_cooldown_seconds": getattr(a, "idle_cooldown_seconds", None),
         "cold_start_timeout_seconds": getattr(a, "cold_start_timeout_seconds", None),

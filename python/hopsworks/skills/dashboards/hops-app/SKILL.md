@@ -67,6 +67,19 @@ The app follows the project default model unless it is created with another,
 `--llm <source>:<id>` (SDK: `create_app(llm={"source", "id"})`), a model listed by
 `project.get_model_serving().get_llm_models()`.
 
+An app with an agent in it gets that agent's traces kept, as an agent deployment does,
+when it runs on `python-agent-pipeline`: the platform runs the `hops-otlp` collector beside
+it and sets `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, and the app's spans land in the project's
+agent trace feature groups, shown on the app's page. The app opens them with
+`hopsworks_agents.protocol.tracing.setup_tracing("custom")` and its own spans, or with the
+framework's name for an instrumented one. `--no-agent-tracing` (SDK `agent_tracing=False`)
+turns it off; `--agent-tracing` turns it on for another environment that has the
+OpenTelemetry SDK.
+
+A dashboard of KPIs, charts, filters and tables, with an Ask box over its panels, is
+not written from this skeleton: **hops-dashboard** has a tested runtime that serves one
+from a few Markdown, YAML and SQL files.
+
 ## Ask the user (only when state is ambiguous)
 
 - Does the app need **custom libraries** not in `python-app-pipeline`? If so, clone the env and install `app-requirements.txt` (see **Custom libraries**).

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard</title>
+  <script>
+    // Relative URLs resolve against the proxy mount only with a trailing slash.
+    if (!location.pathname.endsWith("/")) location.replace(location.pathname + "/" + location.search + location.hash);
+    // The Hopsworks UI's dark mode, before the first paint; app.js settles the mode theme.yaml asks for.
+    try {
+      const system = JSON.parse(localStorage.getItem("chakra-ui-color-mode-system")) === true;
+      const dark = system ? matchMedia("(prefers-color-scheme: dark)").matches : JSON.parse(localStorage.getItem("chakra-ui-color-mode")) === "dark";
+      if (dark) document.documentElement.dataset.mode = "dark";
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="static/app.css">
+  <script type="module" src="static/app.js"></script>
+</head>
+<body>
+  <div id="root"><div class="card"><div class="loading"></div><div class="loading"></div></div></div>
+</body>
+</html>

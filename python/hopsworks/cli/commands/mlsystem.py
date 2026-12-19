@@ -1223,7 +1223,7 @@ def system_status(
     output.success(
         f"{facts['overall']}: {c['failed_runs']} of {c['runs']} job runs failed in {hours} h, "
         f"{c['broken_jobs']} jobs missing or unreadable, "
-        f"{c['unhealthy_services']} of {c['services']} deployments and apps unhealthy; report in {target}"
+        f"{c['unhealthy_services']} of {c['services']} deployments, apps and dashboards unhealthy; report in {target}"
     )
 
 
