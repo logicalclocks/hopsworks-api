@@ -10,6 +10,8 @@ The cluster refuses a definition that breaks a rule below, and `hops factory val
 | `name` | yes | `[a-z][a-z0-9-]*`, at most 63; not a built-in's name (`ml-batch`, `ml-realtime`, `ml-streaming`, `ml-agent`, `ml-finetune`, `ml-rag`, `analytics-bronze`, `analytics-silver`, `analytics-gold`, `analytics-pipeline`, `analytics-ingestion`, `analytics-semantic`, `ontology`, `custom-factory`) |
 | `title` | yes | text, at most 255 |
 | `description` | no | text |
+| `tags` | no | the tools the system uses, which the Factory page filters its cards by: at most 8 labels of at most 32 characters |
+| `languages` | no | the programming languages it is written in, filtered apart from the tools: the same limits |
 | `chat` | no | text: what the requirements chat beside the form asks about and suggests, in prose; it is added to the chat's instructions and takes precedence over them |
 | `requires` | no | what the factory needs of the project, a list of `platform_intelligence`: where the project cannot use Platform Intelligence for the member, as `GET /project/{id}/platformIntelligence` answers (for example, the project has no default LLM), the Factory greys the factory out with the reason and Hopsworks refuses to register a new system of it (error code `150132`); a clone keeps it |
 | `form.sections` | yes | a non-empty list |
@@ -83,8 +85,8 @@ Editing a factory saves a new version; a system keeps the version it was built w
 
 ## Presets
 
-`presets: [{id, label, description, answers, fixed}]`: `answers` are starting answers by field id, `fixed` answers sent as they are and never shown (the built-in ML factories' examples set `example` there).
-The Factory lists them under the factory's New button; `hops factory run <name> --preset <id>` starts from one.
+`presets: [{id, label, description, tags, languages, answers, fixed}]`: `answers` are starting answers by field id, `fixed` answers sent as they are and never shown (the built-in ML factories' examples set `example` there).
+The Factory lists each as a blueprint card, with its own `tags` and `languages` or else the factory's; `hops factory run <name> --preset <id>` starts from one.
 
 ## Changes
 
