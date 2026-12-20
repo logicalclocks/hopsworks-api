@@ -15,6 +15,8 @@
 #
 import decimal
 import json
+import threading
+import time
 from datetime import datetime
 
 import pytest
@@ -365,6 +367,36 @@ class TestOverlaidRestReads:
         ]
         assert reads[0]["projection"] is None
         assert reads[0]["timeout"] == 2.5
+
+    @pytest.mark.parametrize("entries", [1, 2])
+    def test_the_timeout_bounds_the_overlay_fetches_too(self, entries):
+        server, _ = self._server()
+        release = threading.Event()
+
+        def slow_fetch(*_args):
+            release.wait(5)
+            return []
+
+        server._run_overlay_fetch = slow_fetch
+        # no grouped statements: every entry goes through the per-entry wave
+        server._ronsql_batch_statements = []
+        started = time.monotonic()
+        try:
+            with pytest.raises(TimeoutError):
+                if entries == 1:
+                    server._read_rest_vector({"user_id": 7}, False, (0,), object(), 0.2)
+                else:
+                    server._read_rest_vectors(
+                        [{"user_id": 7}, {"user_id": 8}],
+                        False,
+                        (0,),
+                        object(),
+                        True,
+                        0.2,
+                    )
+            assert time.monotonic() - started < 2
+        finally:
+            release.set()
 
 
 class _Key:
@@ -1533,6 +1565,37 @@ class TestBatchAggregateGrouping:
         server._overlay_batch_aggregates(results, [{"user_id": requested}])
 
         assert results == [{"amount_sum": 10.0}]
+
+    @pytest.mark.parametrize(
+        ("requested", "returned"),
+        [
+            ([7, "7"], 7),
+            ([7, "7"], "7"),
+            ([datetime(2026, 1, 1), "2026-01-01 00:00:00"], "2026-01-01 00:00:00"),
+        ],
+    )
+    def test_one_entity_spelled_two_ways_in_a_batch_fills_both_entries(
+        self, monkeypatch, requested, returned
+    ):
+        rows = [{"user_id": returned, "amount_sum": 10.0}]
+        server, _ = self.make_grouping_server(monkeypatch, rows)
+        server._features = [_Feature("user_id", None)]
+        results = [{}, {}]
+
+        server._overlay_batch_aggregates(
+            results, [{"user_id": value} for value in requested]
+        )
+
+        assert results == [{"amount_sum": 10.0}, {"amount_sum": 10.0}]
+
+    def test_the_in_list_byte_cap_counts_utf8_bytes(self):
+        ascii_keys = [f"'{'a' * 400}{i}'" for i in range(65)]
+        wide_keys = [f"'{'界' * 400}{i}'" for i in range(65)]
+
+        for keys in (ascii_keys, wide_keys):
+            for chunk in VectorServer._chunk_ronsql_literals(keys):
+                size = sum(len(literal.encode("utf-8")) + 2 for literal in chunk)
+                assert size <= VectorServer._RONSQL_IN_MAX_BYTES
 
     def test_an_empty_window_counts_zero_over_a_null_base_value(self, monkeypatch):
         # with allow_missing the point read returns the aggregate's name with None

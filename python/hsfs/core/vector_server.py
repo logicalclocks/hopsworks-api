@@ -24,6 +24,7 @@ import itertools
 import logging
 import numbers
 import threading
+import time
 import warnings
 import weakref
 from base64 import b64decode
@@ -160,6 +161,21 @@ async def _bounded(awaitable, timeout: float | None):
     except asyncio.TimeoutError:
         # Before Python 3.11 asyncio's TimeoutError is not the builtin one.
         raise TimeoutError(f"Online feature read took longer than {timeout}s") from None
+
+
+def _deadline(timeout: float | None) -> float | None:
+    """The monotonic time by which a read given `timeout` seconds must finish."""
+    return None if timeout is None else time.monotonic() + timeout
+
+
+def _time_left(deadline: float | None) -> float | None:
+    """Seconds left before `deadline`, raising `TimeoutError` once it has passed."""
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Online feature read took longer than its timeout")
+    return left
 
 
 def _close_sql_client_off_thread(
@@ -676,8 +692,9 @@ class VectorServer:
         Their fetches are submitted before the point read so they run concurrently with it.
         They are not in the response row, so such a view is never read by position.
 
-        `timeout` bounds the point read, not the overlay fetches.
+        `timeout` is a deadline for the point read and the overlay fetches together.
         """
+        deadline = _deadline(timeout)
         self._raise_if_collect_metadata_known_unservable()
         overlaid = self._serves_ronsql_overlay()
         if overlaid:
@@ -713,7 +730,9 @@ class VectorServer:
         self._collect_base_read_proven = True
         if defer_overlays:
             overlay_pairs = self._begin_ronsql_overlay(rondb_entry)
-        return self._finish_ronsql_overlay(vector, rondb_entry, overlay_pairs)
+        return self._finish_ronsql_overlay(
+            vector, rondb_entry, overlay_pairs, deadline=deadline
+        )
 
     def _get_feature_vector(
         self, *args: Any, timeout: float | None = None, **kwargs: Any
@@ -960,6 +979,7 @@ class VectorServer:
 
         The grouped RonSQL wave is submitted before the base read so the two overlap (review SQL-PERF-4); the base read runs on this thread, never on the RonSQL pool.
         """
+        deadline = _deadline(timeout)
         self._raise_if_collect_metadata_known_unservable()
         overlaid = self._serves_ronsql_overlay()
         if overlaid:
@@ -993,7 +1013,7 @@ class VectorServer:
         if overlay_begun is None:
             return vectors
         return self._finish_overlay_ronsql_collect_batch(
-            overlay_begun, vectors, rondb_entries
+            overlay_begun, vectors, rondb_entries, deadline=deadline
         )
 
     def _get_feature_vectors(
@@ -2122,6 +2142,7 @@ class VectorServer:
         serving_vector: dict[str, Any],
         entry: dict[str, Any],
         skip: frozenset[tuple[int, str | None]] = frozenset(),
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Overlay the collect feature group's features with folded rows fetched via RonSQL.
 
@@ -2145,12 +2166,17 @@ class VectorServer:
         Parameters:
             serving_vector: The feature-name-to-value dict from the point read.
             entry: Entity-key values used to look up the collect rows.
+            skip: The (feature group id, prefix) pairs already served, which are not fetched again.
+            deadline: The monotonic time by which the fetches must finish, or None for no deadline.
 
         Returns:
             The serving vector with the collect feature filled in.
         """
         return self._finish_ronsql_overlay(
-            serving_vector, entry, self._begin_ronsql_overlay(entry, skip=skip)
+            serving_vector,
+            entry,
+            self._begin_ronsql_overlay(entry, skip=skip),
+            deadline=deadline,
         )
 
     def _overlay_specs(
@@ -2217,12 +2243,22 @@ class VectorServer:
         serving_vector: dict[str, Any],
         entry: dict[str, Any],
         pairs: list[tuple[tuple, concurrent.futures.Future]],
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         """Await the submitted overlay fetches and apply them in spec order."""
         if not pairs:
             return serving_vector
         try:
-            outcomes = [(spec, future.result()) for spec, future in pairs]
+            outcomes = [
+                (spec, future.result(timeout=_time_left(deadline)))
+                for spec, future in pairs
+            ]
+        except concurrent.futures.TimeoutError:
+            # Before Python 3.11 the futures' TimeoutError is not the builtin one.
+            self._cancel_ronsql_overlay(pairs)
+            raise TimeoutError(
+                "Online feature read took longer than its timeout"
+            ) from None
         except BaseException:
             self._cancel_ronsql_overlay(pairs)
             raise
@@ -2883,14 +2919,15 @@ class VectorServer:
         begun: dict[str, Any],
         results: list[dict[str, Any]],
         entries: list[dict[str, Any]],
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         """Await the grouped wave, then run the per-entry wave for what it missed."""
         if begun["inline"]:
             return [
-                self._overlay_ronsql_collect(result, entry)
+                self._overlay_ronsql_collect(result, entry, deadline=deadline)
                 for result, entry in zip(results, entries, strict=True)
             ]
-        raw = begun["finish"]() if begun["finish"] is not None else []
+        raw = begun["finish"](deadline) if begun["finish"] is not None else []
         covered = self._apply_batch_aggregate_results(
             begun["contexts"], begun["tasks"], raw, results, entries
         )
@@ -2906,6 +2943,7 @@ class VectorServer:
         raw = self._run_ronsql_tasks(
             lambda task: self._run_overlay_fetch(task[1], entries[task[0]], now),
             tasks,
+            deadline=deadline,
         )
         outcomes_by_entry: dict[int, list] = {}
         for (idx, spec), rows in zip(tasks, raw, strict=True):
@@ -2954,6 +2992,9 @@ class VectorServer:
             indices_by_key: dict[Any, list[int]] = {}
             # for a key of unknown type, which a row can spell differently
             indices_by_literal: dict[str, list[int]] = {}
+            # also for a key of unknown type: the entries keyed by their text, so a row
+            # returned as "7" finds an entry that asked for 7, and the other way round
+            indices_by_text: dict[str, list[int]] = {}
             for idx, entry in enumerate(entries):
                 value = self._entry_value(entry, key_name, statement)
                 if value is None:
@@ -2965,6 +3006,8 @@ class VectorServer:
                     literal = self._ronsql_literal(value, feature_type)
                     indices_by_literal[literal] = indices
                 indices.append(idx)
+                if not feature_type:
+                    indices_by_text.setdefault(str(value), []).append(idx)
             snowflake = bool(getattr(statement, "snowflake_template", None))
             context = {
                 "statement": statement,
@@ -2974,6 +3017,7 @@ class VectorServer:
                 "feature_type": feature_type,
                 "indices_by_key": indices_by_key,
                 "indices_by_literal": indices_by_literal,
+                "indices_by_text": indices_by_text,
                 "rows": [],
                 "refused": False,
             }
@@ -3039,16 +3083,24 @@ class VectorServer:
             row_hits: set[int] = set()
             for row in context["rows"]:
                 row_value = row.get(key_name)
-                indices = indices_by_key.get(
-                    self._entity_key(row_value, context["feature_type"])
-                )
-                if indices is None:
-                    indices = indices_by_key.get(str(row_value))
-                if indices is None and row_value is not None:
-                    indices = context["indices_by_literal"].get(
-                        self._ronsql_literal(row_value), []
+                # A key of unknown type can be spelled several ways in one batch (7 and
+                # "7", a datetime and its string): the row belongs to every entry whose
+                # spelling it matches, not only the first lookup that hits.
+                indices = set(
+                    indices_by_key.get(
+                        self._entity_key(row_value, context["feature_type"])
                     )
-                for idx in indices or []:
+                    or []
+                )
+                indices.update(indices_by_key.get(str(row_value)) or [])
+                indices.update(context["indices_by_text"].get(str(row_value), []))
+                if row_value is not None:
+                    indices.update(
+                        context["indices_by_literal"].get(
+                            self._ronsql_literal(row_value), []
+                        )
+                    )
+                for idx in sorted(indices):
                     row_hits.add(idx)
                     results[idx].update(
                         {
@@ -3117,15 +3169,17 @@ class VectorServer:
         current: list[str] = []
         size = 0
         for literal in literals:
+            # the statement travels as UTF-8, so a non-ASCII key costs several bytes a character
+            literal_bytes = len(literal.encode("utf-8"))
             if current and (
                 len(current) >= cls._RONSQL_IN_CHUNK
-                or size + len(literal) > cls._RONSQL_IN_MAX_BYTES
+                or size + literal_bytes > cls._RONSQL_IN_MAX_BYTES
             ):
                 chunks.append(current)
                 current = []
                 size = 0
             current.append(literal)
-            size += len(literal) + 2
+            size += literal_bytes + 2
         if current:
             chunks.append(current)
         return chunks
@@ -3757,17 +3811,21 @@ class VectorServer:
             ):
                 cls._RONSQL_EXPLAIN_PROCESS_CACHE.popitem(last=False)
 
-    def _run_ronsql_tasks(self, fn: Callable, items: list) -> list:
+    def _run_ronsql_tasks(
+        self, fn: Callable, items: list, deadline: float | None = None
+    ) -> list:
         """Run `fn` over items on the shared pool, preserving item order.
 
         This caller has nothing to overlap, so a single item runs inline: no thread
         hop and no admission slot. Otherwise the wave is begun and finished at once.
+        With a deadline even a single item goes to the pool, since only a wait on the
+        pool can stop at the deadline.
         """
-        if len(items) <= 1:
+        if len(items) <= 1 and deadline is None:
             return [fn(item) for item in items]
-        return self._start_ronsql_tasks(fn, items)()
+        return self._start_ronsql_tasks(fn, items)(deadline)
 
-    def _ronsql_admit(self, blocking: bool) -> bool:
+    def _ronsql_admit(self, blocking: bool, timeout: float | None = None) -> bool:
         """Take a process-wide slot for one queued-or-running RonSQL call.
 
         The per-request window bounds one request; this bounds the process (review
@@ -3775,8 +3833,11 @@ class VectorServer:
         `Q * _RONSQL_MAX_OUTSTANDING` calls behind the workers. Slots are released by
         the worker, never by the finisher, so a caller that never finishes cannot
         deadlock the pool.
+        A blocking wait gives up after `timeout` seconds when one is given.
         """
-        return self._RONSQL_INFLIGHT_SLOTS.acquire(blocking=blocking)
+        if not blocking:
+            return self._RONSQL_INFLIGHT_SLOTS.acquire(blocking=False)
+        return self._RONSQL_INFLIGHT_SLOTS.acquire(timeout=timeout)
 
     @classmethod
     def _ronsql_run_admitted(cls, fn: Callable, item: Any) -> Any:
@@ -3785,7 +3846,9 @@ class VectorServer:
         finally:
             cls._RONSQL_INFLIGHT_SLOTS.release()
 
-    def _start_ronsql_tasks(self, fn: Callable, items: list) -> Callable[[], list]:
+    def _start_ronsql_tasks(
+        self, fn: Callable, items: list
+    ) -> Callable[[float | None], list]:
         """Begin a bounded task wave; returns a finisher yielding ordered results.
 
         Items are submitted immediately WITHOUT awaiting any result, so the caller can
@@ -3799,19 +3862,22 @@ class VectorServer:
         have finished. Results still land in item order, and the raised error is the
         one belonging to the lowest failing item index so failures stay deterministic;
         submission stops as soon as any failure is observed.
+
+        The finisher takes an optional deadline and raises `TimeoutError` when it passes.
+        Calls already submitted then finish on the pool, which releases their slots.
         """
         if not items:
-            return list
+            return lambda deadline=None: []
         pool = self._ronsql_pool()
         inflight: dict[concurrent.futures.Future, int] = {}
         next_index = 0
 
-        def submit_while_possible(blocking: bool) -> None:
+        def submit_while_possible(blocking: bool, timeout: float | None = None) -> None:
             nonlocal next_index
             while (
                 next_index < len(items)
                 and len(inflight) < self._RONSQL_MAX_OUTSTANDING
-                and self._ronsql_admit(blocking)
+                and self._ronsql_admit(blocking, timeout)
             ):
                 try:
                     future = pool.submit(
@@ -3828,19 +3894,23 @@ class VectorServer:
         # finisher, where blocking is the intended backpressure.
         submit_while_possible(blocking=False)
 
-        def finish() -> list:
+        def finish(deadline: float | None = None) -> list:
             results: list = [None] * len(items)
             failure: tuple[int, BaseException] | None = None
             # The loop must keep driving while items remain UNSUBMITTED, not only
             # while futures are in flight: under process-wide contention the
             # non-blocking begin can admit zero items, and a finisher that only
             # drained inflight would return a list of Nones without error.
+            # _time_left raises once the deadline has passed, at the top of the
+            # iteration after a wait or an admission that ran out of time.
             while inflight or (failure is None and next_index < len(items)):
                 if not inflight:
-                    submit_while_possible(blocking=True)
+                    submit_while_possible(blocking=True, timeout=_time_left(deadline))
                     continue
                 done, _ = concurrent.futures.wait(
-                    inflight, return_when=concurrent.futures.FIRST_COMPLETED
+                    inflight,
+                    timeout=_time_left(deadline),
+                    return_when=concurrent.futures.FIRST_COMPLETED,
                 )
                 for future in done:
                     index = inflight.pop(future)
@@ -3849,8 +3919,8 @@ class VectorServer:
                     except BaseException as error:  # noqa: BLE001 - reraised below
                         if failure is None or index < failure[0]:
                             failure = (index, error)
-                if failure is None:
-                    submit_while_possible(blocking=True)
+                if failure is None and done:
+                    submit_while_possible(blocking=True, timeout=_time_left(deadline))
             if failure is not None:
                 raise failure[1]
             return results

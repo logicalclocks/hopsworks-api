@@ -134,15 +134,29 @@ class ServingPreparedStatement:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "featureGroupId": self._feature_group_id,
             "preparedStatementIndex": self._prepared_statement_index,
             "preparedStatementParameters": self._prepared_statement_parameters,
             "queryOnline": self._query_online,
+            "queryOnlineScan": self._query_online_scan,
+            "prefix": self._prefix,
+            "collectN": self._collect_n,
+            "collectFeatureName": self._collect_feature_name,
+            "collectOrderBy": self._collect_order_by,
+            "collectAscending": self._collect_ascending,
+            "collectFilterApplied": self._collect_filter_applied,
+            "collectSourceFeatures": self._collect_source_features,
+            "collectFilters": self._collect_filters,
+            "snowflakeTemplate": self._snowflake_template,
+            "snowflakeTemplates": self._snowflake_templates,
+            "queryRonsql": self._query_ronsql,
+            "ronsqlDatabase": self._ronsql_database,
+            "aggregateWindow": self._aggregate_window,
+            "aggregateFeatureNames": self._aggregate_feature_names,
         }
 
     def __repr__(self) -> str:
         repr_dict = humps.decamelize(self.to_dict())
-        repr_dict["feature_group_id"] = self._feature_group_id
-        repr_dict["prefix"] = self._prefix
         repr_dict["prepared_statement_parameters"] = [
             pstm_param.__repr__() for pstm_param in self._prepared_statement_parameters
         ]

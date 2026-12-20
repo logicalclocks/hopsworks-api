@@ -1392,6 +1392,15 @@ class TestQueryPushdownNameNormalization:
             "*": ["count"],
         }
 
+    def test_aggregate_keys_spelled_two_ways_keep_every_function(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+
+        q = TestQuery.fg1.select_all().aggregate(
+            {"a,b": ["greatest"], "a, b": ["least", "GREATEST"]}
+        )
+
+        assert q._aggregate == {"a,b": ["greatest", "least"]}
+
     def test_collect_ascending_null_on_wire_deserializes_false(self, mocker):
         mocker.patch("hsfs.engine._get_type", return_value="python")
 

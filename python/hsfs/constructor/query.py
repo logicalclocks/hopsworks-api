@@ -1123,6 +1123,7 @@ class Query:
                     f"got {window}"
                 )
             window = int(window)
+
         def normalize_key(name: str) -> str:
             # feature names are lower-cased in the feature store; normalize each
             # (comma-separated) part like Feature does so the backend lookup matches
@@ -1133,10 +1134,15 @@ class Query:
                 for part in name.split(",")
             )
 
-        self._aggregate = {
-            normalize_key(name): [fn.lower() for fn in fns]
-            for name, fns in aggregations.items()
-        }
+        # keys that differ only in spelling ("a,b" and "a, b") name the same features,
+        # so their functions merge instead of the later key replacing the earlier one
+        merged: dict[str, list[str]] = {}
+        for name, fns in aggregations.items():
+            functions = merged.setdefault(normalize_key(name), [])
+            for fn in fns:
+                if fn.lower() not in functions:
+                    functions.append(fn.lower())
+        self._aggregate = merged
         self._aggregate_window = window
         return self
 
