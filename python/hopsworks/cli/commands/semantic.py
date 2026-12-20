@@ -364,8 +364,8 @@ def transfer_ownership_cmd(
 ) -> None:
     """Hand a semantic project over to another Data Owner, as whom its export jobs then run.
 
-    You must be a Data Owner whose project role allows Semantic layer: Create & edit;
-    the new owner must be a Data Owner whose role allows Semantic layer: Run exports.
+    You and the new owner must both be Data Owners whose project role allows
+    Semantic layer: Run exports.
 
     Args:
         ctx: Click context.
