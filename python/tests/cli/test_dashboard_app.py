@@ -42,6 +42,13 @@ def _load(path: Path, name: str):
     return module
 
 
+def _agent_service():
+    pytest.importorskip("fastapi")
+    from dashboard_runtime import agent_service
+
+    return agent_service
+
+
 generate = _load(BLUEPRINT / "generate.py", "dashboard_blueprint_generate")
 END = dt.date(2026, 12, 1)
 TODAY = dt.date(2026, 11, 30)
@@ -785,15 +792,13 @@ def test_a_turns_reads_share_one_budget(dashboard, runner, page, monkeypatch):
     ],
 )
 def test_reasoning_effort_follows_the_resolved_model(model, expected):
-    from dashboard_runtime import agent_service
-
-    assert agent_service._reasoning(model) == expected
+    assert _agent_service()._reasoning(model) == expected
 
 
 def test_a_model_that_refuses_a_required_tool_call_decides_itself():
     openai = pytest.importorskip("openai")
     httpx = pytest.importorskip("httpx")
-    from dashboard_runtime import agent_service
+    agent_service = _agent_service()
 
     sent = []
 
@@ -839,12 +844,10 @@ class FakeGateway:
 
 
 def _gateway_answering(create):
-    from dashboard_runtime import agent_service
-
     client = types.SimpleNamespace(
         chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
     )
-    gateway = agent_service.Gateway(lambda: None)
+    gateway = _agent_service().Gateway(lambda: None)
     gateway.lookup = lambda: (client, "default", "gpt-5.1", None)
     return gateway
 
@@ -852,7 +855,7 @@ def _gateway_answering(create):
 def test_a_models_error_text_stays_out_of_the_log(caplog):
     openai = pytest.importorskip("openai")
     httpx = pytest.importorskip("httpx")
-    from fastapi import HTTPException
+    HTTPException = pytest.importorskip("fastapi").HTTPException
 
     def create(**options):
         response = httpx.Response(
@@ -976,7 +979,7 @@ def test_a_question_without_a_model_is_a_failed_turn(client_for, spans):
 
 
 def test_a_model_call_is_an_llm_span_with_its_tokens(spans):
-    from dashboard_runtime import agent_service, traces
+    from dashboard_runtime import traces
 
     def create(**options):
         message = types.SimpleNamespace(content="Fine.", tool_calls=None)
@@ -985,11 +988,7 @@ def test_a_model_call_is_an_llm_span_with_its_tokens(spans):
             choices=[types.SimpleNamespace(message=message)], usage=usage
         )
 
-    client = types.SimpleNamespace(
-        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
-    )
-    gateway = agent_service.Gateway(lambda: None)
-    gateway.lookup = lambda: (client, "default", "gpt-5.1", None)
+    gateway = _gateway_answering(create)
     with traces.turn("Sales", "Q", "sales-overview", [], {}, None) as turn:
         gateway.chat([{"role": "user", "content": "Q"}], None)
         traces.answered(turn, "Fine.", [])
