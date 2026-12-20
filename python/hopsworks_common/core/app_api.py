@@ -231,11 +231,11 @@ class AppApi:
                 A public-link visitor is signed with an empty username.
                 The app should refuse a request whose signature does not verify or whose time is more than a few minutes old.
                 An app created with `agent` is signed regardless.
+            overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
             agent_tracing: Keep the spans the app's agent exports with OpenTelemetry, as an agent deployment's are kept.
                 The app then runs with the `hops-otlp` collector beside it and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` pointing at it, and the collector writes the spans to the project's agent trace feature groups; the app's page shows them.
-                `None` leaves it to the environment: on for `python-agent-pipeline` and its clones, which have the OpenTelemetry SDK and [`setup_tracing`][hopsworks_agents.protocol.tracing.setup_tracing], off for the rest.
+                `None` leaves it to the environment: on for `python-agent-pipeline` and its clones, which have the OpenTelemetry SDK and `hopsworks_agents.protocol.tracing.setup_tracing`, off for the rest.
                 Nothing is traced on a cluster that traces no agents (`agent_deployment_otel_enabled`).
-            overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
 
         Returns:
             The created App object.
