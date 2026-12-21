@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import warnings
@@ -33,6 +34,46 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     import pandas as pd
     from hsfs import feature_group, feature_view, training_dataset
+
+# Hopsworks' error code for a request the caller's project role may not make.
+_PROJECT_ROLE_FORBIDDEN = 150068
+
+
+def _statistics_not_saved(training_dataset_version: int) -> str:
+    return (
+        f"The statistics of training dataset version {training_dataset_version} were not saved: "
+        "your project role does not allow saving them."
+    )
+
+
+def _fitted_statistics_not_saved(training_dataset_version: int) -> str:
+    return (
+        f"The data read from training dataset version {training_dataset_version} was transformed with "
+        "statistics fitted on this read, which were not saved: your project role does not allow saving them. "
+        "Serving and batch scoring with this version use the statistics stored for it."
+    )
+
+
+def _warn_role_may_not_save(message: str) -> None:
+    warnings.warn(message, util.StatisticsWarning, stacklevel=1)
+
+
+@contextlib.contextmanager
+def _warn_if_role_may_not_save(message: str):
+    """Warn with `message` instead of raising when the caller's project role may not save statistics.
+
+    Every other error is raised.
+    """
+    try:
+        yield
+    except exceptions.RestAPIError as e:
+        status = getattr(e.response, "status_code", None)
+        if not (
+            status == exceptions.RestAPIError.STATUS_CODE_FORBIDDEN
+            and getattr(e, "error_code", None) == _PROJECT_ROLE_FORBIDDEN
+        ):
+            raise
+        _warn_role_may_not_save(message)
 
 
 class StatisticsEngine:
@@ -75,7 +116,7 @@ class StatisticsEngine:
         ):
             # If the feature dataframe is None, then trigger a read on the metadata instance
             # We do it here to avoid making a useless request when using the Python engine
-            # and calling compute_and_save_statistics
+            # and calling _compute_and_save_statistics
             if feature_dataframe is None:
                 if feature_group_commit_id is not None:
                     feature_dataframe = (
@@ -106,7 +147,9 @@ class StatisticsEngine:
                 return self._save_statistics(stats, metadata_instance, feature_view_obj)
         else:
             # Python engine
-            return engine._get_instance()._profile_by_spark(metadata_instance)
+            return engine._get_instance()._profile_by_spark(
+                metadata_instance, end_commit_time=feature_group_commit_id
+            )
         return None
 
     def _compute_and_save_monitoring_statistics(
@@ -127,6 +170,7 @@ class StatisticsEngine:
         correlations: bool = False,
         kll: bool = False,
         histogram_bins: int | None = None,
+        mergeable_state: bool = False,
     ) -> statistics.Statistics:
         """Compute statistics for one or more features and send the result to Hopsworks.
 
@@ -148,6 +192,8 @@ class StatisticsEngine:
             correlations: Whether to compute feature correlations.
             kll: Whether to compute KLL sketches.
             histogram_bins: Number of bins to use for histograms.
+            mergeable_state: Also emit the state a later profile is merged into this one with.
+                Incremental statistics use it.
 
         Returns:
             Statistics metadata containing a list of single feature descriptive statistics.
@@ -215,14 +261,16 @@ class StatisticsEngine:
                     event_time=event_time,
                 )
 
-            stats_str = self._profile_statistics(
+            # Emptiness was checked above; _profile_statistics would probe it again.
+            stats_str = engine._get_instance()._profile(
                 feature_dataframe,
                 feature_names,
                 correlations,
                 histograms,
                 exact_uniqueness,
-                kll=kll,
-                histogram_bins=histogram_bins,
+                kll,
+                histogram_bins,
+                mergeable_state=mergeable_state,
             )
             desc_stats = self._parse_deequ_statistics(stats_str, exact_uniqueness)
 
@@ -364,6 +412,7 @@ class StatisticsEngine:
         | pd.DataFrame
         | None = None,
         feature_view_obj: feature_view.FeatureView | None = None,
+        is_read: bool = False,
     ) -> statistics.Statistics:
         """Compute statistics for transformation functions.
 
@@ -373,6 +422,7 @@ class StatisticsEngine:
             label_encoder_features: List of label encoded feature names.
             feature_dataframe: Spark or Pandas DataFrame to compute the statistics on. This parameter is optional.
             feature_view_obj: Metadata of the feature view used to create the Training Dataset. This parameter is optional.
+            is_read: Whether an existing version is being read, see `_save_fitted_statistics`.
 
         Returns:
             Statistics metadata containing a list of single feature descriptive statistics.
@@ -380,7 +430,9 @@ class StatisticsEngine:
         stats = self._compute_transformation_fn_statistics_no_save(
             columns, label_encoder_features, feature_dataframe
         )
-        return self._save_statistics(stats, td_metadata_instance, feature_view_obj)
+        return self._save_fitted_statistics(
+            stats, td_metadata_instance, feature_view_obj, is_read
+        )
 
     def _compute_transformation_fn_statistics_no_save(
         self,
@@ -422,6 +474,7 @@ class StatisticsEngine:
         feature_descriptive_statistics: list[FeatureDescriptiveStatistics],
         td_metadata_instance: training_dataset.TrainingDataset,
         feature_view_obj: feature_view.FeatureView,
+        is_read: bool = False,
     ) -> statistics.Statistics:
         """Persist precomputed transformation-function statistics in a single save.
 
@@ -434,12 +487,13 @@ class StatisticsEngine:
             feature_descriptive_statistics: The single-feature descriptive statistics to persist.
             td_metadata_instance: Training Dataset the statistics belong to.
             feature_view_obj: Metadata of the feature view used to create the Training Dataset.
+            is_read: Whether an existing version is being read, see `_save_fitted_statistics`.
 
         Returns:
-            Statistics metadata containing the persisted descriptive statistics.
+            Statistics metadata containing the descriptive statistics.
         """
         computation_time = int(float(datetime.now().timestamp()) * 1000)
-        return self._save_statistics(
+        return self._save_fitted_statistics(
             statistics.Statistics(
                 computation_time=computation_time,
                 feature_descriptive_statistics=feature_descriptive_statistics,
@@ -447,7 +501,30 @@ class StatisticsEngine:
             ),
             td_metadata_instance,
             feature_view_obj,
+            is_read,
         )
+
+    def _save_fitted_statistics(
+        self,
+        stats: statistics.Statistics,
+        td_metadata_instance: training_dataset.TrainingDataset,
+        feature_view_obj: feature_view.FeatureView | None,
+        is_read: bool,
+    ) -> statistics.Statistics:
+        """Save the statistics the transformations were fitted with and return them.
+
+        Reading an existing version needs no right to save its statistics.
+        With `is_read`, a project role that may not save them gets a warning and the unsaved statistics, which the transformations can use as they are.
+        """
+        if is_read:
+            with _warn_if_role_may_not_save(
+                _fitted_statistics_not_saved(td_metadata_instance.version)
+            ):
+                return self._save_statistics(
+                    stats, td_metadata_instance, feature_view_obj
+                )
+            return stats
+        return self._save_statistics(stats, td_metadata_instance, feature_view_obj)
 
     @decorators._catch_not_found("hsfs.statistics.Statistics", fallback_return=None)
     def _get(
@@ -526,6 +603,7 @@ class StatisticsEngine:
         event_time: str | None = None,
         feature_names: list[str] | None = None,
         row_percentage: float | None = None,
+        with_content: bool | str = True,
     ) -> statistics.Statistics | None:
         """Get the statistics of an entity based on a commit or event time window.
 
@@ -541,6 +619,8 @@ class StatisticsEngine:
             event_time: Name of the feature the window is sliced by
             feature_names: List of feature names of which statistics are retrieved.
             row_percentage: Percentage of feature values used during statistics computation
+            with_content: Whether to include the extended statistics (`True`, `"content"`).
+                `"descriptive"` includes the descriptive values alone.
 
         Returns:
             Statistics metadata containing a list of single feature descriptive statistics.
@@ -566,6 +646,7 @@ class StatisticsEngine:
             event_time=event_time,
             feature_names=feature_names,
             row_percentage=row_percentage,
+            with_content=with_content,
         )
 
     @decorators._catch_not_found(

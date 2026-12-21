@@ -19,10 +19,27 @@ Reference for **hops-agent-evals**. A suite's checks are `check(type, name=None,
 | `tool_latency` | `tool`, `max_ms` | — | the tool's spans finished within budget |
 | `sql_state` | `sql`/`query`, `expect` | — | a query against the agent's state returns the expectation (sandboxed suites) |
 | `human_review` | `prompt` | — | waits for a person's verdict in the UI or `run.review_trial()` |
-| `llm_judge` | provider keys below, `criteria` (a list, or a dict name → `{weight}`), `rubric`, `inputs` | the rubric (shown as the expected answer instead when `inputs` drops `rubric` and keeps `expected_result`) | a model grades the answer against the criteria |
+| `python` | `file` or `git`+`path` or `module`, `only`/`exclude`, `params` (keyed by check) | whatever a declared check reads from `ctx.expectation` (declared with `reads_expectation=True`) | a source the project wrote: every function declared with `@check` runs, each reported under its own name; see [custom-checks.md](custom-checks.md) |
+| `llm_judge` | provider keys below, `criteria` (a list, or a dict name → `{weight}`), `rubric`, `inputs` (add `images` to show it pictures) | the rubric (shown as the expected answer instead when `inputs` drops `rubric` and keeps `expected_result`) | a model grades the answer against the criteria |
 | `pairwise` | provider keys, `reference` | reference answer | a model prefers the answer to the reference |
 | `tool_arguments_judge` | provider keys, `tool` | — | a model judges the tool's arguments were right for the request |
 | `tool_result_used` | provider keys | — | a model judges the answer used the tool's result |
+| `response_part` | `part_type` (`any`, `image`, `audio`, `file`), `media_type` (a prefix such as `image/` or `text/csv`), `name_pattern` (regex), `min_count` (1), `max_count` | — | the reply carried that many matching pictures, recordings or files (artifacts' parts included) |
+| `file_part_contains` | `expected` (else per task), `media_type`, `name_pattern` | expected text | a text file the reply carried (CSV, JSON, ...) contains it, case-insensitive |
+| `file_part_regex` | `pattern`, `should_match` (true), `media_type`, `name_pattern` | — | a text file the reply carried matches (or none must; a reply with no file then passes); `^` and `$` anchor at each line |
+
+## Pictures, recordings and files
+
+A task's attachments (`task.attach("chart.png")`, or `"attachments": ["chart.png"]` on an `import_tasks` row) go to the agent on the first turn exactly as the chat panel sends them: a picture or a recording as an `image`/`audio` part when the agent declares that modality in `input_modalities`, a text file (`.csv`, `.json`, `.md`, `text/*`, ...) inlined into the message up to 256 KB, any other file as a `file` part when the agent takes `file`, up to 5 MB.
+A task attaching something the agent does not accept fails its trials unsent (`error_type` `MODALITY_NOT_ACCEPTED`).
+The sizes above are defaults: an agent declares its own in `AgentApp(attachment_limits=...)`, with how many files a message may attach (10) and how large they may be together (20 MB), and a task over them fails unsent too (`TOO_MANY_ATTACHMENTS`, `ATTACHMENT_TOO_LARGE`).
+
+What the reply carries beyond text -- its non-text parts and every part of the artifacts it returns -- is graded by the three part checks above and kept with the trial: `trial.output_parts` lists them, `agents.runs.output_part(trial, "chart.png")` reads one's bytes (kept up to 10 MB), and the run's page shows them.
+A judge whose `inputs` include `images` is shown the task's attached pictures and the reply's pictures (PNG, JPEG, GIF, WebP; up to 8) and needs a key: the Claude Code login cannot show a judge images.
+A picture a tool returns is not among them: the judge reads a tool's result as the text on its span (`tool_results`), so details the agent read off such a picture -- the labels of a diagram, the marks on a scanned page -- look unsupported to it and can be scored as fabrication.
+Until a judge is shown those pictures, put what the picture shows into the task's expectation for that judge, so it grades the reply against it.
+Audio is not transcribed for a judge; grade it with `response_part` or a `python` check, whose `ctx.attachments` and `ctx.output_parts` carry the bytes (`part.text` for a text file).
+Part checks grade suite runs only: a trace keeps no parts, so a monitor refuses them.
 
 Checks without a task expectation (`no_tool_error`, `tool_latency`, the judges whose `inputs` have neither `rubric` nor `expected_result`) can grade live traffic, which is what online sampling and `monitor=True` use. Checks that need an expectation only run in suites.
 
@@ -77,6 +94,7 @@ Every judge check and the analysis job take the same keys:
 - `reasoning_effort`: for models that take one.
 
 Without `api_key_env` the provider's conventional variable is read (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...); set it for a job by adding it to your account's environment variables.
+An `anthropic` judge with no key runs on the Claude Code login the user connected (`CLAUDE_CODE_OAUTH_TOKEN`, handed to the job by the platform), unless it names `api_key_env`, `base_url` or `headers`: Claude Code calls its own endpoint, so a routed judge needs a key.
 
 ## Built-in judge templates
 

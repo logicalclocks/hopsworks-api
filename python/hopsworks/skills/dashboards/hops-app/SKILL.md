@@ -45,8 +45,9 @@ installed in the environment (see [hops-environments](../../platform/hops-enviro
 hops app list                 # apps + state; verify RUNNING/serving after
 hops app info <name>          # detail (id, type, source, monitoring state and routes)
 hops app url <name>           # the app URL
-hops app start <name> / stop <name>
-hops app logs <name>          # tail logs (a running app is directed to the live logs in the UI)
+hops app start <name>         # start a stopped app
+hops app stop <name>          # stop a running app
+hops app logs <name>          # logs: the pod's last 1000 lines while running, the archived files once stopped
 hops app delete <name> --yes  # non-interactive
 ```
 
@@ -55,7 +56,16 @@ creates, starts, and waits for serving in one call. It takes a **HopsFS-absolute
 path, while the SDK `create_app(app_path=...)` takes a **project-relative** one
 (`Users/<username>/app.py`); each surface rejects the other's form. Routing and
 readiness are `--app-base-path` and `--readiness-probe-path`. `logs` / `redeploy`
-may be absent on older deployed `hops` binaries.
+may be absent on older deployed `hops` binaries. A name in use is refused with
+HTTP 412; `--overwrite` (SDK `overwrite=True`) replaces that app or job with the
+new options.
+
+An app that calls an LLM uses a model of the project's LLM gateway, never an endpoint
+or API key of its own: `project.get_model_serving().get_workload_llm_client()` returns
+an OpenAI client and the model's name, authenticated with the app's own serving key.
+The app follows the project default model unless it is created with another,
+`--llm <source>:<id>` (SDK: `create_app(llm={"source", "id"})`), a model listed by
+`project.get_model_serving().get_llm_models()`.
 
 ## Ask the user (only when state is ambiguous)
 
@@ -66,7 +76,7 @@ may be absent on older deployed `hops` binaries.
 - Does the app still depend on `APP_BASE_URL_PATH`? Then it is a **migration** task (see **Routing and readiness**); confirm whether the code can switch to root routing.
 - Does the app need **monitoring** narrowed to specific routes? Monitoring is on by default and routes are optional.
 - Does the app need **public access**? Public sharing of any app kind is feature-flagged; only ask for it when the platform has it enabled.
-- Does the app keep **its own state** (sessions, notes, agent memory)? Database access is on by default (`db_access=True`): the project's online feature store database is created at start and `MYSQL_*` variables are injected. The app connects as its own database user, reads the project database, and writes only the tables it creates with `app.create_table()` (Hopsworks runs the DDL and keeps them on disk), which are dropped with the app; whoever starts it, it can do the same. Pass `db_access=False` for an app that needs no database. Details in **hops-app-db**.
+- Does the app keep **its own state** (sessions, notes, agent memory)? Database access is on by default (`db_access=True`): the project's online feature store database is created at start and `MYSQL_*` variables are injected. The app connects as its own database user, reads the project database, and writes only the tables it creates with `app.create_table()` (Hopsworks runs the DDL and stores them on disk, or in memory with `in_memory=True`), which are dropped with the app; whoever starts it, it can do the same. Pass `db_access=False` for an app that needs no database. Details in **hops-app-db**.
 - **Before deleting** — `app.delete()` / `hops app delete --yes` tears down the app irreversibly; confirm the exact name with the user, and never tear down an app you created as a side effect (temp or test ones included) unless they asked.
 
 ## Routing and readiness
@@ -183,6 +193,25 @@ if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ["APP_PORT"]))
 ```
 
+### A chat app for an agent (5.3+)
+
+For a chat page in front of an **agent deployment**, do not write one: every agent can have a ready-made chat app, and it already handles what a hand-written one gets wrong (who is chatting, keeping each person's conversations apart, no serving key in the browser, the agent's questions, feedback, attachments, waking an agent that scales to zero).
+
+```python
+agent = project.get_agent_serving().get_agent("support")
+app = agent.create_chat_app()  # app "support_chat", started; or deploy_agent(..., chat_app=True)
+```
+
+Members open it with their Hopsworks login; `app.make_public()` shares it with anyone holding the link. Branding without code: the app's `CHAT_TITLE`, `CHAT_WELCOME`, `CHAT_ACCENT_COLOR`, `CHAT_LOGO_URL` and `CHAT_THEME_DIR` variables (details in **hops-agent-deployment**).
+
+To change its page, layout or server, **customize** it rather than starting over:
+
+```python
+app = agent.customize_chat_app()  # runs from Resources/chat-apps/support_chat
+```
+
+The app copies its template into that project folder (a `server.mjs` on the image's `@hopsworks/agent-chat` package, a React page in `web/`, `theme.css`) and runs from it. **Read the folder's `AGENTS.md` before changing anything**: it lists the extension points (`<HopsworksChat />` slots and parts, `startChatApp()` options, a `routes` hook given who is asking) and what must stay the package's. The package is in the app's image, not the terminal's, so try a change with `app.redeploy()` and `app.get_logs()`; a folder that fails to build is logged and the default page is served. Removing the app's `CHAT_APP_DIR` variable goes back to the default app. An app that already has a page of its own can hold the chat instead (`create_app(..., agent=agent)` + `hopsworks-agent-chat` beside its server): see **hops-agent-chat**.
+
 ### Reading Hopsworks data from the app
 
 The SDK calls are the same as anywhere (hops-fg / hops-fv / hops-online-inference);
@@ -194,7 +223,7 @@ three things are app-specific:
   never calls a deployment, because a batch system has none; a what-if score uses the embedded
   model above.
 - **Calling a deployment** (real-time systems only): check `deployment.is_running()` before `predict`, and surface a message rather than blocking (see cold start below).
-- **App state and SQL over the online store:** the pod gets `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DB`, `MYSQL_USER` and `MYSQL_PASSWORD_SECRET_NAME` for the project's online feature store database (created on demand at start). Create and alter app tables with `app.create_table()` and `app.alter_table()`, which keep them on disk in RonDB (the app's own user cannot run `CREATE` or `ALTER TABLE`), and read online feature group tables (`<fg>_<version>`) by primary key. Connection helpers for Python, SQL and Node.js, table registration, and RonDB table rules: **hops-app-db**.
+- **App state and SQL over the online store:** the pod gets `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DB`, `MYSQL_USER` and `MYSQL_PASSWORD_SECRET_NAME` for the project's online feature store database (created on demand at start). Create and alter app tables with `app.create_table()` and `app.alter_table()` (the app's own user cannot run `CREATE` or `ALTER TABLE`), on disk in RonDB by default or in memory with `in_memory=True` (Hopsworks 5.3 or later) for a small operational table, and read online feature group tables (`<fg>_<version>`) by primary key. Connection helpers for Python, SQL and Node.js, table registration, and RonDB table rules: **hops-app-db**.
 
 ### Reading Trino from a JavaScript app
 
@@ -387,13 +416,14 @@ hops app url customer-lookup
 **Smoke tests** go to the app itself, not the proxy URL, which needs a browser
 session (an API key gets a 401). `--start` returning `serving=yes` means the
 readiness probe on `/health` passed. In a Hopsworks terminal, whose `kubectl`
-reaches the project namespace, then call the page and each API route the
-description implies:
+reads the project namespace, then call the page and each API route the
+description implies at the pod's own address
+(a terminal refuses `kubectl port-forward` and `kubectl exec`):
 
 ```bash
-POD=$(kubectl get pods -o name | grep customer-lookup)
-kubectl port-forward "$POD" 18080:8080 &
-curl -s localhost:18080/health; curl -s localhost:18080/ | head; curl -s localhost:18080/api/top
+POD=$(kubectl get pods -o name | grep customer-lookup | head -1)
+B=http://$(kubectl get "$POD" -o jsonpath='{.status.podIP}'):8080    # the app's port
+curl -s $B/health; curl -s $B/ | head; curl -s $B/api/top
 ```
 
 From an external client without `kubectl`, the readiness probe is the smoke
@@ -407,11 +437,16 @@ without asking, at most five attempts:
 1. `hops app logs <name>`: read the error and name the cause in one line.
 2. Change the source. A missing library is an environment fix (a pin in
    `app-requirements.txt` installed into the clone), never a workaround in the
-   code. Out of memory: raise `--memory` once and say so.
+   code. Out of memory: re-run `hops app create` with the same options except
+   `--start`, a higher `--memory` and `--overwrite`, once, and say so; step 4
+   then applies it.
 3. Upload (`hops files upload ... --overwrite`), or push for a git-backed app.
-4. A running app: `hops app redeploy <name>`. An app that failed to start:
-   `hops app start <name>` (redeploy refuses an app that is not running). Wait
-   for `RUNNING` and serving, and rerun the smoke tests.
+4. Go by the state `hops app info <name>` shows. A run that has ended
+   (`STOPPED`, `FINISHED`, `KILLED`, `FAILED`, or another failure such as
+   `INITIALIZATION_FAILED`): `hops app start <name>`. Any other state, such as
+   `RUNNING`, `IDLE` or `REDEPLOYING`: `hops app redeploy <name>`. Start refuses
+   an app whose run has not ended, and redeploy one whose run has. Wait for
+   `RUNNING` and serving, and rerun the smoke tests.
 
 After the fifth attempt, stop with the last lines of the logs and what was tried.
 

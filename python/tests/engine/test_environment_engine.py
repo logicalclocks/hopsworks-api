@@ -53,6 +53,77 @@ def clock(*readings):
 
 
 class TestEnvironmentEngine:
+    @pytest.mark.parametrize("timeout", [0, 0.1, 0.5])
+    def test_does_not_start_http_work_after_sleep_exhausts_the_budget(
+        self, mocker, timeout
+    ):
+        engine = environment_engine.EnvironmentEngine()
+        now = [0]
+        mocker.patch.object(
+            environment_engine.time, "monotonic", side_effect=lambda: now[0]
+        )
+        mocker.patch.object(
+            environment_engine.time,
+            "sleep",
+            side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        )
+        poll = mocker.Mock(return_value=None)
+
+        with pytest.raises(EnvironmentException, match="Timed out"):
+            engine._await_command(poll, "test command", timeout)
+
+        poll.assert_not_called()
+        assert now[0] == timeout
+
+    @pytest.mark.parametrize("result", [None, Artifact("SUCCESS"), Artifact("ONGOING")])
+    def test_http_budget_is_clipped_and_late_results_do_not_hide_expiry(
+        self, mocker, result
+    ):
+        engine = environment_engine.EnvironmentEngine()
+        now = [0]
+        mocker.patch.object(
+            environment_engine.time, "monotonic", side_effect=lambda: now[0]
+        )
+        mocker.patch.object(
+            environment_engine.time,
+            "sleep",
+            side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        )
+
+        def poll(request_timeout):
+            assert request_timeout == 6.5
+            now[0] += request_timeout
+            return result
+
+        with pytest.raises(EnvironmentException, match="Timed out"):
+            engine._await_command(poll, "test command", 7)
+
+        assert now[0] == 7
+
+    def test_sleeps_a_tenth_of_the_time_waited_between_the_two_bounds(self, mocker):
+        """A short command is seen within half a second; a long one is polled every POLL_INTERVAL."""
+        engine = environment_engine.EnvironmentEngine()
+        now = [0.0]
+        sleeps = []
+        mocker.patch.object(
+            environment_engine.time, "monotonic", side_effect=lambda: now[0]
+        )
+
+        def sleep(seconds):
+            sleeps.append(round(seconds, 3))
+            now[0] += seconds
+
+        mocker.patch.object(environment_engine.time, "sleep", side_effect=sleep)
+        results = iter([Artifact("ONGOING")] * 40 + [Artifact("SUCCESS")])
+
+        engine._await_command(lambda request_timeout: next(results), "test command")
+
+        assert sleeps[:11] == [0.5] * 11  # until 5 s have passed
+        assert sleeps[11] == 0.55
+        assert sleeps == sorted(sleeps)
+        assert sleeps[-1] == 5
+        assert max(sleeps) == 5
+
     def test_returns_when_the_command_succeeds(self, mocker):
         engine = environment_engine.EnvironmentEngine()
         mocker.patch.object(environment_engine.time, "sleep")

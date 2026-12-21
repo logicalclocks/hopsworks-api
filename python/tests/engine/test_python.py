@@ -834,7 +834,7 @@ class TestPython:
         )
 
         mock_boto3_client.return_value.list_objects_v2.return_value = {
-            "is_truncated": False,
+            "IsTruncated": False,
             "Contents": [
                 {"Key": "test", "Size": 1, "Body": ""},
                 {"Key": "test1", "Size": 1, "Body": ""},
@@ -867,7 +867,7 @@ class TestPython:
         )
 
         mock_boto3_client.return_value.list_objects_v2.return_value = {
-            "is_truncated": False,
+            "IsTruncated": False,
             "Contents": [
                 {"Key": "test", "Size": 1, "Body": ""},
                 {"Key": "test1", "Size": 1, "Body": ""},
@@ -901,7 +901,7 @@ class TestPython:
 
         mock_boto3_client.return_value.list_objects_v2.side_effect = [
             {
-                "is_truncated": True,
+                "IsTruncated": True,
                 "NextContinuationToken": "test_token",
                 "Contents": [
                     {"Key": "test", "Size": 1, "Body": ""},
@@ -909,7 +909,7 @@ class TestPython:
                 ],
             },
             {
-                "is_truncated": False,
+                "IsTruncated": False,
                 "Contents": [
                     {"Key": "test2", "Size": 1, "Body": ""},
                     {"Key": "test3", "Size": 1, "Body": ""},
@@ -928,6 +928,112 @@ class TestPython:
         assert "aws_session_token" not in mock_boto3_client.call_args[1]
         assert mock_boto3_client.call_count == 1
         assert mock_python_engine_read_pandas.call_count == 4
+        second_page = mock_boto3_client.return_value.list_objects_v2.call_args_list[1]
+        assert second_page.kwargs["ContinuationToken"] == "test_token"
+
+    def test_read_s3_empty_prefix(self, mocker):
+        mock_boto3_client = mocker.patch("boto3.client")
+        mock_python_engine_read_pandas = mocker.patch(
+            "hsfs.engine.python.Engine._read_pandas"
+        )
+        connector = storage_connector.S3Connector(
+            id=1, name="test_connector", featurestore_id=1
+        )
+        mock_boto3_client.return_value.list_objects_v2.return_value = {
+            "IsTruncated": False,
+            "KeyCount": 0,
+        }
+
+        result = python.Engine()._read_s3(
+            storage_connector=connector, location="", data_format=None
+        )
+
+        assert result == []
+        assert mock_python_engine_read_pandas.call_count == 0
+
+    @pytest.mark.parametrize(
+        ("path_style", "addressing_style"), [(True, "path"), (None, "virtual")]
+    )
+    def test_read_s3_with_endpoint(self, mocker, path_style, addressing_style):
+        mock_boto3_client = mocker.patch("boto3.client")
+        mocker.patch("hsfs.engine.python.Engine._read_pandas")
+        connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=1,
+            bucket="landing",
+            region="us-east-1",
+            access_key="ak",
+            secret_key="sk",
+            session_token="token",
+            endpoint="https://s3.example.com:9021",
+            path_style_access=path_style,
+        )
+        mock_boto3_client.return_value.list_objects_v2.return_value = {
+            "IsTruncated": False,
+            "Contents": [{"Key": "fg/part-0", "Size": 1}],
+        }
+
+        python.Engine()._read_s3(
+            storage_connector=connector, location="s3://landing/fg", data_format=None
+        )
+
+        kwargs = mock_boto3_client.call_args.kwargs
+        assert kwargs["endpoint_url"] == "https://s3.example.com:9021"
+        assert kwargs["region_name"] == "us-east-1"
+        assert kwargs["aws_session_token"] == "token"
+        assert kwargs["config"].s3 == {"addressing_style": addressing_style}
+
+    def test_read_s3_with_endpoint_sends_no_flexible_checksum(self, mocker):
+        import boto3
+        from botocore.awsrequest import AWSResponse
+
+        sent = []
+
+        def answer(request, **kwargs):
+            sent.append(request)
+            if request.method == "GET" and "list-type=2" in request.url:
+                body = (
+                    b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+                    b"<Contents><Key>fg/part-0</Key><Size>1</Size></Contents>"
+                    b"</ListBucketResult>"
+                )
+            else:
+                body = b"x"
+            raw = mocker.Mock()
+            raw.stream.return_value = iter([body])
+            return AWSResponse(request.url, 200, {}, raw)
+
+        real_client = boto3.client
+
+        def client(*args, **kwargs):
+            s3 = real_client(*args, **kwargs)
+            s3.meta.events.register("before-send.s3", answer)
+            return s3
+
+        mocker.patch("boto3.client", side_effect=client)
+        mocker.patch("hsfs.engine.python.Engine._read_pandas")
+        connector = storage_connector.S3Connector(
+            id=1,
+            name="ecs",
+            featurestore_id=1,
+            bucket="landing",
+            region="us-east-1",
+            access_key="ak",
+            secret_key="sk",
+            endpoint="https://s3.example.com:9021",
+            path_style_access=True,
+        )
+
+        python.Engine()._read_s3(
+            storage_connector=connector, location="s3://landing/fg", data_format=None
+        )
+
+        assert [r.method for r in sent] == ["GET", "GET"]
+        for request in sent:
+            assert not [
+                h for h in request.headers if h.lower().startswith("x-amz-checksum")
+            ]
 
     def test_read_options(self):
         # Arrange
@@ -1159,11 +1265,11 @@ class TestPython:
         assert (
             result
             == '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col1", "completeness": 1}, '
+            '"column": "col1", "completeness": 1.0}, '
             '{"dataType": "Fractional", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col2", "completeness": 1}, '
+            '"column": "col2", "completeness": 1.0}, '
             '{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col3", "completeness": 1}]}'
+            '"column": "col3", "completeness": 1.0}]}'
         )
         assert mock_python_engine_convert_pandas_statistics.call_count == 3
 
@@ -1197,11 +1303,11 @@ class TestPython:
         assert (
             result
             == '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col1", "completeness": 1}, '
+            '"column": "col1", "completeness": 1.0}, '
             '{"dataType": "Fractional", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col2", "completeness": 1}, '
+            '"column": "col2", "completeness": 0.5}, '
             '{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col3", "completeness": 1}]}'
+            '"column": "col3", "completeness": 0.0}]}'
         )
         assert mock_python_engine_convert_pandas_statistics.call_count == 3
 
@@ -1239,11 +1345,11 @@ class TestPython:
         assert (
             result
             == '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col1", "completeness": 1}, '
+            '"column": "col1", "completeness": 1.0}, '
             '{"dataType": "Fractional", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col2", "completeness": 1}, '
+            '"column": "col2", "completeness": 1.0}, '
             '{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col3", "completeness": 1}]}'
+            '"column": "col3", "completeness": 1.0}]}'
         )
         assert mock_python_engine_convert_pandas_statistics.call_count == 3
 
@@ -1277,11 +1383,10 @@ class TestPython:
         assert cols["col1"]["minimum"] == 1.0
         assert cols["col1"]["maximum"] == 4.0
         assert cols["col1"]["sum"] == 10.0
-        # polars uses nearest-rank interpolation; just assert percentiles are populated
-        assert cols["col1"]["approxPercentiles"][49] in {2.0, 2.5, 3.0}
+        # polars uses nearest-rank interpolation
+        assert cols["col1"]["approxPercentiles"][49] == 3.0
         assert cols["col2"]["dataType"] == "String"
-        # polars returns describe values as strings for non-numeric columns
-        assert str(cols["col2"]["count"]) == "4"
+        assert cols["col2"]["count"] == 4
         assert "approxPercentiles" not in cols["col2"]
 
     @pytest.mark.skipif(
@@ -1317,50 +1422,250 @@ class TestPython:
         )
         assert result == (
             '{"columns": [{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col_list", "completeness": 1}]}'
+            '"column": "col_list", "completeness": 1.0}]}'
         )
 
     @pytest.mark.skipif(
         not HAS_POLARS,
         reason="Polars is not installed.",
     )
-    def test_profile_polars_casts_timestamp_columns_to_string(self, mocker):
-        # Arrange - exercises the polars `with_columns(pl.col(...).cast(pl.String))`
-        # branch that runs before describe() to normalize timestamp/date columns.
-        # side_effect returns a fresh dict per call so the production code's
-        # in-place stat["column"] assignment doesn't alias entries.
-        mocker.patch(
-            "hsfs.engine.python.Engine._convert_pandas_statistics",
-            side_effect=lambda stat, dataType: {
-                "dataType": dataType,
-                "min": stat.get("min"),
-            },
-        )
+    def test_profile_polars_profiles_temporal_columns_as_strings(self):
         python_engine = python.Engine()
         df = pl.DataFrame(
             {
-                "ts": [datetime(2024, 1, 1), datetime(2024, 1, 2)],
-                "d": [date(2024, 1, 1), date(2024, 1, 2)],
+                "ts": [datetime(2024, 1, 1), datetime(2024, 1, 2), None],
+                "d": [date(2024, 1, 1), date(2024, 1, 1), date(2024, 1, 2)],
             }
         )
 
-        # Act - the cast branch turns timestamp/date columns into strings; if it
-        # didn't run, describe() would surface raw timestamp objects and the min
-        # values below would not match these string literals.
-        result = python_engine._profile(
-            df=df,
-            relevant_columns=None,
-            correlations=None,
-            histograms=None,
-            exact_uniqueness=True,
+        by_col = {
+            col["column"]: col
+            for col in json.loads(
+                python_engine._profile(
+                    df=df,
+                    relevant_columns=None,
+                    correlations=None,
+                    histograms=None,
+                )
+            )["columns"]
+        }
+
+        assert by_col["ts"]["dataType"] == "String"
+        assert by_col["ts"]["count"] == 2
+        assert by_col["ts"]["approximateNumDistinctValues"] == 2
+        assert by_col["d"]["approximateNumDistinctValues"] == 2
+        assert df.schema["ts"] == pl.Datetime
+
+    def test_profile_pandas_leaves_the_callers_frame_unchanged(self):
+        python_engine = python.Engine()
+        df = pd.DataFrame(
+            {
+                "ts": pd.to_datetime(["2024-01-01", "2024-01-02", None]),
+                "x": [1.0, 2.0, 3.0],
+            }
         )
 
-        # Assert
-        parsed = json.loads(result)
-        by_col = {col["column"]: col for col in parsed["columns"]}
-        assert set(by_col) == {"ts", "d"}
-        assert by_col["ts"]["min"] == "2024-01-01 00:00:00.000000"
-        assert by_col["d"]["min"] == "2024-01-01"
+        by_col = {
+            col["column"]: col
+            for col in json.loads(
+                python_engine._profile(
+                    df=df,
+                    relevant_columns=None,
+                    correlations=None,
+                    histograms=None,
+                )
+            )["columns"]
+        }
+
+        assert pd.api.types.is_datetime64_any_dtype(df["ts"])
+        assert by_col["ts"]["dataType"] == "String"
+        assert by_col["ts"]["count"] == 2
+        assert by_col["ts"]["approximateNumDistinctValues"] == 2
+        assert by_col["ts"]["completeness"] == pytest.approx(2 / 3)
+
+    @pytest.mark.parametrize("frame", ["pandas", "polars"])
+    def test_profile_duplicate_relevant_columns(self, frame):
+        # Transformation statistics pass a label-encoded feature twice.
+        if frame == "polars" and not HAS_POLARS:
+            pytest.skip("Polars is not installed.")
+        data = {"col3": ["a", "b", "a"], "col1": [1, 2, 3]}
+        df = pl.DataFrame(data) if frame == "polars" else pd.DataFrame(data)
+
+        columns = json.loads(
+            python.Engine()._profile(
+                df=df,
+                relevant_columns=["col3", "col1", "col3"],
+                correlations=None,
+                histograms=None,
+            )
+        )["columns"]
+
+        assert [col["column"] for col in columns] == ["col3", "col1"]
+        assert columns[0]["approximateNumDistinctValues"] == 2
+
+    def test_profile_pandas_computes_every_percentile(self):
+        python_engine = python.Engine()
+        df = pd.DataFrame({"x": [float(v) for v in range(1, 101)] + [None]})
+
+        stat = json.loads(
+            python_engine._profile(
+                df=df,
+                relevant_columns=None,
+                correlations=None,
+                histograms=None,
+            )
+        )["columns"][0]
+
+        percentiles = stat["approxPercentiles"]
+        # Same shape as the Spark profiler: q1 .. q99, so the last entry is not the maximum.
+        assert len(percentiles) == 99
+        assert percentiles == sorted(percentiles)
+        assert percentiles[24] == pytest.approx(df["x"].quantile(0.25))
+        assert percentiles[0] == pytest.approx(df["x"].quantile(0.01))
+        assert percentiles[-1] == pytest.approx(df["x"].quantile(0.99))
+        assert stat["completeness"] == pytest.approx(100 / 101)
+
+    @pytest.mark.skipif(
+        not HAS_POLARS,
+        reason="Polars is not installed.",
+    )
+    def test_profile_polars_computes_every_percentile(self):
+        python_engine = python.Engine()
+        df = pl.DataFrame({"x": list(range(1, 101))})
+
+        stat = json.loads(
+            python_engine._profile(
+                df=df,
+                relevant_columns=None,
+                correlations=None,
+                histograms=None,
+            )
+        )["columns"][0]
+
+        percentiles = stat["approxPercentiles"]
+        assert len(percentiles) == 99
+        assert percentiles == sorted(percentiles)
+        for index in (0, 24, 49, 98):
+            assert percentiles[index] == df["x"].quantile(
+                (index + 1) / 100, interpolation="nearest"
+            )
+
+    @pytest.mark.skipif(
+        not HAS_POLARS,
+        reason="Polars is not installed.",
+    )
+    def test_profile_polars_percentiles_are_the_nearest_rank_quantiles(self):
+        python_engine = python.Engine()
+        # Nulls change the rank each fraction lands on and the ties at a half rank.
+        values = [float(v) for v in range(1, 24)] + [None] * 5
+        df = pl.DataFrame(
+            {"x": values, "n": [None] * 28}, schema={"x": pl.Float64, "n": pl.Float64}
+        )
+
+        columns = json.loads(
+            python_engine._profile(
+                df=df, relevant_columns=None, correlations=None, histograms=None
+            )
+        )["columns"]
+
+        assert columns[0]["approxPercentiles"] == [
+            df["x"].quantile((ii + 1) / 100, interpolation="nearest")
+            for ii in range(99)
+        ]
+        # A numeric column without values has no percentiles, as before.
+        assert "approxPercentiles" not in columns[1]
+        assert columns[1]["completeness"] == 0.0
+
+    @pytest.mark.skipif(
+        not HAS_POLARS,
+        reason="Polars is not installed.",
+    )
+    def test_profile_polars_percentiles_skip_nan_like_pandas(self):
+        python_engine = python.Engine()
+        values = [float(v) for v in range(9)] + [float("nan")]
+
+        def percentiles(df):
+            return json.loads(
+                python_engine._profile(
+                    df=df, relevant_columns=None, correlations=None, histograms=None
+                )
+            )["columns"][0].get("approxPercentiles")
+
+        polars_percentiles = percentiles(pl.DataFrame({"x": values}))
+        # Ranked over the nine values, with the NaN left out as pandas leaves it out.
+        assert polars_percentiles == [
+            pl.Series([float(v) for v in range(9)]).quantile(
+                (ii + 1) / 100, interpolation="nearest"
+            )
+            for ii in range(99)
+        ]
+        pandas_percentiles = percentiles(pd.DataFrame({"x": values}))
+        assert pandas_percentiles[24] == polars_percentiles[24] == 2.0
+        assert pandas_percentiles[49] == polars_percentiles[49] == 4.0
+        assert pandas_percentiles[74] == polars_percentiles[74] == 6.0
+
+        # robust_scaler scales with these percentiles instead of returning its input.
+        from hsfs import engine as hopsworks_engine
+        from hsfs import transformation_function
+        from hsfs.builtin_transformations import robust_scaler
+        from hsfs.core.feature_descriptive_statistics import (
+            FeatureDescriptiveStatistics,
+        )
+        from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
+        from hsfs.core.transformation_function_engine import (
+            TransformationFunctionEngine,
+        )
+
+        tf = transformation_function.TransformationFunction(
+            hopsworks_udf=robust_scaler("x"),
+            featurestore_id=1,
+            transformation_type=transformation_function.TransformationType.MODEL_DEPENDENT,
+        )
+        tf.transformation_statistics = [
+            FeatureDescriptiveStatistics(
+                feature_name="x", percentiles=polars_percentiles
+            )
+        ]
+        hopsworks_engine._set_instance(engine=python_engine, engine_type="python")
+        scaled = TransformationFunctionEngine._apply_transformation_functions(
+            execution_graph=TransformationExecutionDAG([tf]),
+            data=pd.DataFrame({"x": [0.0, 4.0, 8.0]}),
+        )
+        assert scaled["robust_scaler_x_"].tolist() == [-1.0, 0.0, 1.0]
+
+    @pytest.mark.skipif(
+        not HAS_POLARS,
+        reason="Polars is not installed.",
+    )
+    def test_profile_polars_an_all_nan_column_has_no_percentiles(self):
+        python_engine = python.Engine()
+        df = pl.DataFrame({"x": [float("nan")] * 3}, schema={"x": pl.Float64})
+
+        column = json.loads(
+            python_engine._profile(
+                df=df, relevant_columns=None, correlations=None, histograms=None
+            )
+        )["columns"][0]
+
+        assert "approxPercentiles" not in column
+
+    def test_profile_pandas_profiles_object_numbers_as_numeric(self):
+        python_engine = python.Engine()
+        df = pd.DataFrame({"n": pd.Series([1, 2, None, 4], dtype=object)})
+
+        stat = json.loads(
+            python_engine._profile(
+                df=df,
+                relevant_columns=None,
+                correlations=None,
+                histograms=None,
+            )
+        )["columns"][0]
+
+        assert stat["dataType"] == "Integral"
+        assert stat["minimum"] == 1.0
+        assert stat["maximum"] == 4.0
+        assert len(stat["approxPercentiles"]) == 99
 
     @pytest.mark.skipif(
         not HAS_POLARS,
@@ -1396,11 +1701,11 @@ class TestPython:
         assert (
             result
             == '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col1", "completeness": 1}, '
+            '"column": "col1", "completeness": 1.0}, '
             '{"dataType": "Fractional", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col2", "completeness": 1}, '
+            '"column": "col2", "completeness": 0.5}, '
             '{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col3", "completeness": 1}]}'
+            '"column": "col3", "completeness": 0.0}]}'
         )
         assert mock_python_engine_convert_pandas_statistics.call_count == 3
 
@@ -1433,7 +1738,7 @@ class TestPython:
         assert (
             result
             == '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col1", "completeness": 1}]}'
+            '"column": "col1", "completeness": 1.0}]}'
         )
         assert mock_python_engine_convert_pandas_statistics.call_count == 1
 
@@ -1466,9 +1771,9 @@ class TestPython:
         assert (
             result
             == '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col1", "completeness": 1}, '
+            '"column": "col1", "completeness": 1.0}, '
             '{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col3", "completeness": 1}]}'
+            '"column": "col3", "completeness": 1.0}]}'
         )
         assert mock_python_engine_convert_pandas_statistics.call_count == 2
 
@@ -1516,9 +1821,9 @@ class TestPython:
         )
         assert result == (
             '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col_int", "completeness": 1}, '
+            '"column": "col_int", "completeness": 1.0}, '
             '{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            f'"column": "{col_name}", "completeness": 1}}]}}'
+            f'"column": "{col_name}", "completeness": 1.0}}]}}'
         )
 
     @pytest.mark.parametrize(
@@ -1567,7 +1872,7 @@ class TestPython:
         )
         assert result == (
             '{"columns": [{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            f'"column": "{col_name}", "completeness": 1}}]}}'
+            f'"column": "{col_name}", "completeness": 1.0}}]}}'
         )
 
     @pytest.mark.parametrize(
@@ -1616,9 +1921,9 @@ class TestPython:
         )
         assert result == (
             '{"columns": [{"dataType": "Integral", "test_key": "test_value", "isDataTypeInferred": "false", '
-            '"column": "col_int", "completeness": 1}, '
+            '"column": "col_int", "completeness": 1.0}, '
             '{"dataType": "String", "test_key": "test_value", "isDataTypeInferred": "false", '
-            f'"column": "{col_name}", "completeness": 1}}]}}'
+            f'"column": "{col_name}", "completeness": 1.0}}]}}'
         )
 
     def test_convert_pandas_statistics(self):
@@ -2254,7 +2559,10 @@ class TestPython:
 
         # Verify save_delta_fg was called with correct parameters
         mock_delta_engine.return_value._save_delta_fg.assert_called_once_with(
-            test_dataframe, write_options={}, validation_id=None, operation="insert"
+            test_dataframe,
+            write_options={},
+            validation_id=None,
+            operation="insert",
         )
 
     def test_to_arrow_table_pandas(self):
@@ -2442,6 +2750,35 @@ class TestPython:
         kwargs = mock_fit_and_transform.call_args.kwargs
         assert kwargs["transformation_context"] == {"k": "v"}
         assert kwargs["n_processes"] == 3
+
+    @pytest.mark.parametrize("splits", [{}, {"train": 0.8, "test": 0.2}])
+    @pytest.mark.parametrize(("version", "is_read"), [(1, True), (None, False)])
+    def test_only_an_existing_version_is_a_read(self, mocker, splits, version, is_read):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine.python.Engine._random_split")
+        mocker.patch("hsfs.core.seeded_split._identity")
+        fit = mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform"
+        )
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits=splits,
+            id=10,
+        )
+
+        python.Engine()._get_training_data(
+            training_dataset_obj=td,
+            feature_view_obj=mocker.Mock(),
+            query_obj=mocker.Mock(),
+            read_options={},
+            dataframe_type="default",
+            training_dataset_version=version,
+        )
+
+        assert fit.call_args.kwargs["is_read"] is is_read
 
     def test_prepare_transform_split_df_returns_fit_and_transform_result(self, mocker):
         # The split frames are handed to _fit_and_transform as one dictionary;
@@ -3026,7 +3363,8 @@ class TestPython:
 
         python_engine = python.Engine()
 
-        d = {"col1": [1, 2], "col2": [3, 4]}
+        # distinct rows: a reproducible split places equal rows in the same split
+        d = {"col1": list(range(100)), "col2": list(range(100, 200))}
         df = pd.DataFrame(data=d)
 
         td = training_dataset.TrainingDataset(
@@ -3055,7 +3393,7 @@ class TestPython:
 
         python_engine = python.Engine()
 
-        d = {"col1": [1, 2] * 10, "col2": [3, 4] * 10}
+        d = {"col1": list(range(200)), "col2": list(range(200, 400))}
         df = pd.DataFrame(data=d)
 
         td = training_dataset.TrainingDataset(
@@ -3083,7 +3421,7 @@ class TestPython:
 
         python_engine = python.Engine()
 
-        d = {"col1": [1, 2] * 10, "col2": [3, 4] * 10}
+        d = {"col1": list(range(200)), "col2": list(range(200, 400))}
         df = pd.DataFrame(data=d)
 
         td = training_dataset.TrainingDataset(
@@ -4199,7 +4537,9 @@ class TestPython:
 
     def test_materialization_kafka_marks_superseded_rows_offline(self, mocker):
         # Arrange
-        mock_kafka_produce, _ = self._setup_storage_header_mocks(mocker)
+        mock_kafka_produce, mock_create_online_ingestion = (
+            self._setup_storage_header_mocks(mocker)
+        )
         python_engine = python.Engine()
         fg, df, job_mock = self._make_storage_header_fg(mocker)
 
@@ -4211,17 +4551,70 @@ class TestPython:
             storage=None,
         )
 
-        # Assert: both consumers read the rows that go online, so they carry no storage
-        # header; the superseded row is for the materialization job alone.
+        # Assert: both consumers read the rows that go online, so they carry no storage header.
+        # The superseded row is for the materialization job alone, as b"0", which OnlineFS 2.3 skips as well.
+        # It stays out of the online ingestion, which OnlineFS 2.3 would never report it to.
         headers = [call.kwargs["headers"] for call in mock_kafka_produce.call_args_list]
         assert len(headers) == 4
-        assert [header.get("storage") for header in headers] == [
+        assert [header.get("storage") for header in headers] == [None, b"0", None, None]
+        assert [header.get("onlineIngestionId") for header in headers] == [
+            b"123",
             None,
-            b"offline",
-            None,
-            None,
+            b"123",
+            b"123",
         ]
+        assert mock_create_online_ingestion.call_args[0][1].num_entries == 3
         job_mock.run.assert_called_once()
+
+    def test_materialization_kafka_ingestion_of_expired_rows_only_is_empty(
+        self, mocker
+    ):
+        # Arrange
+        mock_kafka_produce, mock_create_online_ingestion = (
+            self._setup_storage_header_mocks(mocker)
+        )
+        python_engine = python.Engine()
+        fg, df, job_mock = self._make_storage_header_fg(mocker)
+        mocker.patch.object(
+            python_engine, "_mark_online_rows", return_value=[False] * len(df)
+        )
+
+        # Act
+        python_engine._run_materialization_job(
+            feature_group=fg,
+            dataframe=df,
+            offline_write_options={"start_offline_materialization": True},
+            storage=None,
+        )
+
+        # Assert: every row is produced for the offline table, none is counted online.
+        headers = [call.kwargs["headers"] for call in mock_kafka_produce.call_args_list]
+        assert len(headers) == 4
+        assert all(header["storage"] == b"0" for header in headers)
+        assert all("onlineIngestionId" not in header for header in headers)
+        assert mock_create_online_ingestion.call_args[0][1].num_entries == 0
+        job_mock.run.assert_called_once()
+
+    def test_materialization_kafka_progress_counts_every_produced_row(self, mocker):
+        # Arrange
+        self._setup_storage_header_mocks(mocker)
+        mock_progress = mocker.patch(
+            "hsfs.core.kafka_engine._build_ack_callback_and_optional_progress_bar",
+            return_value=(mocker.Mock(), mocker.Mock()),
+        )
+        python_engine = python.Engine()
+        fg, df, _ = self._make_storage_header_fg(mocker)
+
+        # Act
+        python_engine._run_materialization_job(
+            feature_group=fg,
+            dataframe=df,
+            offline_write_options={"start_offline_materialization": True},
+            storage=None,
+        )
+
+        # Assert: the superseded row is produced, so the upload progress counts it.
+        assert mock_progress.call_args.kwargs["n_rows"] == 4
 
     def test_materialization_kafka_storage_online(self, mocker):
         # Arrange
@@ -4268,7 +4661,7 @@ class TestPython:
         # ingestion is created for a write that reaches no online store.
         headers = [call.kwargs["headers"] for call in mock_kafka_produce.call_args_list]
         assert len(headers) == 4
-        assert all(header["storage"] == b"offline" for header in headers)
+        assert all(header["storage"] == b"0" for header in headers)
         assert all("onlineIngestionId" not in header for header in headers)
         mock_create_online_ingestion.assert_not_called()
         job_mock.run.assert_called_once()
@@ -10173,7 +10566,9 @@ class TestPython:
             fg = self._make_fg(
                 primary_key=["id"], event_time="ts", ttl=3600, ttl_enabled=True
             )
-            pdf_ts, pld_ts = self._make_ts_utc([datetime(2000, 1, 1), datetime.now()])
+            pdf_ts, pld_ts = self._make_ts_utc(
+                [datetime(2000, 1, 1), datetime.now(timezone.utc)]
+            )
             if use_polars:
                 df = pl.DataFrame(
                     {"id": [1, 2], "val": ["expired", "fresh"], "ts": pld_ts}
@@ -10250,12 +10645,43 @@ class TestPython:
                 ),
             ],
         )
+        def test_ttl_keeps_row_without_event_time_offline(self, use_polars):
+            # Arrange: a null event time cannot be shown unexpired
+            fg = self._make_fg(
+                primary_key=["id"], event_time="ts", ttl=3600, ttl_enabled=True
+            )
+            pdf_ts, pld_ts = self._make_ts_utc([None, datetime.now(timezone.utc)])
+            if use_polars:
+                df = pl.DataFrame({"id": [1, 2], "ts": pld_ts})
+            else:
+                df = pd.DataFrame({"id": [1, 2], "ts": pdf_ts})
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+
+            # Assert: strict booleans, which the online ingestion count sums
+            assert flags == [False, True]
+
+        @pytest.mark.parametrize(
+            "use_polars",
+            [
+                False,
+                pytest.param(
+                    True,
+                    marks=pytest.mark.skipif(
+                        not HAS_POLARS, reason="polars not installed"
+                    ),
+                ),
+            ],
+        )
         def test_ttl_keeps_all_rows_when_none_expired(self, use_polars):
             # Arrange: all rows are fresh
             fg = self._make_fg(
                 primary_key=["id"], event_time="ts", ttl=3600, ttl_enabled=True
             )
-            pdf_ts, pld_ts = self._make_ts_utc([datetime.now(), datetime.now()])
+            pdf_ts, pld_ts = self._make_ts_utc(
+                [datetime.now(timezone.utc), datetime.now(timezone.utc)]
+            )
             if use_polars:
                 df = pl.DataFrame({"id": [1, 2], "val": ["a", "b"], "ts": pld_ts})
             else:
@@ -10517,3 +10943,114 @@ class TestPython:
             constants.FEATURE_LOGGING.PREFIX_PREDICTIONS + "label" not in row
             for row in log_vectors
         )
+
+    def test_profile_by_spark_waits_on_the_execution_the_backend_started(self, mocker):
+        # The feature group statistics job is shared with the ingestion trigger, so the
+        # client must wait on the execution the compute endpoint started, not on the
+        # job's latest execution.
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.util._get_job_url")
+        started_job = job.Job(
+            id=1,
+            name="fg_1_compute_stats",
+            creation_time=None,
+            config={},
+            job_type="PYSPARK",
+            creator=None,
+            executions={"id": 7, "state": "INITIALIZING"},
+        )
+        mock_stat_api = mocker.patch("hsfs.core.statistics_api.StatisticsApi")
+        mock_stat_api.return_value._compute.return_value = started_job
+        wait = mocker.patch.object(
+            started_job._execution_engine, "_wait_until_finished"
+        )
+        last_execution = mocker.patch.object(started_job._job_api, "last_execution")
+
+        result = python.Engine()._profile_by_spark(
+            mocker.Mock(feature_store_id=99, ENTITY_TYPE="featuregroups")
+        )
+
+        assert result is started_job
+        assert wait.call_args.kwargs["execution"].id == 7
+        last_execution.assert_not_called()
+        assert mock_stat_api.return_value._compute.call_args.kwargs == {
+            "end_commit_time": None
+        }
+
+    def test_profile_by_spark_asks_for_the_given_commit(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.util._get_job_url")
+        started_job = job.Job(
+            id=1,
+            name="fg_1_compute_stats",
+            creation_time=None,
+            config={},
+            job_type="PYSPARK",
+            creator=None,
+            executions={"id": 7, "state": "INITIALIZING"},
+        )
+        mock_stat_api = mocker.patch("hsfs.core.statistics_api.StatisticsApi")
+        mock_stat_api.return_value._compute.return_value = started_job
+        mocker.patch.object(started_job._execution_engine, "_wait_until_finished")
+        fg = mocker.Mock(feature_store_id=99, ENTITY_TYPE="featuregroups")
+
+        python.Engine()._profile_by_spark(fg, end_commit_time=1700000000000)
+
+        mock_stat_api.return_value._compute.assert_called_once_with(
+            fg, end_commit_time=1700000000000
+        )
+
+    def test_profile_by_spark_falls_back_to_the_latest_execution(self, mocker):
+        # A backend that returns the job alone gets the previous behaviour.
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.util._get_job_url")
+        started_job = job.Job(
+            id=1,
+            name="fg_1_compute_stats",
+            creation_time=None,
+            config={},
+            job_type="PYSPARK",
+            creator=None,
+        )
+        mock_stat_api = mocker.patch("hsfs.core.statistics_api.StatisticsApi")
+        mock_stat_api.return_value._compute.return_value = started_job
+        wait_for_job = mocker.patch.object(started_job, "_wait_for_job")
+
+        python.Engine()._profile_by_spark(
+            mocker.Mock(feature_store_id=99, ENTITY_TYPE="featuregroups")
+        )
+
+        wait_for_job.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        "executions, expected_id",
+        [
+            ({"id": 7, "state": "INITIALIZING"}, 7),
+            ({"count": 1, "items": [{"id": 8, "state": "INITIALIZING"}]}, 8),
+            ({"count": 0, "items": []}, None),
+            (
+                {"href": "https://host/hopsworks-api/api/project/1/jobs/j/executions"},
+                None,
+            ),
+            ([{"id": 7, "state": "INITIALIZING"}], 7),
+            ([], None),
+            (None, None),
+        ],
+    )
+    def test_started_execution_reads_both_response_shapes(
+        self, mocker, executions, expected_id
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        started_job = job.Job(
+            id=1,
+            name="fg_1_compute_stats",
+            creation_time=None,
+            config={},
+            job_type="PYSPARK",
+            creator=None,
+            executions=executions,
+        )
+
+        started = python.Engine._started_execution(started_job)
+
+        assert (started.id if started is not None else None) == expected_id

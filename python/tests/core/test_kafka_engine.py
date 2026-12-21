@@ -31,6 +31,15 @@ if constants.HAS_CONFLUENT_KAFKA:
     from confluent_kafka.admin import PartitionMetadata, TopicMetadata
 
 
+@pytest.fixture
+def _restore_avro_flags():
+    """Put back the avro flags a test changes and the kafka_engine it reloads with them."""
+    saved = constants.HAS_AVRO, constants.HAS_FAST_AVRO
+    yield
+    constants.HAS_AVRO, constants.HAS_FAST_AVRO = saved
+    importlib.reload(kafka_engine)
+
+
 class TestKafkaEngine:
     def test_kafka_produce(self, mocker):
         # Arrange
@@ -90,6 +99,7 @@ class TestKafkaEngine:
         assert len(result) == 2
         assert result == {"one": b"1", "two": b"2"}
 
+    @pytest.mark.usefixtures("_restore_avro_flags")
     def test_get_encoder_func(self, mocker):
         # Arrange
         mock_json_loads = mocker.patch("json.loads")
@@ -112,6 +122,7 @@ class TestKafkaEngine:
         assert mock_json_loads.call_count == 0
         assert mock_avro_schema_parse.call_count == 1
 
+    @pytest.mark.usefixtures("_restore_avro_flags")
     def test_get_encoder_func_fast(self, mocker):
         # Arrange
         mock_avro_schema_parse = mocker.patch("avro.schema.parse")
@@ -981,12 +992,12 @@ class TestKafkaEngine:
         # Act
         results = kafka_engine._get_headers(fg, num_entries=10, storage="offline")
 
-        # Assert: an offline-only write reaches no online store, so it gets no online
-        # ingestion to report progress against.
+        # Assert: an offline-only write reaches no online store, so it gets no online ingestion to report progress against.
+        # b"0" is what OnlineFS 2.3 skips too.
         assert results == {
             "featureGroupId": b"111",
             "projectId": b"234",
-            "storage": b"offline",
+            "storage": b"0",
             "subjectId": b"823",
         }
         mock_online_ingestion_api.return_value._create_online_ingestion.assert_not_called()
@@ -1123,7 +1134,7 @@ class TestKafkaEngine:
 
         # Act
         kafka_engine._wait_for_online_ingestion(
-            fg, {"storage": b"offline"}, {"wait_for_online_ingestion": True}
+            fg, {"storage": b"0"}, {"wait_for_online_ingestion": True}
         )
 
         # Assert: an offline-only write has no online ingestion, and waiting on any other

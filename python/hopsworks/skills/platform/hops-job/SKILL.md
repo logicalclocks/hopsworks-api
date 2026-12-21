@@ -42,6 +42,9 @@ hops job deploy feature-pipeline feature_pipeline.py \
   --env python-feature-pipeline --cron @daily --run --wait --overwrite
 ```
 
+`--description '<text>'` sets the job's description in the same call; later,
+`hops job describe <name> '<text>'` changes it.
+
 Key fact: a job created without an environment silently takes the job type's
 default. Name it with `--env` on `hops job create` or `hops job deploy`, or,
 from a program, via the SDK:
@@ -55,15 +58,43 @@ job = api.create_job(name="feature-pipeline", config=config)
 job.run(await_termination=True)
 ```
 
-`hops job deploy` sets no memory or cores (a Python job gets the default,
-2048 MB and 1 core). Set them once after the deploy; a later `--overwrite`
-deploy keeps them:
+A Python or Docker job gets 1 core and 2048 MB unless the deploy sizes it.
+Size a job that embeds, trains or reads a large table when you deploy it; a
+later deploy that names no size, such as one with a fixed script, keeps the
+job's cores, memory and GPUs, and its description and LLM model:
+
+```bash
+hops job deploy telco-churn-features feature_pipeline.py --env python-feature-pipeline --cores 4 --memory 8192
+```
+
+`--gpus` asks for GPUs. A Spark job is sized by its `spark.*` settings, not by
+these options. From Python:
 
 ```python
 job = hopsworks.login().get_job_api().get_job("telco-churn-features")
 job.config["resourceConfig"]["memory"] = 4096      # MB; "cores" beside it
 job.save()
 ```
+
+To give one run more (a backfill, a retry after an out-of-memory kill) without
+changing the job, pass the fields to change for that run only. Everything not
+given, and every later run, keeps the job's values:
+
+```python
+job.run(resources={"resourceConfig": {"memory": 16384, "gpus": 1}})
+```
+
+```bash
+hops job run telco-churn-features --resources '{"resourceConfig": {"memory": 16384}}'
+```
+
+The names are those of `job.config`: `resourceConfig` and `hopsfsMountConfig`
+for Python, ingestion and agent jobs, `spark.executor.memory`,
+`spark.executor.instances`, ... for Spark, `workerMemory`, `workerGpus`, ... for
+Ray. `execution.resources` shows what a run was given.
+
+To choose the LLM the job's code gets from the project's LLM gateway, set the `llm` key of the config to `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`, a model listed by `project.get_model_serving().get_llm_models()`; leave it out to follow the project default model. `hops job deploy` takes it as `--llm <source>:<id>`.
+Inside the job, `project.get_model_serving().get_workload_llm_client()` returns an OpenAI client and the model name.
 
 Pick the environment for the job's role: `python-feature-pipeline` (feature
 pipelines), `pandas-training-pipeline` (training). Inference environments (e.g.
@@ -105,6 +136,13 @@ the job inserts: `fg.statistics_config = False; fg.update_statistics_config()`.
 Statistics a project needs are computed by a Spark job of their own, scheduled
 where it is wanted.
 
+## Arguments
+
+A job's argument string (`--args`, `defaultArgs`) is split on whitespace and
+quotes are passed through as characters, so `--description 'run 3'` reaches
+the program as `'run`, `3'` and argparse fails. Keep every value free of
+spaces (`run3_baseline`), or put free text in the bundle instead.
+
 ## Windows and backfill
 
 A scheduled program processes one data window per fire. The scheduler sets
@@ -140,10 +178,19 @@ interval with the same two variables set, so there is one code path.
 hops job backfill telco-churn-features --start-time 2025-01-01 --end-time 2026-09-01 --wait
 ```
 
+`--start-time` is not the first run: that is the first time the cron fires after
+it, for the interval that ends then (hourly from 09:00 first runs at 10:00, for
+09:00 to 10:00). `hops job schedule` prints the next run; with `--catchup` and a start
+in the past it starts the first missed window at once and prints the next missed one.
+
 `--catchup` with `--max-catchup-runs` replays fires missed during an outage
 instead of skipping them; `--max-active-runs 1` (the default) keeps a slow run
 from overlapping the next. Write the program so a replayed or retried window is
 an upsert on the sink's primary key and event time, never a duplicate.
+
+In a scheduled or backfill run, `fg.read()` without `start_time` and `end_time` reads only the window from a feature group that has an event time, whether one variable is set or both.
+A program that needs the whole feature group, such as a lookup table or the full entity population, calls `fg.read(all_rows=True)` and never clears the variables.
+`all_rows=True` together with `start_time` or `end_time` raises.
 
 ## Continuous jobs
 
@@ -170,7 +217,7 @@ hops job history telco-churn-usage-stream      # the check is a RUNNING executio
 hops job stop telco-churn-usage-stream
 ```
 
-Hopsworks jobs have no restart policy. Whatever checks the system (`/hops verify`,
+Hopsworks jobs have no restart policy. Whatever checks the system (`/hops-build verify`,
 `/hops status`) looks for a running execution and, when there is none, reports it
 and starts it again with `hops job run`; the failure alert covers the time in
 between. A continuous job holds a driver and its executors for as long as it

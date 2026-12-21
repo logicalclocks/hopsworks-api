@@ -15,27 +15,34 @@ is measured the same way. There is no inference: checks derived from whatever a
 task happened to declare would make two tasks in one suite incomparable, which
 is the thing a suite exists to prevent.
 
-**Nothing here executes caller-supplied code.** ``FunctionEvaluator`` is
-deliberately absent: it wraps a Python callable, and resolving one from a
-string in a task row would turn "author a task" into "run code in the job".
-Deterministic Python evaluators remain available to code that builds a run
-directly.
+**The spec never carries code.** A ``python`` row names a file in the project,
+a repository, or a module in the job's environment, and every check the source
+declares with ``@check`` runs, each reported under its own name; the code is
+resolved by the job, which runs as the project, from a place a project member
+already had to be able to write. Checks live on suites
+and in the library and never on tasks, so a task promoted from production or
+imported from a file cannot bring one in. ``FunctionEvaluator`` stays the
+in-process wrapper for code that builds a run directly.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 from .evaluators import (
     ContainsEvaluator,
     Evaluator,
     ExactMatchEvaluator,
+    FilePartContainsEvaluator,
+    FilePartRegexEvaluator,
     HumanReviewEvaluator,
     JsonSchemaEvaluator,
     NoToolErrorEvaluator,
     RegexEvaluator,
+    ResponsePartEvaluator,
     SkippedEvaluator,
     SqlStateEvaluator,
     ToolArgumentEvaluator,
@@ -46,10 +53,13 @@ from .evaluators import (
     UnnecessaryToolEvaluator,
 )
 from .judge_config import (
+    HOPSWORKS,
     JudgeConfigError,
     _api_key_for,
     _api_key_source,
     _completer_for,
+    _gateway_unusable,
+    _judge_provider_of,
     _parse_judge_config,
 )
 
@@ -82,6 +92,10 @@ SPEC_TYPES = (
     "pairwise",
     "sql_state",
     "human_review",
+    "python",
+    "response_part",
+    "file_part_contains",
+    "file_part_regex",
 )
 
 
@@ -94,9 +108,30 @@ def _one(
     *,
     judge_completer: Callable[[str], str] | None,
     query: Callable[[str], Any] | None,
+    sources: Any = None,
+    judge_model: str = "",
 ) -> Evaluator | None:
     kind = str(entry.get("type") or "").strip()
     name = str(entry.get("name") or kind or "evaluator")
+
+    if kind == "python":
+        # Imported here: the checks module pulls in the loader plumbing, and a
+        # suite without a custom check should not need it.
+        from .checks import PythonSourceEvaluator, _parse_source, _validate_entry
+
+        try:
+            _validate_entry(entry)
+            source = _parse_source(entry)
+        except ValueError as err:
+            raise SpecError(str(err)) from err
+        return PythonSourceEvaluator(
+            name,
+            source,
+            only=entry.get("only"),
+            exclude=entry.get("exclude"),
+            params=entry.get("params"),
+            sources=sources,
+        )
 
     if kind == "exact_match":
         return ExactMatchEvaluator(
@@ -111,7 +146,7 @@ def _one(
         return RegexEvaluator(
             pattern=str(pattern),
             name=name,
-            should_match=bool(entry.get("should_match", True)),
+            should_match=_flag(entry.get("should_match"), True, "should_match"),
         )
     if kind == "json_schema":
         keys = entry.get("required_keys") or entry.get("requiredKeys") or []
@@ -148,6 +183,50 @@ def _one(
         return ToolLatencyEvaluator(
             max_ms=float(budget), tool=str(entry.get("tool") or ""), name=name
         )
+    if kind in ("response_part", "file_part_contains", "file_part_regex"):
+        filters = {
+            "media_type": str(entry.get("media_type") or ""),
+            "name_pattern": str(entry.get("name_pattern") or ""),
+        }
+        try:
+            if kind == "response_part":
+                return ResponsePartEvaluator(
+                    name=name,
+                    part_type=str(entry.get("part_type") or "any"),
+                    min_count=_count(entry.get("min_count"), 1, "min_count"),
+                    max_count=(
+                        None
+                        if entry.get("max_count") is None
+                        else _count(entry.get("max_count"), 0, "max_count")
+                    ),
+                    **filters,
+                )
+            if kind == "file_part_contains":
+                expected = entry.get("expected")
+                return FilePartContainsEvaluator(
+                    name=name,
+                    expected=None if expected in (None, "") else str(expected),
+                    **filters,
+                )
+            pattern = entry.get("pattern")
+            if not pattern:
+                raise SpecError("a file_part_regex evaluator needs a pattern")
+            return FilePartRegexEvaluator(
+                str(pattern),
+                name=name,
+                should_match=_flag(entry.get("should_match"), True, "should_match"),
+                **filters,
+            )
+        except re.error as err:
+            # Saved through a validator that reads another dialect, so a
+            # pattern can reach a run that cannot compile it. The check then
+            # reports that it could not run, on every trial, rather than the
+            # run ending before the first one.
+            return SkippedEvaluator(
+                name, kind, f"not a valid regular expression: {err}"
+            )
+        except ValueError as err:
+            raise SpecError(str(err)) from err
     if kind == "human_review":
         return HumanReviewEvaluator(prompt=str(entry.get("prompt") or ""), name=name)
     if kind == "sql_state":
@@ -178,7 +257,9 @@ def _one(
             raise SpecError(str(err)) from err
 
         completer = judge_completer
-        if config.model or entry.get("provider"):
+        # A check of its own when it names a model or a provider; whitespace names
+        # neither, as the backend reads it too, and grades with the job's judge.
+        if config.model or _judge_provider_of(entry):
             api_key = _api_key_for(config)
             if api_key:
                 completer = _completer_for(config, api_key)
@@ -190,6 +271,14 @@ def _one(
                     config.provider,
                     _api_key_source(config),
                 )
+                if config.provider == HOPSWORKS and _gateway_unusable(config):
+                    # Said as it is: a model the gateway does not route is not a key problem.
+                    return SkippedEvaluator(
+                        name,
+                        kind,
+                        "the project's LLM gateway cannot grade this check: "
+                        + _gateway_unusable(config),
+                    )
                 return SkippedEvaluator(
                     name,
                     kind,
@@ -207,6 +296,11 @@ def _one(
                 name, kind, "no judge model is configured for this deployment"
             )
 
+        if completer is judge_completer and not config.model and judge_model:
+            # Graded by the deployment's judge, so that is the model to record.
+            # Left to the default, a result graded by the project's own model
+            # said it was graded by one that never saw it.
+            config.model = judge_model
         model = config.model or DEFAULT_MODEL
         if kind == "llm_judge":
             return LlmJudgeEvaluator(completer, config, name=name)
@@ -228,17 +322,57 @@ def _one(
     )
 
 
+def _flag(raw: Any, default: bool, key: str) -> bool:
+    """A yes or no from a spec, or the default when absent.
+
+    Refused when it is anything else: ``bool("false")`` is true, so a spec
+    written as JSON with the flag in quotes would run the check inverted.
+    """
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise SpecError(f"{key} must be true or false, not {raw!r}")
+    return raw
+
+
+def _count(raw: Any, default: int, key: str) -> int:
+    """A whole, non-negative count from a spec, or the default when absent."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        raise SpecError(f"{key} must be a whole number")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as err:
+        raise SpecError(f"{key} must be a whole number") from err
+    if value != raw and not (isinstance(raw, str) and raw.strip().isdigit()):
+        raise SpecError(f"{key} must be a whole number")
+    if value < 0:
+        raise SpecError(f"{key} must not be negative")
+    return value
+
+
 def _evaluators_from_spec(
     spec: str | Sequence[dict[str, Any]] | None,
     *,
     judge_completer: Callable[[str], str] | None = None,
     query: Callable[[str], Any] | None = None,
+    sources: Any = None,
+    judge_model: str = "",
 ) -> list[Evaluator]:
     """Every evaluator a spec asks for.
 
     Raises :class:`SpecError` on anything malformed. The caller decides what a
     bad spec means — the backend refuses it at authoring time, so by the time a
     run reads one it should already be valid.
+
+    ``sources`` is the job's :class:`hopsworks_agents.eval.checks._CheckSources`,
+    which resolves where a ``python`` check's code is. Without one, only checks
+    from an importable module can load, and nothing here touches a file or a
+    repository -- which is what lets authoring validate a spec with no I/O.
+
+    ``judge_model`` is the model behind ``judge_completer``, recorded on the
+    results of a check that names none of its own.
     """
     if not spec:
         return []
@@ -256,11 +390,21 @@ def _evaluators_from_spec(
         if not isinstance(entry, dict):
             raise SpecError(f"entry {index + 1} is not an object")
         try:
-            evaluator = _one(entry, judge_completer=judge_completer, query=query)
+            evaluator = _one(
+                entry,
+                judge_completer=judge_completer,
+                query=query,
+                sources=sources,
+                judge_model=judge_model,
+            )
         except SpecError as err:
             raise SpecError(f"entry {index + 1}: {err}") from err
         if evaluator is not None:
             evaluators.append(evaluator)
+    if sources is not None:
+        # Every built-in's name is spoken for before any python source names
+        # its checks, so a declared check never writes over a built-in's row.
+        sources._reserve([e.name for e in evaluators if e.type != "python"])
     return evaluators
 
 
@@ -312,6 +456,8 @@ def _evaluators_for_suite(
     *,
     judge_completer: Callable[[str], str] | None = None,
     query: Callable[[str], Any] | None = None,
+    sources: Any = None,
+    judge_model: str = "",
 ) -> list[Evaluator]:
     """The checks every task in this suite is graded by.
 
@@ -326,5 +472,9 @@ def _evaluators_for_suite(
     measurement stays identical.
     """
     return _evaluators_from_spec(
-        _flatten_rows(suite.evaluators), judge_completer=judge_completer, query=query
+        _flatten_rows(suite.evaluators),
+        judge_completer=judge_completer,
+        query=query,
+        sources=sources,
+        judge_model=judge_model,
     )

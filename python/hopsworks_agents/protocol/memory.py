@@ -28,6 +28,7 @@ NOT pass a memory store — one source of truth for history is enough.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import inspect
 import logging
 import os
@@ -38,9 +39,16 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from hopsworks_apigen import public
+
+from .pending import (
+    _context_filter,
+    _ManagedPendingBase,
+    _PendingQuestions,
+    _ProcessPending,
+)
 
 
 log = logging.getLogger(__name__)
@@ -119,6 +127,10 @@ MESSAGES_FG = "agent_memory_messages"
 CONVERSATIONS_FG = "agent_memory_conversations"
 FACTS_FG = "agent_memory_facts"
 SCHEMA_FG = "agent_memory_schema"
+#: Not a feature group: what a paused conversation waits on, and the request
+#: its resume replays. Operational state, deleted once the questions are
+#: answered, and never read by anyone but the agent. See ``pending.py``.
+PENDING_TABLE = "agent_memory_pending"
 
 ITEMS_TABLE = f"{MESSAGES_FG}_{FEATURE_GROUP_VERSION}"
 CONVERSATIONS_TABLE = CONVERSATIONS_FG
@@ -176,6 +188,20 @@ def _already_exists(err: Exception) -> bool:
 @public
 def new_turn_id() -> str:
     return f"turn_{uuid.uuid4().hex}"
+
+
+def _by_turn_start(rows: list[Any]) -> list[Any]:
+    """Rows in id order, regrouped so each turn's rows are contiguous, turns by their first row.
+
+    Turns of one conversation can run at once (A2A tasks on one context): the
+    first one's answer then lands after the second one's question, and a reader
+    in id order sees the two interleaved. A turn is read as one unit, where it
+    started.
+    """
+    first: dict[Any, int] = {}
+    for row in rows:
+        first.setdefault(row.turn_id, row.id)
+    return sorted(rows, key=lambda row: (first[row.turn_id], row.id))
 
 
 def _utcnow() -> datetime:
@@ -472,6 +498,14 @@ class ChatMemory(ABC):
         self.begin_turn(conversation_id, turn_id, role, content)
         self.end_turn(conversation_id, turn_id)
 
+    def _pending_questions(self) -> _PendingQuestions | None:
+        """Where this store keeps paused conversations, or None to leave them to the process.
+
+        A store shared between replicas keeps them itself, so that the replica
+        a resume reaches knows what the conversation waits on.
+        """
+        return None
+
     @public
     def healthcheck(self) -> bool:
         """Whether the store is currently usable.
@@ -637,7 +671,20 @@ class InMemoryAgentMemory(ChatMemory):
         # on close and are dropped on abandon, so history never shows a
         # question whose answer never arrived
         self._open: dict[str, list[Turn]] = {}
+        # when each open turn began, so a turn lands where it started even
+        # when another turn of the conversation closed before it
+        self._started: dict[str, int] = {}
+        self._ticks = 0
+        # where each stored message's turn began, aligned with _conversations
+        self._starts: dict[str, list[int]] = {}
+        # who each conversation is with and when it last moved, for listing
+        self._subjects: dict[str, str] = {}
+        self._active_at: dict[str, str] = {}
         self._lock = threading.Lock()
+        self._pending = _ProcessPending()
+
+    def _pending_questions(self) -> _PendingQuestions | None:
+        return self._pending
 
     def get(self, conversation_id: str) -> list[Turn]:
         with self._lock:
@@ -655,6 +702,10 @@ class InMemoryAgentMemory(ChatMemory):
     ) -> None:
         with self._lock:
             self._open[turn_id] = [{"role": role, "content": content}]
+            self._ticks += 1
+            self._started[turn_id] = self._ticks
+            if subject:
+                self._subjects[conversation_id] = subject
 
     def record_item(
         self,
@@ -682,16 +733,51 @@ class InMemoryAgentMemory(ChatMemory):
     ) -> None:
         with self._lock:
             buffered = self._open.pop(turn_id, None)
+            started = self._started.pop(turn_id, self._ticks)
             if not buffered or status != TURN_CLOSED:
                 return
             turns = self._conversations.setdefault(conversation_id, [])
-            turns.extend(buffered)
+            starts = self._starts.setdefault(conversation_id, [])
+            # a turn lands after every turn that began before it, so two
+            # turns run at once read back as two turns, not interleaved
+            at = bisect.bisect_right(starts, started)
+            turns[at:at] = buffered
+            starts[at:at] = [started] * len(buffered)
             if len(turns) > self._max:
-                del turns[: len(turns) - self._max]
+                cut = len(turns) - self._max
+                del turns[:cut]
+                del starts[:cut]
+            self._active_at[conversation_id] = datetime.now(timezone.utc).isoformat()
+
+    def list_conversations(
+        self, *, subject: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        with self._lock:
+            listed = [
+                {
+                    "conversation_id": conversation_id,
+                    "message_count": len(turns),
+                    "last_active_at": self._active_at.get(conversation_id),
+                    "subject": self._subjects.get(conversation_id),
+                }
+                for conversation_id, turns in self._conversations.items()
+                if subject is None or self._subjects.get(conversation_id) == subject
+            ]
+        listed.sort(key=lambda c: c["last_active_at"] or "", reverse=True)
+        return listed[:limit]
+
+    def conversation_subject(self, conversation_id: str) -> str | None:
+        with self._lock:
+            return self._subjects.get(conversation_id)
 
     def clear(self, conversation_id: str) -> None:
         with self._lock:
             self._conversations.pop(conversation_id, None)
+            self._starts.pop(conversation_id, None)
+            self._subjects.pop(conversation_id, None)
+            self._active_at.pop(conversation_id, None)
+        # the conversation's own record and those of its A2A tasks
+        self._pending._clear_context(conversation_id)
 
 
 class ManagedMemoryService(ChatMemory):
@@ -819,6 +905,7 @@ class ManagedMemoryService(ChatMemory):
         self._meta = None
         self._sessions = None
         self._state = None
+        self._pending_table = None
         # a failed connect blocks retries until this monotonic deadline, with
         # exponential backoff — never permanently (see _ensure_engine)
         self._init_failed_until = 0.0
@@ -1044,6 +1131,7 @@ class ManagedMemoryService(ChatMemory):
                     UniqueConstraint,
                     create_engine,
                 )
+                from sqlalchemy.dialects.mysql import MEDIUMTEXT
 
                 url = self._url or deployment_mysql_url()
                 deployment = self._resolve_deployment_id()
@@ -1142,6 +1230,29 @@ class ManagedMemoryService(ChatMemory):
                         Column("created_at", DateTime, nullable=False),
                         Column("last_active_at", DateTime, nullable=False),
                     )
+                # What paused conversations wait on, shared by the replicas.
+                # MEDIUMTEXT on MySQL: the paused request carries inline
+                # images and files, and TEXT stops at 64 KB. Hopsworks creates
+                # this table itself, as an agent's database user may not.
+                pending = Table(
+                    _companion(PENDING_TABLE, suffix),
+                    metadata,
+                    Column("deployment_id", String(64), primary_key=True),
+                    Column("conversation_id", String(255), primary_key=True),
+                    Column(
+                        "request",
+                        Text().with_variant(MEDIUMTEXT(), "mysql"),
+                        nullable=False,
+                    ),
+                    # bumped by every write and claim: a claim names the
+                    # version it read, so two replicas cannot both take it
+                    Column("version", Integer, nullable=False),
+                    # set while a resume replays the turn; see pending.py
+                    Column("claimed_at", DateTime, nullable=True),
+                    Column("expires_at", DateTime, nullable=False),
+                    Column("created_at", DateTime, nullable=False),
+                    Column("updated_at", DateTime, nullable=False),
+                )
                 state = None
                 if self._long_term:
                     # long-term memory only
@@ -1210,6 +1321,7 @@ class ManagedMemoryService(ChatMemory):
                 self._meta = meta
                 self._sessions = sessions
                 self._state = state
+                self._pending_table = self._usable_pending_table(engine, pending)
                 log.info(
                     "ManagedMemoryService ready (table=%s, schema_version=%d)",
                     table_name,
@@ -1364,11 +1476,40 @@ class ManagedMemoryService(ChatMemory):
         except Exception:  # noqa: BLE001
             log.exception("Memory read failed; returning empty history")
             return []
-        turns = [{"role": r.role, "content": r.content} for r in reversed(rows)]
+        turns = [
+            {"role": r.role, "content": r.content}
+            for r in _by_turn_start(list(reversed(rows)))
+        ]
         if count is not None:
             with self._lock:
                 self._cache[conversation_id] = (key, list(turns))
         return turns
+
+    def _usable_pending_table(self, engine, pending):
+        """The pending table when it is there to write, else None.
+
+        Created above when this store creates its tables, and by Hopsworks
+        otherwise; a platform that predates it leaves paused conversations to
+        the process rather than failing every pause.
+        """
+        from sqlalchemy import inspect as sqlalchemy_inspect
+
+        try:
+            if sqlalchemy_inspect(engine).has_table(pending.name):
+                return pending
+        except Exception:  # noqa: BLE001
+            log.exception("Could not look for %s", pending.name)
+        log.warning(
+            "%s is missing: paused conversations are kept in this process, and "
+            "a resume another replica receives is refused",
+            pending.name,
+        )
+        return None
+
+    def _pending_questions(self) -> _PendingQuestions | None:
+        if not self._ensure_engine() or self._pending_table is None:
+            return None
+        return _ManagedPending(self)
 
     def clear(self, conversation_id: str) -> None:
         """Drop a conversation: its messages **and** its session row.
@@ -1410,6 +1551,21 @@ class ManagedMemoryService(ChatMemory):
                                 self._sessions.c.conversation_id == conversation_id
                             ),
                             self._sessions,
+                        )
+                    )
+                if self._pending_table is not None:
+                    # it holds the paused request, the message among it: the
+                    # conversation's own record and those of its A2A tasks,
+                    # which are keyed under the context (see pending.py)
+                    conn.execute(
+                        self._mine(
+                            self._pending_table.delete().where(
+                                _context_filter(
+                                    self._pending_table.c.conversation_id,
+                                    conversation_id,
+                                )
+                            ),
+                            self._pending_table,
                         )
                     )
         except Exception as err:  # noqa: BLE001
@@ -2029,15 +2185,32 @@ class ManagedMemoryService(ChatMemory):
                         .limit(limit)
                     ).fetchall()
                 ]
-            if not ids:
-                return 0
-            with self._engine.begin() as conn:
-                conn.execute(self._mine(t.delete().where(t.c.id.in_(ids)), t))
+            if ids:
+                with self._engine.begin() as conn:
+                    conn.execute(self._mine(t.delete().where(t.c.id.in_(ids)), t))
         except Exception:  # noqa: BLE001
             log.exception("Pruning expired memory rows failed")
             return 0
-        log.info("Pruned %d expired memory row(s)", len(ids))
-        return len(ids)
+        if ids:
+            log.info("Pruned %d expired memory row(s)", len(ids))
+        return len(ids) + self._prune_pending(now)
+
+    def _prune_pending(self, now) -> int:
+        """Forget paused conversations whose questions can no longer be answered."""
+        p = self._pending_table
+        if p is None:
+            return 0
+        try:
+            with self._engine.begin() as conn:
+                removed = conn.execute(
+                    self._mine(p.delete().where(p.c.expires_at < now), p)
+                ).rowcount
+        except Exception:  # noqa: BLE001
+            log.exception("Pruning expired pending questions failed")
+            return 0
+        if removed:
+            log.info("Pruned %d expired pending question record(s)", removed)
+        return removed or 0
 
     @public
     def transcript(
@@ -2055,7 +2228,7 @@ class ManagedMemoryService(ChatMemory):
             )
         try:
             with self._engine.connect() as conn:
-                rows = conn.execute(stmt.order_by(t.c.id)).fetchall()
+                rows = _by_turn_start(conn.execute(stmt.order_by(t.c.id)).fetchall())
         except Exception:  # noqa: BLE001
             log.exception("Transcript read failed")
             return []
@@ -2803,3 +2976,12 @@ class ManagedMemoryService(ChatMemory):
                 return True
             log.info("Concurrent fold won; retrying with fresh state")
         return False
+
+
+class _ManagedPending(_ManagedPendingBase):
+    """Paused conversations in the managed store's pending table, scoped to its deployment."""
+
+    def __init__(self, service: ManagedMemoryService):
+        super().__init__(
+            service._engine, service._pending_table, service._mine, service._deployment
+        )

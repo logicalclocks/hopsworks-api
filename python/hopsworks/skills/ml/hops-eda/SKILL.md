@@ -44,7 +44,7 @@ python3 ~/.claude/skills/hops-eda/scripts/fv-eda-pyspark.py <fv_name> 1 > eda.md
 ## Ask the user (only when state is ambiguous)
 - Prediction problem type (classification / regression / forecasting).
 - Split strategy: infer it (time-ordered for data that generalises to new
-  periods, grouped by entity for new entities); AskUserQuestion only if unclear.
+  periods, grouped by entity for new entities); AskUserQuestion (`ask_user` in GitHub Copilot) only if unclear.
 
 Sizing: under ~10 GB use Polars; over ~100 GB use PySpark; in between, judgement call.
 

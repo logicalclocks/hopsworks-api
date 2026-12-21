@@ -14,6 +14,9 @@
 #   limitations under the License.
 #
 
+import json
+
+from hopsworks_common import client
 from hopsworks_common.core import environment_api
 
 
@@ -25,6 +28,28 @@ class TestEnvironmentApi:
         mock_client._send_request.return_value = {"name": "myenv"}
         mocker.patch("hopsworks_common.client._get_instance", return_value=mock_client)
         return api
+
+    def test_create_environment_sends_the_description_beside_the_name(self, mocker):
+        """The backend reads the new environment's description from the top level of the body."""
+        # Arrange
+        api = self._api(mocker)
+        mocker.patch.object(api._environment_engine, "_await_environment_command")
+
+        # Act
+        api.create_environment(
+            "myenv",
+            description="my description",
+            base_environment_name="python-feature-pipeline",
+        )
+
+        # Assert
+        sent = client._get_instance()._send_request.call_args.kwargs
+        body = json.loads(sent["data"])
+        assert body == {
+            "name": "myenv",
+            "description": "my description",
+            "baseImage": {"name": "python-feature-pipeline"},
+        }
 
     def test_create_environment_forwards_an_explicit_timeout(self, mocker):
         """The parameter is only worth exposing if it reaches the wait it is meant to bound."""

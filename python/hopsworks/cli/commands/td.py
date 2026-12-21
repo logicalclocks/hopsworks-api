@@ -7,7 +7,7 @@ The underlying SDK API produces two-sided tuples for labelled views
 
 from __future__ import annotations
 
-from pathlib import Path
+import math
 from typing import Any
 
 import click
@@ -121,9 +121,16 @@ def td_compute(
     fv = _get_fv(ctx, feature_view, fv_version)
 
     try:
-        if splits:
+        if "validation" in splits:
+            td_version, _ = fv.create_train_validation_test_split(
+                validation_size=splits["validation"],
+                test_size=splits["test"],
+                description=description,
+                data_format=data_format,
+            )
+        elif splits:
             td_version, _ = fv.create_train_test_split(
-                test_size=splits.get("test") or splits.get("validation") or 0.2,
+                test_size=splits["test"],
                 description=description,
                 data_format=data_format,
             )
@@ -159,11 +166,15 @@ def td_compute(
     help="Training dataset version to retrieve.",
 )
 @click.option(
-    "--split", help='Split to read when the TD was created with a split, e.g. "train".'
+    "--split", type=click.Choice(["train", "validation", "test"]), help="Split to read."
 )
 @click.option("--output", "output_file", type=click.Path(), help="Write to a file.")
 @click.option(
-    "--n", type=int, default=100, show_default=True, help="Max rows to render."
+    "--n",
+    type=click.IntRange(min=0),
+    default=100,
+    show_default=True,
+    help="Max rows to render.",
 )
 @click.pass_context
 def td_read(
@@ -188,40 +199,53 @@ def td_read(
     """
     fv = _get_fv(ctx, feature_view, fv_version)
     try:
-        if split:
-            features, labels = fv.get_train_test_split(
-                training_dataset_version=td_version
-            )
-            df = (
-                features.get(split) or labels.get(split)
-                if isinstance(features, dict)
-                else features
-            )
-        else:
-            features, labels = fv.get_training_data(training_dataset_version=td_version)
-            df = features
+        with output.parquet_read_scope(output_file) as parquet_read:
+            if split is None:
+                features, labels = fv.get_training_data(
+                    training_dataset_version=td_version, dataframe_type="pandas"
+                )
+            else:
+                # Reads only the requested partition of a materialized version.
+                features, labels = fv._get_training_data_split(
+                    td_version, split, dataframe_type="pandas"
+                )
+        df = features
+        if labels is not None:
+            import pandas as pd
+
+            # Different indexes can reorder the first row when pandas aligns them.
+            if not output_file and features.index.equals(labels.index):
+                features = features.head(n)
+                labels = labels.head(n)
+            df = pd.concat([features, labels], axis=1)
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not read training data: {exc}") from exc
 
     if output_file:
-        _write_dataframe(df, output_file)
+        output.write_dataframe(
+            df,
+            output_file,
+            parquet_features=lambda: (
+                parquet_read.training_schema
+                if parquet_read is not None and parquet_read.training_schema is not None
+                else fv.get_training_dataset_schema(td_version)
+            ),
+        )
         output.success("✓ Wrote %d rows to %s", len(df), output_file)
         return
 
-    df = df.head(n)
-    if output.JSON_MODE:
-        output.print_json(df.to_dict(orient="records"))
-        return
-    columns = list(df.columns)
-    rows = [[row[c] for c in columns] for _, row in df.iterrows()]
-    output.print_table(columns, rows)
+    output.print_frame(df.head(n))
 
 
 @td_group.command("delete")
 @click.argument("feature_view")
 @click.argument("fv_version", type=int)
 @click.option(
-    "--td-version", "td_version", type=int, help="Specific TD version to delete."
+    "--td-version",
+    "td_version",
+    # The SDK reads version 0 as no version and deletes every training dataset.
+    type=click.IntRange(min=1),
+    help="Specific TD version to delete.",
 )
 @click.option("--yes", is_flag=True, help="Skip confirmation prompt.")
 @click.pass_context
@@ -450,34 +474,40 @@ def _format_splits(td: Any) -> str:
     return "/".join(parts)
 
 
+def _valid_splits(ratios: dict[str, float]) -> bool:
+    """Whether there is a test split, every ratio is between 0 and 1, and they total 1."""
+    if "test" not in ratios:
+        return False
+    if not all(0 < ratio < 1 for ratio in ratios.values()):
+        return False
+    return math.isclose(sum(ratios.values()), 1)
+
+
 def _parse_splits(spec: str | None) -> dict[str, float]:
     if not spec:
         return {}
     out: dict[str, float] = {}
-    for item in spec.split(","):
+    for item in spec.rstrip().removesuffix(",").split(","):
         item = item.strip()
-        if not item or ":" not in item:
-            continue
         name, _, ratio = item.partition(":")
+        name = name.strip()
+        if name in out or name not in ("train", "validation", "test"):
+            raise click.BadParameter(
+                f"Invalid or duplicate split '{name}'.", param_hint="--split"
+            )
         try:
-            out[name.strip()] = float(ratio)
+            out[name] = float(ratio)
         except ValueError as exc:
             raise click.BadParameter(
                 f"Invalid split ratio '{ratio}': {exc}", param_hint="--split"
             ) from exc
-    return out
-
-
-def _write_dataframe(df: Any, path: str) -> None:
-    suffix = Path(path).suffix.lower()
-    if suffix == ".parquet":
-        df.to_parquet(path, index=False)
-    elif suffix == ".csv":
-        df.to_csv(path, index=False)
-    elif suffix in (".json", ".jsonl"):
-        df.to_json(path, orient="records", lines=(suffix == ".jsonl"))
-    else:
+    if "train" in out and "test" not in out:
+        out["test"] = 1 - sum(out.values())
+    if "train" not in out:
+        out["train"] = 1 - sum(out.values())
+    if not _valid_splits(out):
         raise click.BadParameter(
-            f"Unsupported output format: {suffix}. Use .parquet, .csv, or .json.",
-            param_hint="--output",
+            "Use train and test splits, optionally validation, with positive ratios totaling 1.",
+            param_hint="--split",
         )
+    return out

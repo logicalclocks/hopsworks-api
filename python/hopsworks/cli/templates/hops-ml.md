@@ -92,12 +92,17 @@ independent.
 - **Data.** See *Data sources* below; documents or files for retrieval count as a source.
 - **An app to try the agent?** Yes (recommended) or no. Record
   `app={wanted: <yes|no>, kind: chat, status: pending}`.
-- **Which LLM?** Run `hops deployment list` and offer any LLM deployment it shows first, then a
-  provider endpoint (OpenAI, Anthropic, or another OpenAI-compatible URL) whose key is stored as a
-  project secret: ask the secret's name, never the key. Record
-  `inference={mode: agent, agent: {llm: <{deployment: <name>} or {endpoint: <url>, model: <name>,
-  api_key_secret: <name>}>}, status: pending}`.
-  Agentic systems are captured in full but v1 builds none of them: say so in one line at the end.
+- **Which LLM?** A model of the project's LLM gateway, which the agent calls with its own serving
+  key: never ask for an endpoint or an API key. List the models with
+  `python -c "import hopsworks; print(hopsworks.login().get_model_serving().get_llm_models())"`.
+  When `available` is false, offer nothing. Otherwise offer the project default model first,
+  only when `default_routable` is true and its entry in `models` (same `source` and `id` as
+  `default_model`), if listed, has `apis.chat` true; then the models whose `apis.chat` is true.
+  With no usable model, say who can add one: a cluster administrator publishes the gateway, a
+  Data Owner sets the project default or registers a provider in the project settings, LLM
+  Gateway. Record the pick, `{source: DEFAULT}` or `{source: <source>, id: <id>}`, as
+  `inference.agent.llm`, leaving the rest of `inference` as it is; with no `inference` yet,
+  record `inference={mode: agent, agent: {llm: <pick>}, status: pending}`.
 
 ### Data sources
 
@@ -122,7 +127,8 @@ data** (when there is no data yet). Record one `requirements.data_sources+=` ent
   ```bash
   ( read -rsp 'Snowflake password: ' HOPSWORKS_DS_SNOWFLAKE_PASSWORD; echo
     export HOPSWORKS_DS_SNOWFLAKE_PASSWORD
-    hops datasource create snowflake <name> --url <url> --user <user> ... )
+    hops datasource create snowflake acme_snowflake --url "https://ACCOUNT.snowflakecomputing.com" --user USER \
+      --database DATABASE --schema SCHEMA --warehouse WAREHOUSE )
   ```
 
   Never print `--password -` for a terminal: it echoes what is typed. Ask the user to say when it
@@ -142,7 +148,9 @@ an app is wanted; it always gets a Python app with a JavaScript UI. The options 
 console), **GIS military infrastructure
 finder** (`gis-example`, real-time, a pretrained model with no feature or training pipeline), **Hops
 Run with Kumo Tabular** (`run-example`, real-time, a pretrained model served as a deployment, with no
-feature or training pipeline) and **Help desk agent** (`helpdesk-example`, agentic); use each `label`
+feature or training pipeline), **Gardening machine leasing** (`leasing-example`, real-time, XGBoost
+and Kumo Tabular in the app on a feature view's custom transformations, retrained on simulated
+outcomes) and **Help desk agent** (`helpdesk-example`, agentic); use each `label`
 as the option's description. Create it with the
 example's own slug, which writes its whole `system.yaml`, then record the target:
 

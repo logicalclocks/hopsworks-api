@@ -53,15 +53,44 @@ def _table_dir(project_name: str, name: str, version: int) -> Path:
     )
 
 
+def _changes_rows(action: dict) -> bool:
+    for key in ("add", "remove"):
+        if key in action and action[key].get("dataChange", True):
+            return True
+    return False
+
+
+def _commit_time(path: Path) -> datetime | None:
+    """The time of the Delta commit at `path`, or None when it changed no rows."""
+    timestamp = None
+    changed = False
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            action = json.loads(line)
+            if "commitInfo" in action:
+                info = action["commitInfo"]
+                timestamp = info.get("inCommitTimestamp", info.get("timestamp"))
+            if _changes_rows(action):
+                changed = True
+            if timestamp is not None and changed:
+                return datetime.fromtimestamp(timestamp / 1000, timezone.utc)
+        if not changed:
+            return None
+        # commitInfo is optional in older Delta logs.
+        modified = os.fstat(stream.fileno()).st_mtime
+        return datetime.fromtimestamp(modified, timezone.utc)
+
+
 def _last_delta_commit(table: Path) -> datetime | None:
-    """The time of the latest commit in a Delta table's log, or None."""
+    """The time of the latest retained commit that changed the table's rows."""
     log = table / "_delta_log"
-    commits = sorted(log.glob("*.json")) if log.is_dir() else []
-    for path in reversed(commits[-5:]):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            info = json.loads(line).get("commitInfo") if line.strip() else None
-            if info and info.get("timestamp"):
-                return datetime.fromtimestamp(info["timestamp"] / 1000, timezone.utc)
+    commits = sorted(path for path in log.glob("*.json") if path.stem.isdigit())
+    for path in reversed(commits):
+        committed = _commit_time(path)
+        if committed is not None:
+            return committed
     return None
 
 
@@ -121,12 +150,19 @@ def _table(project: Any, conn: Any, table: dict, doc: dict, now: datetime) -> di
     fact["layout"] = _layout(path)
     problems = []
     target = _freshness(doc, table)
-    if kind in ("bronze", "silver", "gold") and written and target:
-        age = (now - written) / timedelta(hours=1)
-        fact["age_hours"] = round(age, 1)
+    if kind in ("bronze", "silver", "gold", "semantic") and target:
         fact["max_age_hours"] = target
-        if age > target:
-            problems.append(f"stale: last written {age:.0f} h ago, target {target} h")
+        if written is None:
+            problems.append(
+                f"freshness unknown: no retained data-changing commit, target {target} h"
+            )
+        else:
+            age = (now - written) / timedelta(hours=1)
+            fact["age_hours"] = round(age, 1)
+            if age > target:
+                problems.append(
+                    f"stale: last written {age:.0f} h ago, target {target} h"
+                )
     layout = fact["layout"] or {}
     if (
         layout.get("active_files", 0) >= SMALL_FILES_MIN
@@ -195,6 +231,8 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         for r in j["runs"]
         if r.get("final_status") in ("FAILED", "KILLED")
     )
+    # A failure that a later run of the same job recovered from is listed, not counted against the layer.
+    failing = health.failing_jobs(jobs)
     # A job that is gone or cannot be listed has no runs to fail.
     broken = [j["name"] for j in jobs if j.get("missing") or j.get("error")]
     troubled = [t["name"] for t in tables if t.get("problems")]
@@ -208,14 +246,15 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         "generated": now.isoformat(timespec="seconds"),
         "hours": hours,
         "overall": "failing"
-        if (failed or broken) and troubled
+        if (failing or broken) and troubled
         else "degraded"
-        if failed or broken or troubled
+        if failing or broken or troubled
         else "healthy",
         "counts": {
             "jobs": len(jobs),
             "runs": sum(len(j["runs"]) for j in jobs),
             "failed_runs": failed,
+            "failing_jobs": len(failing),
             "broken_jobs": len(broken),
             "services": 0,
             "unhealthy_services": 0,

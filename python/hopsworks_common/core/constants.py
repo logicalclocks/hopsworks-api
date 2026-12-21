@@ -28,6 +28,11 @@ avro_not_installed_message = (
     "You will need to restart your kernel if applicable."
 )
 
+# hopsworks-native, the Rust extension the Linux x86_64 wheel carries as hopsworks_common._native
+HAS_HOPSWORKS_NATIVE: bool = (
+    importlib.util.find_spec("hopsworks_common._native") is not None
+)
+
 # Confluent Kafka
 HAS_CONFLUENT_KAFKA: bool = importlib.util.find_spec("confluent_kafka") is not None
 confluent_kafka_not_installed_message = (
@@ -103,6 +108,15 @@ polars_not_installed_message = (
     "If you want to use Polars with Hopsworks you can install the corresponding extra via "
     """'`pip install "hopsworks[polars]"`. '"""
     "You can also install polars directly in your environment with `pip install polars`. "
+    "You will need to restart your kernel if applicable."
+)
+
+HAS_OPENAI: bool = importlib.util.find_spec("openai") is not None
+openai_not_installed_message = (
+    "OpenAI package not found. "
+    "If you want to use the OpenAI client with Hopsworks you can install the corresponding extra via "
+    '`pip install "hopsworks[openai]"`. '
+    "You can also install openai directly in your environment with `pip install openai`. "
     "You will need to restart your kernel if applicable."
 )
 

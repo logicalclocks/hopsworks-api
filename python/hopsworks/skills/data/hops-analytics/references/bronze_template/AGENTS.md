@@ -1,6 +1,6 @@
 # A bronze analytics layer of generated data, built from system.yaml
 
-This directory is a bronze layer on Hopsworks, built with Claude Code by `/hops-bronze <slug>` (a blueprint under the Factory's **From Template > Analytics** in the Hopsworks UI), where `<slug>` is this directory's name.
+This directory is a bronze layer on Hopsworks, built by Claude Code or GitHub Copilot running `/hops-bronze <slug>` (a blueprint under the Factory's **From Template > Analytics** in the Hopsworks UI), where `<slug>` is this directory's name.
 `system.yaml` is the specification: the generator program, the bronze tables it writes, the jobs that run it and their schedules, and the decisions the build made.
 The skill **hops-analytics** describes the analytics layers; silver and gold layers are built on these tables from the Factory's **From Template > Analytics**.
 
@@ -16,6 +16,7 @@ With `layer.repo.url: local` the code stays in Hopsworks: commit, never push.
 Every bronze table is an offline Delta feature group, written only by this layer's jobs and tagged `analytics_table` with `layer: bronze` and the lifecycle in `system.yaml`.
 The generator writes raw data on purpose: duplicate deliveries, nested JSON, rows that change over time.
 Never clean it here; cleansing is the silver layer's job.
+A generator may also write fact tables, tagged `layer: gold`, with one row per key, for the metrics its semantic layer defines in `dbt/`: metrics are never defined on the raw tables, which count duplicates and every version of a row.
 
 ## Incremental runs
 

@@ -26,6 +26,7 @@ from hsfs.core import (
     feature_group_api,
     partition_grains,
     partition_transforms,
+    training_snapshot,
 )
 
 
@@ -148,9 +149,23 @@ class HudiEngine:
         location = self._feature_group.prepare_spark_location()
 
         hudi_options = self._setup_hudi_read_opts(hudi_fg_alias, read_options)
-        self._spark_session.read.format(self.HUDI_SPARK_FORMAT).options(
-            **hudi_options
-        ).load(location).createOrReplaceTempView(hudi_fg_alias.alias)
+        pinned_instant = getattr(hudi_fg_alias, "left_feature_group_end_version", None)
+        try:
+            df = (
+                self._spark_session.read.format(self.HUDI_SPARK_FORMAT)
+                .options(**hudi_options)
+                .load(location)
+            )
+        except Exception as e:
+            # Hudi names the instant it cannot travel to once the cleaner or archival removed it
+            if pinned_instant is not None and str(pinned_instant) in str(e):
+                raise training_snapshot._missing(
+                    self._feature_group,
+                    pinned_instant,
+                    hudi_fg_alias.left_feature_group_end_timestamp,
+                ) from e
+            raise
+        df.createOrReplaceTempView(hudi_fg_alias.alias)
 
     def _write_hudi_dataset(self, dataset, save_mode, operation, write_options):
         partition_transforms._require_writable(self._feature_group)
@@ -331,8 +346,28 @@ class HudiEngine:
             write_options, spark_context._jsc
         )
 
+    # Read options that would open a pinned read at another instant.
+    PINNED_CONFLICTING_OPTIONS = {
+        "as.of.instant",
+        "hoodie.datasource.query.type",
+        "hoodie.datasource.read.begin.instanttime",
+        "hoodie.datasource.read.end.instanttime",
+    }
+
     def _setup_hudi_read_opts(self, hudi_fg_alias, read_options):
-        if hudi_fg_alias.left_feature_group_end_timestamp is None and (
+        pinned_instant = getattr(hudi_fg_alias, "left_feature_group_end_version", None)
+        if (
+            pinned_instant is not None
+            and not hudi_fg_alias.left_feature_group_start_timestamp
+        ):
+            training_snapshot._reject_time_travel_options(
+                self._feature_group, read_options, self.PINNED_CONFLICTING_OPTIONS
+            )
+            hudi_options = {
+                self.HUDI_QUERY_TYPE_OPT_KEY: self.HUDI_QUERY_TYPE_SNAPSHOT_OPT_VAL,
+                self.HUDI_QUERY_TIME_TRAVEL_AS_OF_INSTANT: str(pinned_instant),
+            }
+        elif hudi_fg_alias.left_feature_group_end_timestamp is None and (
             hudi_fg_alias.left_feature_group_start_timestamp is None
             or hudi_fg_alias.left_feature_group_start_timestamp == 0
         ):
@@ -419,4 +454,10 @@ class HudiEngine:
                 oldest_commit.getCompletionTime()
             ),
             table_size=table_size,
+            table_version=_instant_number(latest_commit.getCompletionTime()),
         )
+
+
+def _instant_number(instant: str | None) -> int | None:
+    """A Hudi instant (yyyyMMddHHmmssSSS) as the number the backend records as the table version."""
+    return int(instant) if instant and instant.isdigit() else None

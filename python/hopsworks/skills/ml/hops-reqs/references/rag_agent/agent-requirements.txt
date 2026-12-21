@@ -1,0 +1,8 @@
+# Installed into <slug>-agent-env (a clone of python-agent-pipeline), for the
+# agent deployment. The base ships the Hopsworks agent SDK
+# (hopsworks_agents.protocol with its agents and agents-memory extras), LangGraph,
+# langchain-openai, the OpenInference LangChain instrumentation, OpenTelemetry
+# and CPU torch, so only the embedding library is pinned here: the same
+# sentence-transformers as requirements.txt, so documents and queries are
+# embedded by the same library version.
+sentence-transformers==6.1.0

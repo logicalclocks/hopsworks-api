@@ -38,6 +38,7 @@ from hsml.client.istio.utils.infer_type import (
     InferRequest,
 )
 from hsml.constants import INFERENCE_ENDPOINTS as IE
+from hsml.constants import PREDICTOR
 
 
 _logger = logging.getLogger(__name__)
@@ -152,7 +153,7 @@ class ServingApi:
             name,
         ]
         headers = {"content-type": "application/json"}
-        json_value = json.dumps(value)
+        json_value = tag.Tag._encode(value)
         _client._send_request("PUT", path_params, headers=headers, data=json_value)
 
     def _delete_tag(
@@ -252,6 +253,168 @@ class ServingApi:
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "serving", "vllmImageTags"]
         return _client._send_request("GET", path_params)
+
+    def _get_triton_image_tags(self) -> dict[str, Any]:
+        """Get the Triton Inference Server image tags the cluster advertises.
+
+        Returns:
+            The advertised tags and the default tag; no tags and no default when Triton is not enabled on the cluster.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "serving", "tritonImageTags"]
+        return _client._send_request("GET", path_params)
+
+    def _get_llm_gateway(self) -> dict[str, Any]:
+        """Get the LLM gateway switch and whether the cluster publishes the endpoint.
+
+        Returns:
+            A dict with the keys `enabled`, `available` and `defaultRoutable`, among others.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "serving", "llmGateway"]
+        return _client._send_request("GET", path_params)
+
+    def _get_llm_models(
+        self, project_id: int | None = None, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Get the models the project's workloads can use through its LLM gateway and the project default model.
+
+        Parameters:
+            project_id: The project to read, or `None` for the session's project.
+            timeout: Seconds to wait for the connection and for the answer, or `None` for no limit.
+
+        Returns:
+            The backend's model list, with the keys `available`, `reason`, `items`, `defaultModel` and `defaultRoutable`.
+        """
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            project_id if project_id is not None else _client._project_id,
+            "llm",
+            "models",
+        ]
+        return _client._send_request("GET", path_params, timeout=timeout)
+
+    def _set_llm_default(
+        self, project_id: int, pick: dict[str, str] | None
+    ) -> dict[str, Any]:
+        """Set or clear the project's default model.
+
+        Parameters:
+            project_id: The project whose default changes.
+            pick: The normalized `{"source", "id"}` pick, or `None` to clear the default.
+
+        Returns:
+            The backend's model list, as `_get_llm_models` returns it.
+        """
+        _client = client._get_instance()
+        path_params = ["project", project_id, "llm", "default"]
+        # A missing defaultModel reads as unchanged, so clearing is sent as source NONE.
+        body = {"defaultModel": pick or {"source": "NONE"}}
+        return self._send_switch("PUT", path_params, body)
+
+    def _set_llm_gateway(self, enabled: bool) -> dict[str, Any]:
+        """Switch the LLM gateway on or off for the whole project.
+
+        Parameters:
+            enabled: Whether the LLM gateway serves the project's deployments.
+
+        Returns:
+            A dict with the keys `enabled`, `available` and `defaultRoutable`, among others.
+        """
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "serving", "llmGateway"]
+        return self._send_switch("PUT", path_params, {"enabled": enabled})
+
+    def _set_deployment_llm_gateway(
+        self, deployment_instance: deployment.Deployment, enabled: bool
+    ):
+        """Switch one deployment on or off the LLM gateway.
+
+        Parameters:
+            deployment_instance: Metadata object of the deployment.
+            enabled: Whether the LLM gateway serves the deployment.
+        """
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "serving",
+            deployment_instance.id,
+            "llmGateway",
+        ]
+        return self._send_switch("POST", path_params, {"enabled": enabled})
+
+    def _get_deployment_sharing(
+        self, deployment_instance: deployment.Deployment
+    ) -> dict[str, Any]:
+        """Get the projects a deployment is shared with.
+
+        Parameters:
+            deployment_instance: Metadata object of the deployment.
+
+        Returns:
+            A dict with the keys `allProjects` and `projects` (project names).
+        """
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "serving",
+            deployment_instance.id,
+            "sharing",
+        ]
+        return _client._send_request("GET", path_params)
+
+    def _change_deployment_sharing(
+        self,
+        deployment_instance: deployment.Deployment,
+        all_projects: bool | None,
+        add: list[str],
+        remove: list[str],
+    ) -> dict[str, Any] | None:
+        """Change the projects a deployment is shared with, applied by the backend to what it stores.
+
+        Parameters:
+            deployment_instance: Metadata object of the deployment.
+            all_projects: Whether the deployment is shared with every project; `None` keeps the stored value.
+            add: Names of the projects to share with.
+            remove: Names of the projects to stop sharing with.
+
+        Returns:
+            A dict with the keys `allProjects` and `projects`.
+        """
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "serving",
+            deployment_instance.id,
+            "sharing",
+        ]
+        body: dict[str, Any] = {"add": add, "remove": remove}
+        if all_projects is not None:
+            body["allProjects"] = all_projects
+        return self._send_switch("PATCH", path_params, body)
+
+    def _send_switch(
+        self, method: str, path_params: list, body: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Send a switch or access change and return the response body, if any.
+
+        The backend answers 202 when it stored the change but could not apply it yet; it retries on its own.
+        """
+        _client = client._get_instance()
+        response = _client._send_request(
+            method,
+            path_params,
+            headers={"content-type": "application/json"},
+            data=json.dumps(body),
+            stream=True,
+        )
+        if response.status_code == 202:
+            _logger.info("The change is saved; the backend applies it within a minute.")
+        return response.json() if response.content else None
 
     def _get_schema(
         self,
@@ -416,6 +579,57 @@ class ServingApi:
         deployment_instance.model_registry_id = _client._project_id
         deployment_instance.project_name = _client._project_name
         return deployment_instance
+
+    def _set_tracing(
+        self,
+        deployment_instance: deployment.Deployment,
+        active: bool | None,
+        sampling_percentage: float | None,
+        duration_days: int | None = None,
+    ) -> dict[str, Any]:
+        """Switch a running deployment's tracing without redeploying it, returning the stored tracing config."""
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "serving",
+            deployment_instance.id,
+            "tracing",
+        ]
+        body = {}
+        if active is not None:
+            body["active"] = active
+        if sampling_percentage is not None:
+            body["samplingPercentage"] = sampling_percentage
+        if duration_days is not None:
+            body["durationDays"] = duration_days
+        return _client._send_request(
+            "PUT",
+            path_params,
+            headers={"content-type": "application/json"},
+            data=json.dumps(body),
+        )
+
+    def _delete_traces(
+        self,
+        deployment_instance: deployment.Deployment,
+        until_ms: int | None,
+        batch_size: int,
+    ) -> int:
+        """Delete one batch of the deployment's trace rows, returning the rows deleted."""
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "otel",
+            "servings",
+            deployment_instance.id,
+            "traces",
+        ]
+        query_params = {"batchSize": batch_size}
+        if until_ms is not None:
+            query_params["until"] = until_ms
+        return _client._send_request("DELETE", path_params, query_params)["deleted"]
 
     def _post(self, deployment_instance: deployment.Deployment, action: str):
         """Perform an action on the deployment.
@@ -630,8 +844,13 @@ class ServingApi:
         return True
 
     def _get_istio_model_metadata_path(self, deployment_instance) -> list[str]:
+        protocol = (
+            "v2"
+            if deployment_instance.model_server == PREDICTOR.MODEL_SERVER_TRITON
+            else "v1"
+        )
         return self._get_istio_inference_path(deployment_instance, base_only=True) + [
-            "v1",
+            protocol,
             "models",
             deployment_instance.name,
         ]
@@ -782,6 +1001,14 @@ class ServingApi:
         Returns:
             List of path segments.
         """
+        if deployment_instance.model_server == PREDICTOR.MODEL_SERVER_TRITON:
+            return [
+                "project",
+                project_id,
+                "inference",
+                "serving",
+                deployment_instance.name + ":infer",
+            ]
         return [
             "project",
             project_id,
@@ -789,6 +1016,17 @@ class ServingApi:
             "models",
             deployment_instance.name + ":predict",
         ]
+
+    def _get_istio_project_openai_path(self, project_namespace: str) -> list[str]:
+        """Get the Istio path of the project-wide OpenAI-compatible endpoint.
+
+        Parameters:
+            project_namespace: Kubernetes namespace of the project.
+
+        Returns:
+            List of path segments.
+        """
+        return ["v1", project_namespace, "v1"]
 
     def _get_istio_inference_path(
         self, deployment_instance, base_only: bool = False
@@ -809,4 +1047,6 @@ class ServingApi:
         ]
         if base_only:
             return base_path
+        if deployment_instance.model_server == PREDICTOR.MODEL_SERVER_TRITON:
+            return base_path + ["v2", "models", deployment_instance.name, "infer"]
         return base_path + ["v1", "models", deployment_instance.name + ":predict"]

@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from hopsworks_apigen import public
 from hopsworks_common import client, usage, util
 from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.core import execution_api, execution_pod_log
 
 
 if TYPE_CHECKING:
@@ -140,6 +141,10 @@ class AppApi:
         idle_scale_to_zero: bool | None = None,
         idle_cooldown_seconds: int | None = None,
         cold_start_timeout_seconds: int | None = None,
+        agent: Any | None = None,
+        llm: dict[str, str] | None = None,
+        sign_identity: bool = False,
+        overwrite: bool = False,
     ) -> app.App:
         """Create a new app.
 
@@ -212,9 +217,26 @@ class AppApi:
                 Turns the option on when given; the default is the cluster's `pythonapp_idle_cooldown_seconds` (21600, six hours).
             cold_start_timeout_seconds: Seconds the first request waits for the app to wake.
                 Turns the option on when given; the default and ceiling is the cluster's `pythonapp_cold_start_timeout_max_seconds` (300). The ingress read timeout (60 unless raised) may fail the waking request earlier; the pod keeps starting and the next request finds it ready.
+            agent: An agent deployment of the project (an `Agent`, or its id) for an app of your own that embeds the agent's chat.
+                The app is then started as the agent's chat app is: with the agent's in-cluster address in `CHAT_AGENT_URL` (and `CHAT_AGENT_HOST`) and the key in `HOPSWORKS_APP_IDENTITY_KEY` that Hopsworks signs its members' names with, so the chat server the app runs (`hopsworks-agent-chat`, from the `@hopsworks/agent-chat` package in `python-app-pipeline`) knows who is chatting.
+                Off by default: an app without an agent gets neither.
+                For the ready-made chat page, use `Agent.create_chat_app()` instead.
+            llm: Model of the project's LLM gateway that code in the app gets by default, as `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}` taken from [`ModelServing.get_llm_models`][hsml.model_serving.ModelServing.get_llm_models].
+                Code in the app reads it from the `HOPSWORKS_LLM_MODEL` environment variable, see [`ModelServing.get_workload_llm_client`][hsml.model_serving.ModelServing.get_workload_llm_client].
+                Unset, or `{"source": "DEFAULT"}`, follows the project default model.
+                The backend refuses a model the project cannot use.
+            sign_identity: Tell the app which project member sends each request, for an app that enforces project roles itself.
+                The proxy then forwards every member's request with `X-Hopsworks-User`, `X-Hopsworks-User-Time` (epoch seconds) and `X-Hopsworks-User-Signature`, the hex HMAC-SHA256 of the username and the time joined by a newline, under the key in the app's `HOPSWORKS_APP_IDENTITY_KEY`.
+                A public-link visitor is signed with an empty username.
+                The app should refuse a request whose signature does not verify or whose time is more than a few minutes old.
+                An app created with `agent` is signed regardless.
+            overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
 
         Returns:
             The created App object.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: With status 412 when a job or app with this name exists and `overwrite` is False (Hopsworks 5.3 and later).
         """
         _client = client._get_instance()
 
@@ -339,9 +361,20 @@ class AppApi:
                 config["idleCooldownSeconds"] = int(idle_cooldown_seconds)
             if cold_start_timeout_seconds is not None:
                 config["coldStartTimeoutSeconds"] = int(cold_start_timeout_seconds)
+        llm = util._normalize_llm_pick(llm)
+        if llm is not None:
+            config["llm"] = llm
+        if agent is not None:
+            config["agentDeploymentId"] = int(getattr(agent, "id", agent))
+        # Left out when off, so a backend without the field still accepts the request.
+        if sign_identity:
+            config["signIdentity"] = True
 
         path_params = ["project", _client._project_id, "jobs", name]
         headers = {"content-type": "application/json"}
+        if not overwrite:
+            # The backend creates or replaces the job; with this header it only creates it.
+            headers["If-None-Match"] = "*"
         _client._send_request(
             "PUT", path_params, headers=headers, data=json.dumps(config)
         )
@@ -434,13 +467,20 @@ class AppApi:
         return client._get_instance()._send_request("GET", self._tables_path(app_name))
 
     def _register_table(
-        self, app_name: str, table_name: str, definition: str | None = None
+        self,
+        app_name: str,
+        table_name: str,
+        definition: str | None = None,
+        in_memory: bool = False,
     ) -> dict:
-        """Register a table of the app, and create it on disk from `definition` when given; idempotent."""
+        """Register a table of the app, and create it from `definition` when given, on disk or with `in_memory` in memory; idempotent."""
         headers = {"content-type": "application/json"}
-        body = {"name": table_name}
+        body: dict = {"name": table_name}
         if definition is not None:
             body["definition"] = definition
+            # Left out when False: the request then reads as it did before the option existed.
+            if in_memory:
+                body["inMemory"] = True
         return client._get_instance()._send_request(
             "POST",
             self._tables_path(app_name),
@@ -488,8 +528,14 @@ class AppApi:
         headers = {"content-type": "application/json"}
         return _client._send_request("GET", path_params, headers=headers) or {}
 
-    def _delete(self, app_name: str):
-        """Delete an app."""
+    def _get_pod_log(
+        self, app_name: str, execution_id: int
+    ) -> execution_pod_log.ExecutionPodLog:
+        """Read the log of the pod a running app execution has."""
+        return execution_api.ExecutionApi()._get_pod_logs(app_name, execution_id)
+
+    def _delete(self, app_name: str, job_id: int | None = None):
+        """Delete an app; with `job_id`, only the app with that id, answering 404 when one created since took its name."""
         _client = client._get_instance()
         path_params = [
             "project",
@@ -497,7 +543,11 @@ class AppApi:
             "jobs",
             app_name,
         ]
-        _client._send_request("DELETE", path_params)
+        _client._send_request(
+            "DELETE",
+            path_params,
+            query_params={"jobId": job_id} if job_id is not None else None,
+        )
 
     def _trim_to_none(self, value: str | None) -> str | None:
         if value is None:

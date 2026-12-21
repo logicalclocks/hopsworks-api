@@ -347,3 +347,170 @@ class TestWhereTheAgentIs:
             agent_url="https://elsewhere/agent/",
         )
         assert client._base_url() == "https://elsewhere/agent"
+
+    def test_an_agent_that_scales_to_zero_is_asked_through_the_interceptor(self):
+        """Its Service has no pods while it is idle; the interceptor wakes it, by Host."""
+        import types
+
+        from hopsworks_agents.eval.client import HopsworksAgentClient
+
+        calls = []
+
+        class Session:
+            def get(self, url, **kwargs):
+                calls.append({"url": url, **kwargs})
+                return types.SimpleNamespace(
+                    json=lambda: {"endpoints": {"chat": "/v1/chat"}},
+                    status_code=200,
+                    raise_for_status=lambda: None,
+                )
+
+            def post(self, url, **kwargs):
+                calls.append({"url": url, **kwargs})
+                return FakeResponse(REPLY)
+
+        client = HopsworksAgentClient(
+            session=Session(),
+            api_base="https://h",
+            project_id=1,
+            project_name="g1",
+            deployment_id=7,
+            agent_url="http://interceptor.hopsworks.svc.cluster.local:8080",
+            agent_host="a.g1.hopsworks.ai",
+        )
+        client._fetch_manifest()
+        client._send_prompt("hi", traceparent="tp", baggage="b", timeout_s=10)
+        client._resume(
+            [{"id": "q"}],
+            {},
+            conversation_id="c",
+            traceparent="tp",
+            baggage="b",
+            timeout_s=10,
+        )
+
+        assert [call["url"] for call in calls] == [
+            "http://interceptor.hopsworks.svc.cluster.local:8080/.well-known/hopsworks-agent.json",
+            "http://interceptor.hopsworks.svc.cluster.local:8080/v1/chat",
+            "http://interceptor.hopsworks.svc.cluster.local:8080/v1/chat",
+        ]
+        assert all(call["headers"]["Host"] == "a.g1.hopsworks.ai" for call in calls)
+        # the trial's own headers still go with it
+        assert calls[1]["headers"]["traceparent"] == "tp"
+
+    def test_no_host_is_named_for_a_deployment_reached_at_its_service(self):
+        c = client(FakeSession(post=FakeResponse(REPLY)))
+        c._send_prompt("hi", traceparent="tp", baggage="b", timeout_s=10)
+        assert "Host" not in c._session.posted[0]["headers"]
+
+
+class SequenceSession(FakeSession):
+    """Answers each post with the next reply, the last one forever."""
+
+    def __init__(self, *replies):
+        super().__init__()
+        self._replies = list(replies)
+
+    def post(self, url, **kwargs):
+        self.posted.append({"url": url, **kwargs})
+        return self._replies.pop(0) if len(self._replies) > 1 else self._replies[0]
+
+
+class TestATrialThatPausesToAskAPerson:
+    """A trial has nobody to ask: the run answers a paused turn on its behalf."""
+
+    PAUSED = {
+        "conversation_id": "c1",
+        "status": "interrupted",
+        "message": {"role": "assistant", "content": []},
+        "interrupts": [{"id": "refund-42", "reason": "confirmation"}],
+    }
+
+    def test_an_unanswered_question_is_cancelled_and_the_turn_finishes(self):
+        session = SequenceSession(FakeResponse(self.PAUSED), FakeResponse(REPLY))
+        result = client(session)._send_prompt(
+            "refund order 42", traceparent="t", baggage="b", timeout_s=10
+        )
+        assert result.text == "4" and result.error == ""
+        assert result.interrupts == [{"id": "refund-42", "reason": "confirmation"}]
+        resume = session.posted[1]
+        assert resume["json"] == {
+            "conversation_id": "c1",
+            "resume": [{"interrupt_id": "refund-42", "status": "cancelled"}],
+        }
+        # one trial, one trace: the answer goes on the pause's trace
+        assert resume["headers"]["traceparent"] == "t"
+
+    def test_the_tasks_context_answers_by_question_id(self):
+        session = SequenceSession(FakeResponse(self.PAUSED), FakeResponse(REPLY))
+        client(session)._send_prompt(
+            "refund order 42",
+            traceparent="t",
+            baggage="b",
+            timeout_s=10,
+            context={"interrupt_answers": {"refund-42": {"approved": True}}},
+        )
+        assert session.posted[1]["json"]["resume"] == [
+            {
+                "interrupt_id": "refund-42",
+                "status": "resolved",
+                "payload": {"approved": True},
+            }
+        ]
+
+    def test_an_agent_that_breaks_on_the_answer_is_graded_as_breaking(self):
+        # a 5xx on the resumed turn is the agent failing, not the infrastructure:
+        # without its status the runner set the trial aside and it was not graded
+        session = SequenceSession(
+            FakeResponse(self.PAUSED),
+            FakeResponse(status_code=500, text="Traceback: KeyError 'approved'"),
+        )
+        result = client(session)._send_prompt(
+            "q", traceparent="t", baggage="b", timeout_s=10
+        )
+        assert result.status_code == 500
+        assert "500" in result.error and "KeyError" in result.error
+        assert result.interrupts == [{"id": "refund-42", "reason": "confirmation"}]
+
+    def test_an_answer_that_cannot_be_delivered_is_the_trials_error(self):
+        class Unreachable(SequenceSession):
+            def post(self, url, **kwargs):
+                if self.posted:
+                    raise ConnectionError("connection reset")
+                return super().post(url, **kwargs)
+
+        result = client(Unreachable(FakeResponse(self.PAUSED)))._send_prompt(
+            "q", traceparent="t", baggage="b", timeout_s=10
+        )
+        assert "connection reset" in result.error and result.status_code == 0
+
+    def test_an_agent_that_keeps_asking_is_graded_as_failing_the_trial(self):
+        # every pause answers 200, so without the client's finding the runner
+        # filed the exhausted limit as INFRA_ERROR and left it out of the score
+        # FastAPI is the agents extra's: the CI jobs without optional dependencies skip this
+        TestClient = pytest.importorskip("fastapi.testclient").TestClient
+        from hopsworks_agents.eval.runner import TrialStatus, _classify  # noqa: PLC0415
+        from hopsworks_agents.protocol import AgentApp  # noqa: PLC0415
+
+        app = AgentApp(tracing=False)
+        asked = [0]
+
+        @app.chat
+        async def chat(request, ctx):
+            asked[0] += 1
+            ctx.interrupt("One more thing?", key=f"q-{asked[0]}")
+            return "never"
+
+        result = client(TestClient(app))._send_prompt(
+            "q", traceparent="t", baggage="b", timeout_s=10
+        )
+        assert "kept asking" in result.error and result.status_code == 200
+        assert result.agent_at_fault
+        assert _classify(result, None) is TrialStatus.AGENT_ERROR
+
+    def test_an_agent_that_never_stops_asking_fails_the_trial(self):
+        session = SequenceSession(FakeResponse(self.PAUSED))
+        result = client(session)._send_prompt(
+            "q", traceparent="t", baggage="b", timeout_s=10
+        )
+        assert "kept asking" in result.error

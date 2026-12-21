@@ -141,6 +141,21 @@ class TestParsing:
         with pytest.raises(JudgeConfigError, match="provider must be"):
             _parse_judge_config(entry(provider="mystery"))
 
+    def test_a_provider_is_read_trimmed_and_in_any_case(self):
+        assert _parse_judge_config(entry(provider=" OpenAI ")).provider == "openai"
+
+    @pytest.mark.parametrize("blank", [None, "", "   ", "\t\n"])
+    def test_a_blank_provider_names_none(self, blank):
+        # the backend saves such a check as one on the job's judge, so the
+        # runner has to build it as one, not refuse it as provider ''
+        assert _parse_judge_config(entry(provider=blank)).provider == "anthropic"
+
+    @pytest.mark.parametrize("bad", [["openai"], {"name": "openai"}, 1, True])
+    def test_a_provider_that_is_not_a_string_is_refused(self, bad):
+        # refused when saved too: read as text, ["openai"] was the provider "['openai']"
+        with pytest.raises(JudgeConfigError, match="provider must be a string"):
+            _parse_judge_config(entry(provider=bad))
+
     def test_an_unknown_input_is_refused(self):
         with pytest.raises(JudgeConfigError, match="unknown input"):
             _parse_judge_config(entry(inputs=["user_request", "the_weather"]))
@@ -391,6 +406,27 @@ class TestSpecIntegration:
         finally:
             del os.environ["OPENAI_API_KEY"]
 
+    def test_a_whitespace_provider_grades_with_the_jobs_judge(self, monkeypatch):
+        # it read as a provider of its own: no key looked up for "", and the
+        # check skipped instead of grading with the job's judge
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+        def jobs(_prompt):
+            return "{}"
+
+        for kind in (
+            "llm_judge",
+            "pairwise",
+            "tool_arguments_judge",
+            "tool_result_used",
+        ):
+            evaluators = _evaluators_from_spec(
+                [{"type": kind, "provider": "   ", "model": " "}],
+                judge_completer=jobs,
+                judge_model="jobs-model",
+            )
+            assert evaluators[0].model == "jobs-model", kind
+
     def test_a_bad_judge_config_is_a_spec_error(self):
         # so it is refused at authoring time like every other malformed entry
         with pytest.raises(SpecError, match="provider must be"):
@@ -450,10 +486,14 @@ class TestProviders:
         assert anthropic == ["anthropic"]
 
     def test_every_openai_shaped_provider_knows_where_to_call(self):
-        # except openai itself, whose SDK default is correct, and custom, which
-        # is refused without one
+        # except openai itself, whose SDK default is correct, custom, which is
+        # refused without one, and hopsworks, whose address is the job's to be told
         for key, entry in PROVIDERS.items():
-            if entry["adapter"] == "openai" and key not in ("openai", "custom"):
+            if entry["adapter"] == "openai" and key not in (
+                "openai",
+                "custom",
+                "hopsworks",
+            ):
                 assert entry["base_url"].startswith("https://"), key
 
     def test_a_custom_provider_needs_a_base_url(self):
@@ -476,6 +516,18 @@ class TestProviders:
             if key == "custom":
                 entry["base_url"] = "https://x/v1"
             assert _parse_judge_config(entry).provider == key
+
+    def test_the_major_providers_default_to_their_current_models(self):
+        # the front offers the same defaults, so a judge saved there and one
+        # parsed here name the same model
+        assert PROVIDERS["anthropic"]["default_model"] == "claude-sonnet-5-5"
+        assert PROVIDERS["openai"]["default_model"] == "gpt-6.1-terra"
+        assert PROVIDERS["google"]["default_model"] == "gemini-3.8-flash"
+
+    def test_the_pairwise_judge_defaults_to_the_anthropic_default(self):
+        from hopsworks_agents.eval.judges import DEFAULT_MODEL
+
+        assert PROVIDERS["anthropic"]["default_model"] == DEFAULT_MODEL
 
 
 class TestWhereAJudgesKeyComesFrom:
@@ -533,6 +585,236 @@ class TestWhereAJudgesKeyComesFrom:
         from hopsworks_agents.eval.judge_config import _api_key_for
 
         assert _api_key_for(self.config(provider="custom")) is None
+
+    def test_the_gateway_provider_uses_the_jobs_own_key_and_nothing_else(
+        self, monkeypatch
+    ):
+        # the project's LLM gateway takes the key Hopsworks gave the job; a
+        # variable named for the provider the judge was on before is not read
+        from hopsworks_agents.eval.judge_config import _api_key_for, _api_key_source
+
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv("GATE_KEY", "its-own")
+        config = self.config(provider="hopsworks", named="GATE_KEY")
+        assert _api_key_for(config) == "the-jobs-own"
+
+        # with nowhere to send it there is no judge, and the reason is said
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL")
+        assert _api_key_for(config) is None
+        assert "switched off for the project" in _api_key_source(config)
+
+    def test_a_job_saved_on_the_gateway_grades_there_whatever_the_run_was_started_with(
+        self, monkeypatch
+    ):
+        # Job.run() with its own --run-id carries no --judge-provider, and the
+        # default judge was Anthropic's on whatever key the account had.
+        from hopsworks_agents.eval.run_job import _judge_for
+
+        monkeypatch.setenv("HOPSWORKS_LLM_JUDGE", "1")
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen15b")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-mine")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-mine")
+
+        for started_with in (
+            (),
+            ("openai", "gpt-5.6-terra", "https://elsewhere.example/v1", "OTHER_KEY"),
+        ):
+            judge = _judge_for(*started_with)
+            assert judge.config.provider == "hopsworks"
+            assert judge.config.model == "qwen15b"
+            assert judge.config.base_url == ""
+            assert judge.config.api_key_env == ""
+
+        # and never another provider when the gateway cannot be reached
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL")
+        assert _judge_for() is None
+
+        # without the marker the run's own choice stands
+        monkeypatch.delenv("HOPSWORKS_LLM_JUDGE")
+        assert _judge_for().config.provider == "anthropic"
+
+    def test_a_gateway_judge_in_a_spec_grades_with_the_jobs_model_and_drops_the_rest(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.eval.judge_config import _parse_judge_config
+
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen15b")
+        named = _parse_judge_config(
+            {
+                "provider": "hopsworks",
+                "model": "gpt-5.6-terra",
+                "base_url": "http://old.svc/v1",
+                "api_key_env": "OLD_KEY",
+            }
+        )
+        # a name is not a pick: it does not say whose endpoint serves it
+        assert named.model == "qwen15b"
+        assert (named.base_url, named.api_key_env) == ("", "")
+        # naming none, it grades with the job's model
+        assert _parse_judge_config({"provider": "hopsworks"}).model == "qwen15b"
+
+    def test_a_gateway_judge_is_sent_to_the_gateway_with_the_apikey_scheme(
+        self, monkeypatch
+    ):
+        import sys
+        import types
+
+        from hopsworks_agents.eval.judge_config import _completer_for
+
+        seen = {}
+
+        class Completions:
+            def create(self, **kwargs):
+                seen["model"] = kwargs["model"]
+                message = types.SimpleNamespace(content="{}")
+                return types.SimpleNamespace(
+                    choices=[
+                        types.SimpleNamespace(message=message, finish_reason="stop")
+                    ]
+                )
+
+        class Client:
+            def __init__(self, **options):
+                seen["options"] = options
+                self.chat = types.SimpleNamespace(completions=Completions())
+
+        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/ns/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "default")
+
+        _completer_for(self.config(provider="hopsworks"), "the-jobs-own")("grade this")
+
+        assert seen["options"]["base_url"] == "http://ingress/v1/ns/v1"
+        assert seen["options"]["default_headers"] == {
+            "Authorization": "ApiKey the-jobs-own"
+        }
+        assert seen["model"] == "default"
+
+    def test_an_evaluator_that_picks_a_shared_model_is_called_at_its_owners_endpoint(
+        self, monkeypatch
+    ):
+        # Sent by name to the job's endpoint, it graded with whatever the job's
+        # project serves under that name, or failed.
+        import json
+        import sys
+        import types
+
+        from hopsworks_agents.eval.judge_config import (
+            _api_key_for,
+            _completer_for,
+            _parse_judge_config,
+        )
+
+        seen = {}
+
+        class Completions:
+            def create(self, **kwargs):
+                seen["model"] = kwargs["model"]
+                message = types.SimpleNamespace(content="{}")
+                return types.SimpleNamespace(
+                    choices=[
+                        types.SimpleNamespace(message=message, finish_reason="stop")
+                    ]
+                )
+
+        class Client:
+            def __init__(self, **options):
+                seen["options"] = options
+                self.chat = types.SimpleNamespace(completions=Completions())
+
+        monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=Client))
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/mine/v1")
+        monkeypatch.setenv("HOPSWORKS_LLM_MODEL", "qwen")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv(
+            "HOPSWORKS_LLM_ROUTES",
+            json.dumps(
+                {
+                    "SHARED:platform/llama": {
+                        "base_url": "http://ingress/v1/platform/v1",
+                        "model": "llama",
+                    }
+                }
+            ),
+        )
+
+        for llm in (
+            {"source": "SHARED", "id": "platform/llama"},
+            "shared:platform/llama",
+        ):
+            config = _parse_judge_config(
+                {
+                    "provider": "hopsworks",
+                    "llm": llm,
+                    "headers": {"X-Proxy-Token": "secret"},
+                }
+            )
+            assert (config.llm, config.model, config.headers) == (
+                "SHARED:platform/llama",
+                "llama",
+                {},
+            )
+            _completer_for(config, _api_key_for(config))("grade this")
+            assert seen["options"]["base_url"] == "http://ingress/v1/platform/v1"
+            # the job's key and nothing typed for another endpoint
+            assert seen["options"]["default_headers"] == {
+                "Authorization": "ApiKey the-jobs-own"
+            }
+            assert seen["model"] == "llama"
+
+    def test_a_check_with_its_own_route_grades_without_the_jobs_address(
+        self, monkeypatch
+    ):
+        # The job's shared model lost its owner, so the job has no gateway
+        # address; a check routed to a model of its own is still a judge.
+        import json
+
+        from hopsworks_agents.eval.judge_config import (
+            _api_key_for,
+            _parse_judge_config,
+        )
+
+        monkeypatch.delenv("HOPSWORKS_LLM_OPENAI_BASE_URL", raising=False)
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv(
+            "HOPSWORKS_LLM_ROUTES",
+            json.dumps(
+                {"PROJECT:qwen": {"base_url": "http://gw/v1/mine/v1", "model": "qwen"}}
+            ),
+        )
+
+        own = _parse_judge_config({"provider": "hopsworks", "llm": "PROJECT:qwen"})
+        inherits = _parse_judge_config({"provider": "hopsworks"})
+
+        assert _api_key_for(own) == "the-jobs-own"
+        assert _api_key_for(inherits) is None
+
+    def test_a_pick_the_gateway_does_not_route_is_no_judge_and_says_why(
+        self, monkeypatch
+    ):
+        from hopsworks_agents.eval.judge_config import (
+            JudgeConfigError,
+            _api_key_for,
+            _api_key_source,
+            _parse_judge_config,
+        )
+
+        monkeypatch.setenv("HOPSWORKS_LLM_OPENAI_BASE_URL", "http://ingress/v1/mine/v1")
+        monkeypatch.setenv("SERVING_API_KEY", "the-jobs-own")
+        monkeypatch.setenv("HOPSWORKS_LLM_ROUTES", "{}")
+
+        config = _parse_judge_config(
+            {"provider": "hopsworks", "llm": {"source": "PROJECT", "id": "stopped"}}
+        )
+
+        # no falling back to the job's model at the job's endpoint
+        assert _api_key_for(config) is None
+        assert "PROJECT:stopped" in _api_key_source(config)
+        with pytest.raises(JudgeConfigError, match="source"):
+            _parse_judge_config({"provider": "hopsworks", "llm": "qwen"})
 
     def test_the_variable_read_is_reportable(self):
         # so a skipped judge says what to set, rather than that something is absent
@@ -598,12 +880,17 @@ class TestProviderRequestShape:
     @pytest.mark.parametrize(
         ("provider", "model"),
         [
+            ("anthropic", "claude-sonnet-5-5"),
+            ("anthropic", "claude-haiku-5-5"),
             ("anthropic", "claude-sonnet-5"),
             ("anthropic", "claude-opus-5"),
             ("anthropic", "claude-opus-4-8"),
             ("anthropic", "claude-mythos-preview"),
+            ("openai", "gpt-6.1-terra"),
+            ("openai", "gpt-6-luna"),
             ("openai", "gpt-5.6-terra"),
             ("custom", "openrouter/openai/o3-mini"),
+            ("google", "gemini-3.8-flash"),
             ("google", "gemini-3.6-flash"),
             ("google", "gemini-3.5-flash-lite"),
             ("deepseek", "deepseek-v4-pro"),
@@ -650,7 +937,7 @@ class TestProviderRequestShape:
 
     @pytest.mark.parametrize(
         "model",
-        ["gpt-5.6-terra", "openrouter/openai/o4-mini", "o3-mini"],
+        ["gpt-6.1-terra", "gpt-5.6-terra", "openrouter/openai/o4-mini", "o3-mini"],
     )
     def test_openai_reasoning_chat_uses_completion_token_limit(self, model):
         from hopsworks_agents.eval.judge_config import _ChatCompletionParameters
@@ -689,7 +976,110 @@ class TestProviderRequestShape:
 
         parameters = _AnthropicMessagesParameters("claude-sonnet-5", 0.0, 1500, "high")
         assert parameters._send(call) == "graded"
-        assert seen == [{"max_tokens": 1500, "output_config": {"effort": "high"}}]
+        assert seen == [
+            {"max_tokens": 1500, "extra_body": {"output_config": {"effort": "high"}}}
+        ]
+
+    @pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-haiku-5-5"])
+    @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+    def test_the_current_anthropic_judges_take_every_effort_level(self, model, effort):
+        # The UI offers these levels for the models it lists (judgeProviders.ts).
+        from hopsworks_agents.eval.judge_config import _AnthropicMessagesParameters
+
+        seen = []
+
+        def call(**extra):
+            seen.append(extra)
+            return "graded"
+
+        parameters = _AnthropicMessagesParameters(model, 0.0, 1500, effort)
+        assert parameters._send(call) == "graded"
+        assert seen == [
+            {"max_tokens": 1500, "extra_body": {"output_config": {"effort": effort}}}
+        ]
+
+    def test_the_default_openai_judge_sends_reasoning_effort(self):
+        from hopsworks_agents.eval.judge_config import _ChatCompletionParameters
+
+        seen = []
+
+        def call(**extra):
+            seen.append(extra)
+            return "graded"
+
+        parameters = _ChatCompletionParameters(
+            "openai", "gpt-6.1-terra", 0.0, 1500, "xhigh"
+        )
+        assert parameters._send(call) == "graded"
+        assert seen == [
+            {
+                "max_completion_tokens": 1500,
+                "extra_body": {"reasoning_effort": "xhigh"},
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("model", "effort", "sent"),
+        [
+            # every GPT-6 model rejects minimal and takes max
+            ("gpt-6-luna", "minimal", False),
+            ("gpt-6-luna", "max", True),
+            ("gpt-6-luna", "none", True),
+            ("gpt-6.1-terra", "none", True),
+            # Sol and Astra also reject none
+            ("gpt-6.2-sol", "none", False),
+            ("gpt-6.2-astra", "none", False),
+            ("gpt-6.2-sol", "low", True),
+            # GPT-5 keeps minimal
+            ("gpt-5.6-terra", "minimal", True),
+        ],
+    )
+    def test_openai_judges_send_only_the_efforts_the_model_takes(
+        self, model, effort, sent
+    ):
+        from hopsworks_agents.eval.judge_config import _ChatCompletionParameters
+
+        seen = []
+
+        def call(**extra):
+            seen.append(extra)
+            return "graded"
+
+        parameters = _ChatCompletionParameters("openai", model, 0.0, 1500, effort)
+        assert parameters._send(call) == "graded"
+        assert ("reasoning_effort" in seen[0].get("extra_body", {})) is sent
+
+    @pytest.mark.parametrize(
+        ("model", "effort", "sent"),
+        [
+            # Google lists minimal as unsupported on 3.8 Flash, and Gemini 3 thinking
+            # cannot be turned off
+            ("gemini-3.8-flash", "minimal", False),
+            ("gemini-3.8-flash", "none", False),
+            ("gemini-3.8-flash", "low", True),
+            ("gemini-3.8-flash", "high", True),
+            # Google's OpenAI-compatible endpoint runs minimal on Gemini 4 at low
+            ("gemini-4-neon", "minimal", True),
+            ("gemini-4-neon", "none", False),
+            ("gemini-4-carbon", "low", True),
+            # 3.6 Flash keeps minimal
+            ("gemini-3.6-flash", "minimal", True),
+        ],
+    )
+    def test_gemini_judges_send_only_the_efforts_the_model_takes(
+        self, model, effort, sent
+    ):
+        from hopsworks_agents.eval.judge_config import _ChatCompletionParameters
+
+        seen = []
+
+        def call(**extra):
+            seen.append(extra)
+            return "graded"
+
+        parameters = _ChatCompletionParameters("google", model, 0.0, 1500, effort)
+        assert parameters._send(call) == "graded"
+        assert ("reasoning_effort" in seen[0].get("extra_body", {})) is sent
 
     def test_anthropic_omits_effort_for_models_that_do_not_support_it(self):
         from hopsworks_agents.eval.judge_config import _AnthropicMessagesParameters
@@ -781,7 +1171,8 @@ class TestProviderRequestShape:
         assert complete("grade this") == '{"passed": true}'
         assert budgets == [1500, 3000]
 
-    def test_openai_reasoning_effort_is_top_level(self):
+    def test_openai_reasoning_effort_goes_in_the_body(self):
+        # extra_body, not an argument: openai before 1.58 refuses the argument
         from hopsworks_agents.eval.judge_config import _ChatCompletionParameters
 
         seen = []
@@ -794,7 +1185,12 @@ class TestProviderRequestShape:
             "openai", "gpt-5.6-terra", 0.0, 1500, "high"
         )
         assert parameters._send(call) == "graded"
-        assert seen == [{"max_completion_tokens": 1500, "reasoning_effort": "high"}]
+        assert seen == [
+            {
+                "max_completion_tokens": 1500,
+                "extra_body": {"reasoning_effort": "high"},
+            }
+        ]
 
     def test_non_reasoning_chat_omits_reasoning_effort(self):
         from hopsworks_agents.eval.judge_config import _ChatCompletionParameters
@@ -825,8 +1221,10 @@ class TestProviderRequestShape:
         assert seen == [
             {
                 "max_tokens": 1500,
-                "reasoning_effort": "max",
-                "extra_body": {"thinking": {"type": "enabled"}},
+                "extra_body": {
+                    "thinking": {"type": "enabled"},
+                    "reasoning_effort": "max",
+                },
             }
         ]
 
@@ -857,7 +1255,7 @@ class TestProviderRequestShape:
 
         def call(**extra):
             seen.append(extra)
-            if "reasoning_effort" in extra:
+            if "reasoning_effort" in extra.get("extra_body", {}):
                 raise RuntimeError(
                     "Error code: 400 - unsupported parameter reasoning_effort"
                 )
@@ -869,7 +1267,11 @@ class TestProviderRequestShape:
         assert parameters._send(call) == "graded"
         assert parameters._send(call) == "graded"
         assert seen == [
-            {"max_tokens": 1500, "temperature": 0.0, "reasoning_effort": "high"},
+            {
+                "max_tokens": 1500,
+                "temperature": 0.0,
+                "extra_body": {"reasoning_effort": "high"},
+            },
             {"max_tokens": 1500, "temperature": 0.0},
             {"max_tokens": 1500, "temperature": 0.0},
         ]
@@ -1098,3 +1500,237 @@ class TestExtraHeaders:
         )
         jc._completer_for(jc._parse_judge_config({"provider": "openai"}), "key")("p")
         assert "default_headers" not in seen and "base_url" not in seen
+
+
+class TestTheJudgeOnAClaudeCodeLogin:
+    """The Anthropic judge runs through Claude Code on the login the user connected.
+
+    An evaluation or review job on the login holds no API key; without this it
+    would skip every judge.
+    """
+
+    def config(self, provider="anthropic", named=""):
+        from hopsworks_agents.eval.judge_config import JudgeConfig
+
+        return JudgeConfig(provider=provider, api_key_env=named)
+
+    def test_the_login_stands_in_for_a_missing_anthropic_key(self, monkeypatch):
+        from hopsworks_agents.eval.judge_config import _api_key_for
+
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        assert _api_key_for(self.config()) == "sk-ant-oat01-x"
+
+    def test_a_key_wins_over_the_login(self, monkeypatch):
+        from hopsworks_agents.eval.judge_config import _api_key_for
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient")
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        assert _api_key_for(self.config()) == "ambient"
+
+    def test_only_the_anthropic_judge_can_run_on_it(self, monkeypatch):
+        # Claude Code stands in for Claude, not for anyone else's model
+        from hopsworks_agents.eval.judge_config import _api_key_for
+
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        assert _api_key_for(self.config(provider="openai")) is None
+
+    def test_a_named_variable_is_not_replaced_by_the_login(self, monkeypatch):
+        from hopsworks_agents.eval.judge_config import _api_key_for
+
+        monkeypatch.delenv("GATE_KEY", raising=False)
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        assert _api_key_for(self.config(named="GATE_KEY")) is None
+
+    def test_the_login_is_named_as_a_place_to_look(self):
+        from hopsworks_agents.eval.judge_config import _api_key_source
+
+        assert "CLAUDE_CODE_OAUTH_TOKEN" in _api_key_source(self.config())
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in _api_key_source(
+            self.config(provider="openai")
+        )
+
+    def test_the_completer_grades_through_claude_code_never_the_api_client(
+        self, monkeypatch
+    ):
+        import sys
+        import types
+
+        from hopsworks_agents.eval.judge_config import JudgeConfig, _completer_for
+
+        calls = {}
+
+        class ClaudeAgentOptions:
+            def __init__(self, **kwargs):
+                calls["options"] = kwargs
+
+        class TextBlock:
+            def __init__(self, text):
+                self.text = text
+
+        class AssistantMessage:
+            def __init__(self, content):
+                self.content = content
+                self.error = None
+
+        class ResultMessage:
+            def __init__(self, result):
+                self.result = result
+                self.is_error = False
+
+        async def query(prompt, options):
+            calls["prompt"] = prompt
+            yield AssistantMessage([TextBlock('{"scores": {"overall": 5}}')])
+            yield ResultMessage('{"scores": {"overall": 5}}')
+
+        sdk = types.ModuleType("claude_agent_sdk")
+        sdk.ClaudeAgentOptions = ClaudeAgentOptions
+        sdk.TextBlock, sdk.AssistantMessage, sdk.ResultMessage = (
+            TextBlock,
+            AssistantMessage,
+            ResultMessage,
+        )
+        sdk.query = query
+        monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+        anthropic = types.ModuleType("anthropic")
+
+        class Anthropic:
+            def __init__(self, **kwargs):
+                raise AssertionError("the Anthropic client was built")
+
+        anthropic.Anthropic = Anthropic
+        monkeypatch.setitem(sys.modules, "anthropic", anthropic)
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+
+        config = JudgeConfig(
+            provider="anthropic", model="sonnet", reasoning_effort="high"
+        )
+        complete = _completer_for(config, "sk-ant-oat01-x")
+        assert complete("grade this") == '{"scores": {"overall": 5}}'
+        assert calls["prompt"] == "grade this"
+        options = calls["options"]
+        assert options["model"] == "sonnet" and options["effort"] == "high"
+        assert options["tools"] == [] and options["max_turns"] == 1
+        assert "system_prompt" not in options
+
+    def test_a_key_that_is_not_the_login_still_uses_the_api_client(self, monkeypatch):
+        # the login is recognised by value, never by shape
+        import sys
+        import types
+
+        from hopsworks_agents.eval.judge_config import JudgeConfig, _completer_for
+
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        built = {}
+
+        class Anthropic:
+            def __init__(self, **kwargs):
+                built.update(kwargs)
+                self.messages = types.SimpleNamespace(create=self._create)
+
+            def _create(self, **kwargs):
+                return types.SimpleNamespace(
+                    content=[types.SimpleNamespace(type="text", text="{}")],
+                    stop_reason="end_turn",
+                )
+
+        anthropic = types.ModuleType("anthropic")
+        anthropic.Anthropic = Anthropic
+        monkeypatch.setitem(sys.modules, "anthropic", anthropic)
+        complete = _completer_for(
+            JudgeConfig(provider="anthropic"), "sk-ant-oat01-other"
+        )
+        assert complete("grade this") == "{}"
+        assert built["api_key"] == "sk-ant-oat01-other"
+
+
+class TestARoutedJudgeNeverRunsOnTheLogin:
+    """A judge on its own endpoint or headers is a route Claude Code cannot follow.
+
+    Falling back to the login for it would send the grading prompt through
+    Claude Code's own endpoint, past the gateway or tenant the judge was
+    configured with.
+    """
+
+    def config(self, **route):
+        from hopsworks_agents.eval.judge_config import JudgeConfig
+
+        return JudgeConfig(provider="anthropic", **route)
+
+    @pytest.mark.parametrize(
+        "route",
+        [
+            {"base_url": "https://judge-gateway.invalid/v1"},
+            {"headers": {"X-Route": "restricted"}},
+        ],
+        ids=["base_url", "headers"],
+    )
+    def test_the_login_is_not_handed_to_it_and_the_log_says_why(
+        self, monkeypatch, caplog, route
+    ):
+        from hopsworks_agents.eval.judge_config import _api_key_for
+
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        with caplog.at_level("WARNING", logger="hopsworks_agents.eval.judge_config"):
+            assert _api_key_for(self.config(**route)) is None
+        assert "Claude Code cannot honour" in caplog.text
+        assert "ANTHROPIC_API_KEY" in caplog.text
+
+    @pytest.mark.parametrize(
+        "route",
+        [
+            {"base_url": "https://judge-gateway.invalid/v1"},
+            {"headers": {"X-Route": "restricted"}},
+        ],
+        ids=["base_url", "headers"],
+    )
+    def test_a_key_given_by_hand_that_is_the_login_is_refused_not_rerouted(
+        self, monkeypatch, route
+    ):
+        from hopsworks_agents.eval.judge_config import JudgeConfigError, _completer_for
+
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        with pytest.raises(JudgeConfigError, match="base_url or headers"):
+            _completer_for(self.config(**route), "sk-ant-oat01-x")
+
+    def test_a_routed_judge_with_a_key_goes_through_its_route(self, monkeypatch):
+        import sys
+        import types
+
+        from hopsworks_agents.eval.judge_config import _completer_for
+
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-x")
+        built = {}
+
+        class Anthropic:
+            def __init__(self, **kwargs):
+                built.update(kwargs)
+                self.messages = types.SimpleNamespace(create=self._create)
+
+            def _create(self, **kwargs):
+                return types.SimpleNamespace(
+                    content=[types.SimpleNamespace(type="text", text="{}")],
+                    stop_reason="end_turn",
+                )
+
+        anthropic = types.ModuleType("anthropic")
+        anthropic.Anthropic = Anthropic
+        monkeypatch.setitem(sys.modules, "anthropic", anthropic)
+        config = self.config(
+            base_url="https://judge-gateway.invalid/v1",
+            headers={"X-Route": "restricted"},
+        )
+        assert _completer_for(config, "real-key")("grade") == "{}"
+        assert built["base_url"] == "https://judge-gateway.invalid/v1"
+        assert built["default_headers"] == {"X-Route": "restricted"}
+        assert built["api_key"] == "real-key"
+
+    def test_the_login_is_not_named_as_a_place_to_look_for_it(self):
+        from hopsworks_agents.eval.judge_config import _api_key_source
+
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in _api_key_source(
+            self.config(base_url="https://judge-gateway.invalid/v1")
+        )
+        assert "CLAUDE_CODE_OAUTH_TOKEN" in _api_key_source(self.config())

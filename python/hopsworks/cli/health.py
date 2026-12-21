@@ -70,6 +70,27 @@ def _tail(text: str | None, lines: int = LOG_TAIL_LINES) -> str:
     return "\n".join((text or "").strip().splitlines()[-lines:])
 
 
+def failing_jobs(jobs: list[dict]) -> list[str]:
+    """The jobs whose latest finished run failed; one that succeeded since has recovered.
+
+    Args:
+        jobs: Each job's runs, newest first, as `_job_runs` lists them.
+
+    Returns:
+        The names of the jobs.
+    """
+    failing = []
+    for job in jobs:
+        finished = [
+            r
+            for r in job.get("runs") or []
+            if r.get("final_status") in ("SUCCEEDED", "FAILED", "KILLED")
+        ]
+        if finished and finished[0]["final_status"] != "SUCCEEDED":
+            failing.append(job["name"])
+    return failing
+
+
 def _job_runs(project: Any, name: str, since: datetime) -> dict:
     job = project.get_job_api().get_job(name)
     if job is None:
@@ -115,7 +136,12 @@ def _kubectl(*args: str) -> str:
     if not shutil.which("kubectl"):
         return ""
     done = subprocess.run(
-        ["kubectl", *args], capture_output=True, text=True, timeout=60, check=False
+        ["kubectl", *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
     )
     return done.stdout if done.returncode == 0 else ""
 
@@ -236,6 +262,8 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         for r in j["runs"]
         if r.get("final_status") in ("FAILED", "KILLED")
     )
+    # A failure that a later run of the same job recovered from is listed, not counted against the system.
+    failing = failing_jobs(jobs)
     # A job that is gone or cannot be listed has no runs to fail.
     broken = [j["name"] for j in jobs if j.get("missing") or j.get("error")]
     unhealthy = [
@@ -258,14 +286,15 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "hours": hours,
         "overall": "failing"
-        if (failed or broken) and (unhealthy or troubled)
+        if (failing or broken) and (unhealthy or troubled)
         else "degraded"
-        if failed or broken or unhealthy or troubled
+        if failing or broken or unhealthy or troubled
         else "healthy",
         "counts": {
             "jobs": len(jobs),
             "runs": sum(len(j["runs"]) for j in jobs),
             "failed_runs": failed,
+            "failing_jobs": len(failing),
             "broken_jobs": len(broken),
             "services": len(services),
             "unhealthy_services": len(unhealthy),
@@ -278,17 +307,19 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
     }
 
 
-def summarize(facts: dict, timeout: int = 180) -> str | None:
-    """Claude's short account of what failed and why, as HTML paragraphs and lists, or None.
+def summarize(facts: dict, agent: str = "claude", timeout: int = 180) -> str | None:
+    """The system's agent's short account of what failed and why, as HTML paragraphs and lists, or None.
 
     Args:
         facts: The facts of the report.
-        timeout: Seconds to wait for Claude.
+        agent: The agent that builds the system, claude or copilot.
+        timeout: Seconds to wait for the agent.
 
     Returns:
-        The summary, None when Claude is not there or did not answer.
+        The summary, None when the agent is not there or did not answer.
     """
-    if not shutil.which("claude"):
+    executable = shutil.which("copilot" if agent == "copilot" else "claude")
+    if not executable:
         return None
     prompt = (
         "You are writing the summary section of a health report for an ML system or an analytics layer on Hopsworks. "
@@ -300,15 +331,24 @@ def summarize(facts: dict, timeout: int = 180) -> str | None:
         "is healthy. No headings, no markdown, no preamble.\n\n"
         + json.dumps(facts, default=str)
     )
+    if agent == "copilot":
+        # Copilot's -p takes the prompt as its value.
+        command, stdin = [executable, "-s", "--no-ask-user", "-p", prompt], None
+    else:
+        # Claude Code reads the prompt on standard input.
+        # On Windows `claude` may be claude.cmd, which hands its arguments to cmd.exe, and the facts hold the quotes and ampersands of log lines.
+        command, stdin = [executable, "-p", "--model", "haiku"], prompt
     try:
         done = subprocess.run(
-            ["claude", "-p", "--model", "haiku", prompt],
+            command,
+            input=stdin,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     text = done.stdout.strip() if done.returncode == 0 else ""
     # Only the tags asked for survive; anything else is shown as text.

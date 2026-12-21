@@ -45,7 +45,7 @@ SOURCE_STATUS = {
 ROW_STATES = {"submitted", "running", "finished", "failed"}
 RUN_VERDICTS = {"keep", "discard", "crash"}
 RUN_MODES = {"scheduled", "continuous"}
-DECIDERS = {"user", "claude"}
+DECIDERS = {"user", "claude", "copilot"}
 
 IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 SLUG = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -390,7 +390,7 @@ def validate(doc: object) -> list[str]:
         if missing:
             problems.append(f"{where} is missing {', '.join(missing)}")
         if decision.get("by") not in DECIDERS:
-            problems.append(f"{where}.by must be user or claude")
+            problems.append(f"{where}.by must be user, claude or copilot")
 
     _check_names(problems, doc)
     _check_secrets(problems, doc)

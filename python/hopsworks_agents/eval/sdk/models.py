@@ -205,6 +205,10 @@ class Task(ApiModel):
     #: The request ``context`` replayed with it, as the JSON text the API keeps;
     #: :attr:`request_context` is the same as a dict.
     context: str | None = None
+    #: What the task attaches, as ``{"name", "mimeType", "size", "sha256"}``; a run sends
+    #: them on the first turn as the chat panel would. ``task.attachment(name)``
+    #: reads one back.
+    attachments: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -272,6 +276,15 @@ class Trial(ApiModel):
     final_output: str | None = None
     error_type: str | None = None
     error_message: str | None = None
+    session_id: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    estimated_cost: float | None = None
+    #: What the reply carried beyond its text -- pictures, recordings, files,
+    #: artifacts -- as ``{"type", "mediaType", "name", "size", "path"}``.
+    #: ``agents.runs.output_part(trial, part)`` reads one's bytes, when ``path``
+    #: says the run kept them.
+    output_parts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -586,6 +599,15 @@ class EvalJob(ApiModel):
     #: uses. One setting for the deployment.
     judge_provider: str = ""
     judge_model: str = ""
+    #: Where the judge's API is, when not the provider's own. Required by the
+    #: custom (OpenAI-compatible) provider.
+    judge_base_url: str = ""
+    #: The environment variable holding the judge's key, when not the provider's own.
+    judge_api_key_env: str = ""
+    #: The model of the project's LLM gateway the job is given, as ``{"source", "id"}``:
+    #: what the ``hopsworks`` judge provider grades with. None follows the project's
+    #: default model.
+    llm: dict[str, str] | None = None
     created: bool = False
     exists: bool = False
     environments: list[str] = field(default_factory=list)
@@ -619,6 +641,9 @@ class ReviewJob(ApiModel):
     sources: str = "feedback,errors,judge"
     read_source_code: bool = True
     source_location: str = ""
+    #: The model of the project's LLM gateway the job is given, which the ``hopsworks``
+    #: provider reads with. None follows the project's default model.
+    llm: dict[str, str] | None = None
     created: bool = False
     exists: bool = False
     environments: list[str] = field(default_factory=list)
@@ -700,6 +725,7 @@ class ChatReply(ApiModel):
     usage: dict[str, int] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     status: str = "completed"
+    interrupts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def parts(self) -> list[dict[str, Any]]:
@@ -724,6 +750,11 @@ class ChatReply(ApiModel):
     @property
     def failed(self) -> bool:
         return self.status == "failed"
+
+    @property
+    def interrupted(self) -> bool:
+        """Whether the agent paused to ask a person; `interrupts` holds what it asked."""
+        return self.status == "interrupted"
 
     @property
     def tool_events(self) -> list[ToolEvent]:
@@ -900,6 +931,14 @@ class Feedback(ApiModel):
             and message.get("role") == "user"
             and message.get("content")
         ]
+
+    @property
+    def given_via(self) -> str | None:
+        """Where the verdict was given, when the client said so: ``chat-app`` for the agent's chat app.
+
+        Not `source`, which is who gave it.
+        """
+        return self.raw.get("source") or None
 
     @property
     def source(self) -> str:

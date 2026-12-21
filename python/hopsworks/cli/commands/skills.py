@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from pathlib import Path
 
 import click
+from hopsworks._skill_catalogue import _collect_skills, _packaged_skills_dir
 from hopsworks.cli import output, scaffold
 
 
@@ -37,116 +39,8 @@ def _skills_dir() -> Path | None:
         candidate = Path(env).expanduser()
         return candidate if candidate.is_dir() else None
 
-    for candidate in (
-        Path("/opt/hopsworks-api/python/hopsworks/skills"),
-        Path(__file__).resolve().parents[2] / "skills",
-    ):
-        if candidate.is_dir():
-            return candidate
-
-    return None
-
-
-def _packaged_skills_dir() -> Path | None:
-    """The skills this installation ships, ignoring any environment override.
-
-    ``_skills_dir`` answers "what do the agents here load", which inside a
-    terminal is a merged directory of platform and user skills. This answers
-    "what did this package ship", which is what gets copied into a repository.
-
-    Returns:
-        The packaged skills directory, or None when it is missing.
-    """
-    packaged = Path(__file__).resolve().parents[2] / "skills"
-    return packaged if packaged.is_dir() else None
-
-
-def _parse_frontmatter(skill_md: Path) -> dict[str, str]:
-    """Extract ``name`` and ``description`` from a ``SKILL.md`` YAML header.
-
-    A deliberately small parser: it reads only the two scalar fields needed for
-    a listing and folds an indented multi-line ``description`` back into one
-    line, avoiding a YAML dependency for what is a fixed, simple shape.
-
-    Args:
-        skill_md: Path to the ``SKILL.md`` file.
-
-    Returns:
-        A mapping with ``name`` and ``description`` keys (values may be empty).
-    """
-    empty = {"name": "", "description": ""}
-    try:
-        lines = skill_md.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return empty
-    if not lines or lines[0].strip() != "---":
-        return empty
-
-    block: list[str] = []
-    for line in lines[1:]:
-        if line.strip() == "---":
-            break
-        block.append(line)
-
-    name = ""
-    description = ""
-    i = 0
-    while i < len(block):
-        key, sep, value = block[i].partition(":")
-        field = key.strip()
-        if sep and field == "name":
-            name = value.strip()
-        elif sep and field == "description":
-            parts = [value.strip()]
-            j = i + 1
-            while j < len(block) and block[j][:1] in (" ", "\t") and block[j].strip():
-                parts.append(block[j].strip())
-                j += 1
-            description = " ".join(p for p in parts if p)
-            i = j
-            continue
-        i += 1
-    return {"name": name, "description": description}
-
-
-def _collect_skills(skills_dir: Path) -> list[dict[str, str]]:
-    """Scan ``skills_dir`` and return one record per skill.
-
-    Both layouts are accepted.
-    The package ships skills grouped into buckets
-    (``<bucket>/<skill>/SKILL.md``), while a user's project home holds them
-    flat (``<skill>/SKILL.md``), because one level is what a coding agent
-    discovers.
-    A flat skill reports an empty bucket.
-
-    Args:
-        skills_dir: Directory containing the skills, in either layout.
-
-    Returns:
-        Records sorted by bucket then name, each with ``bucket``, ``name`` (the
-        folder, which is how skills are invoked), ``frontmatter_name`` (the
-        declared ``name``, shown only when it differs), ``description`` and
-        ``path`` keys.
-    """
-    root = skills_dir.resolve()
-    found = list(skills_dir.glob("*/*/SKILL.md")) + list(skills_dir.glob("*/SKILL.md"))
-    skills: list[dict[str, str]] = []
-    for skill_md in found:
-        skill_root = skill_md.parent.parent.resolve()
-        front = _parse_frontmatter(skill_md)
-        declared = front["name"]
-        folder = skill_md.parent.name
-        skills.append(
-            {
-                "bucket": "" if skill_root == root else skill_md.parent.parent.name,
-                "name": folder,
-                "frontmatter_name": declared if declared and declared != folder else "",
-                "description": front["description"],
-                "path": str(skill_md),
-            }
-        )
-    skills.sort(key=lambda s: (s["bucket"], s["name"]))
-    return skills
+    checkout = Path("/opt/hopsworks-api/python/hopsworks/skills")
+    return checkout if checkout.is_dir() else _packaged_skills_dir()
 
 
 @click.group("skills")
@@ -224,15 +118,18 @@ def skills_show(name: str) -> None:
 # loads a skill's name and description at startup and its body only when the
 # task calls for it, whereas anything in AGENTS.md is loaded in full, every time.
 
-# Where each agent looks for project-local skills. The three directory-based
-# ones mirror what the terminal images link in the user's home. opencode reads
-# a config array instead of a conventional directory, so it gets a directory of
-# its own plus a pointer to it in the project's opencode.json.
+# Where each agent looks for project-local skills. The directory-based ones
+# mirror what the terminal images link in the user's home; copilot, pi and
+# Hermes share the cross-agent .agents/skills, so one copy serves all three.
+# opencode reads a config array instead of a conventional directory, so it gets
+# a directory of its own plus a pointer to it in the project's opencode.json.
 AGENT_SKILL_DIRS = {
     "claude": ".claude/skills",
     "codex": ".codex/skills",
     "copilot": ".agents/skills",
+    "hermes": ".agents/skills",
     "opencode": ".opencode/skills",
+    "pi": ".agents/skills",
 }
 OPENCODE_CONFIG = "opencode.json"
 
@@ -298,19 +195,27 @@ def skills_install(agents: tuple[str, ...], target_dir: str, force: bool) -> Non
         raise click.ClickException(f"No skills found under {source}.")
 
     results = {}
-    for agent in agents:
+    by_dir: dict[str, scaffold.ScaffoldResult] = {}
+    for agent in dict.fromkeys(agents):
         base = AGENT_SKILL_DIRS[agent]
-        results[agent] = scaffold.scaffold(
-            root,
-            {f"{base}/{rel}": body for rel, body in payload.items()},
-            manifest=f"{base}/{SKILLS_MANIFEST}",
-            force=force,
-        )
+        if base not in by_dir:
+            by_dir[base] = scaffold.scaffold(
+                root,
+                {f"{base}/{rel}": body for rel, body in payload.items()},
+                manifest=f"{base}/{SKILLS_MANIFEST}",
+                force=force,
+            )
+        results[agent] = by_dir[base]
         if agent == "opencode":
             _register_opencode_path(root, base)
 
-    for agent, result in results.items():
-        _report(agent, result)
+    for base, result in by_dir.items():
+        _report([a for a in results if AGENT_SKILL_DIRS[a] == base], result)
+    if "hermes" in results:
+        # Hermes loads a repository's skills only once the repository is trusted.
+        output.info(
+            "Run `hermes skills trust %s` so Hermes loads them.", shlex.quote(str(root))
+        )
 
     if output.JSON_MODE:
         output.print_json(
@@ -403,8 +308,8 @@ def _register_opencode_path(root: Path, skills_dir: str) -> bool:
     return True
 
 
-def _report(agent: str, result: scaffold.ScaffoldResult) -> None:
-    """Print one line per agent, naming only the counts that are non-zero."""
+def _report(agents: list[str], result: scaffold.ScaffoldResult) -> None:
+    """Print one line per skills directory, naming only the counts that are non-zero."""
     parts = []
     for label, paths in (
         ("added", result.written),
@@ -414,11 +319,12 @@ def _report(agent: str, result: scaffold.ScaffoldResult) -> None:
     ):
         if paths:
             parts.append(f"{len(paths)} {label}")
-    target = AGENT_SKILL_DIRS[agent]
+    names = ", ".join(agents)
+    target = AGENT_SKILL_DIRS[agents[0]]
     if parts:
-        output.success("✓ %s: %s in %s/", agent, ", ".join(parts), target)
+        output.success("✓ %s: %s in %s/", names, ", ".join(parts), target)
     else:
-        output.info("= %s: already up to date in %s/", agent, target)
+        output.info("= %s: already up to date in %s/", names, target)
 
 
 # endregion

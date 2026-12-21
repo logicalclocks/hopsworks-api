@@ -279,6 +279,34 @@ class TestGradingOneTrace:
         assert passing.status is TrialStatus.PASSED
         assert failing.status is TrialStatus.FAILED
 
+    def test_a_judge_that_never_scores_is_not_passed_by_the_other_checks(self):
+        # three empty scorecards beside a passing no_tool_error used to be PASSED
+        spec = json.dumps(
+            [
+                {
+                    "type": "llm_judge",
+                    "name": "faithfulness",
+                    "criteria": {"supported": {"weight": 1}},
+                },
+                {"type": "no_tool_error", "name": "no_tool_errored"},
+            ]
+        )
+        asked = []
+
+        def empty(prompt):
+            asked.append(prompt)
+            return '{"scores": {}}'
+
+        evaluators = _evaluators_for({"sampleEvaluators": spec}, judge_completer=empty)
+        trace = {"trace_id": "t", "tool_calls": [], "tool_error_count": 0}
+
+        trial = _grade_trace(evaluators, "r", 1, "t", detail(), trace)
+
+        assert len(asked) == 3
+        assert trial.status is TrialStatus.EVALUATOR_ERROR
+        assert trial.error_type == "EVALUATOR_SKIPPED"
+        assert "scored none of the criteria" in trial.error_message
+
     def test_a_judge_that_answers_with_one_bare_number_is_ungradable(self):
         # scoring it anyway would blame the agent for the judge -- and a stub
         # returning that shape is how this file could have passed while the real
@@ -334,7 +362,10 @@ class FakeResponse:
 
 
 class FakeSession:
-    def __init__(self, summaries, details, sessions=None, count=None):
+    def __init__(
+        self, summaries, details, sessions=None, count=None, retention_seconds=None
+    ):
+        self._retention_seconds = retention_seconds
         self._summaries = summaries
         self._details = details
         # session id -> the traces the session endpoint would list, any order
@@ -351,6 +382,8 @@ class FakeSession:
             body = {"items": self._summaries}
             if self._count is not None:
                 body["count"] = self._count
+            if self._retention_seconds is not None:
+                body["retentionSeconds"] = self._retention_seconds
             return FakeResponse(body)
         if url.endswith("/traces/sessions"):
             # The session id travels as a query parameter: a trial's id has
@@ -605,7 +638,7 @@ class TestTheConversationSoFar:
         assert f"question {6}" in judge.prompts[0]
 
     def test_a_session_is_fetched_once_per_run(self):
-        judge = StubJudge()
+        judge = StubJudge(criterion="supported")
         rows = [
             {
                 **summary(f"g{i}", 1),
@@ -755,6 +788,71 @@ class TestTheWindowIsTheServersJob:
         # an agent with no traffic in the window is a normal state, and failing it would page
         # someone about a quiet night
         session = FakeSession([], {}, count=0)
+        result = _run_sample(
+            FakeClient(), session, "https://h", 1, sample_run(), trace_only()
+        )
+        assert result.status == "SUCCEEDED"
+
+    def test_a_window_that_has_wholly_expired_fails_and_says_why(self):
+        # its traffic cannot be told from none; SUCCEEDED with no trials would
+        # read as a quiet week
+        session = FakeSession([], {}, count=0, retention_seconds=3600)
+        result = _run_sample(
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(sampleFrom=ms(72), sampleTo=ms(48)),
+            trace_only(),
+        )
+        assert result.status == "FAILED"
+        assert "expire after 3600 seconds" in result.error_message
+
+    def test_a_partly_expired_window_with_nothing_left_fails(self):
+        # asked for the last three days with traces kept for one: the two days
+        # that expired may have had traffic, and nobody can say
+        session = FakeSession([], {}, count=0, retention_seconds=24 * 3600)
+        result = _run_sample(
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(sampleFrom=ms(72), sampleTo=ms(0)),
+            trace_only(),
+        )
+        assert result.status == "FAILED"
+        assert "opens before the oldest trace" in result.error_message
+
+    def test_a_window_hopsworks_opened_at_the_limit_is_a_quiet_one(self):
+        # a monitor's window is opened no earlier than what was kept when the
+        # run was created; a job that starts a few minutes later must not read
+        # that as traffic lost
+        session = FakeSession([], {}, count=0, retention_seconds=24 * 3600)
+        result = _run_sample(
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(sampleFrom=ms(24.1), sampleTo=ms(0.1)),
+            trace_only(),
+        )
+        assert result.status == "SUCCEEDED"
+
+    def test_a_window_opened_a_margin_inside_the_limit_is_a_quiet_one(self):
+        # Hopsworks opens it five minutes inside, and the job ran ten later
+        session = FakeSession([], {}, count=0, retention_seconds=24 * 3600)
+        result = _run_sample(
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(sampleFrom=ms(24.1 - 5 / 60), sampleTo=ms(0.1)),
+            trace_only(),
+        )
+        assert result.status == "SUCCEEDED"
+
+    def test_a_quiet_window_inside_the_retention_is_still_a_success(self):
+        session = FakeSession([], {}, count=0, retention_seconds=7 * 24 * 3600)
         result = _run_sample(
             FakeClient(), session, "https://h", 1, sample_run(), trace_only()
         )

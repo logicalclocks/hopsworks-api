@@ -13,6 +13,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
+import copy
 import warnings
 from unittest import mock
 
@@ -27,6 +28,7 @@ from hsfs import (
     feature_group,
     feature_group_writer,
     feature_store,
+    statistics,
     statistics_config,
     storage_connector,
     user,
@@ -34,6 +36,7 @@ from hsfs import (
 )
 from hsfs.client.exceptions import FeatureStoreException, RestAPIError
 from hsfs.core.constants import GE_MAJOR, HAS_GREAT_EXPECTATIONS
+from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.engine import python, spark
 from hsfs.transformation_function import TransformationType
 
@@ -77,6 +80,21 @@ class TestFeatureGroup:
     def mock_has_deltalake(self, mocker):
         mocker.patch(
             "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
+
+    @pytest.mark.parametrize(
+        "kwargs, delete_data", [({}, True), ({"delete_data": False}, False)]
+    )
+    def test_delete_forwards_delete_data(self, mocker, kwargs, delete_data):
+        mock_delete = mocker.patch(
+            "hsfs.core.feature_group_engine.FeatureGroupEngine._delete"
+        )
+        fg = get_test_feature_group()
+
+        fg.delete(**kwargs)
+
+        mock_delete.assert_called_once_with(
+            fg, force=False, delete_feature_views=False, delete_data=delete_data
         )
 
     def test_from_response_json(self, backend_fixtures):
@@ -150,6 +168,112 @@ class TestFeatureGroup:
         assert (
             fg.expectation_suite.expectation_suite_name == "test_expectation_suite_name"
         )
+
+    def _partitioned_response(self, backend_fixtures):
+        # Declared order puts year before region.
+        json = copy.deepcopy(backend_fixtures["feature_group"]["get"]["response"])
+        json["features"] += [
+            {"name": "year", "type": "int", "partition": True, "primary": False},
+            {"name": "region", "type": "string", "partition": True, "primary": False},
+        ]
+        return json
+
+    def test_from_response_json_partition_key_from_backend(self, backend_fixtures):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = ["region", "year"]
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["region", "year"]
+
+    def test_from_response_json_partition_key_without_backend_order(
+        self, backend_fixtures
+    ):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["year", "region"]
+
+    def test_from_response_json_partition_key_null_uses_feature_order(
+        self, backend_fixtures
+    ):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = None
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["year", "region"]
+
+    def test_from_response_json_partition_key_empty_uses_feature_order(
+        self, backend_fixtures
+    ):
+        # Arrange
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = []
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["year", "region"]
+
+    def test_from_response_json_partition_key_empty(self, backend_fixtures):
+        # Arrange
+        json = copy.deepcopy(backend_fixtures["feature_group"]["get"]["response"])
+        json["partitionKey"] = []
+
+        # Act
+        fg = feature_group.FeatureGroup.from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == []
+        assert fg.to_dict()["partitionKey"] == []
+
+    def test_update_from_response_json_takes_backend_partition_key(
+        self, backend_fixtures
+    ):
+        # Arrange
+        fg = feature_group.FeatureGroup(
+            name="fg_test",
+            version=1,
+            featurestore_id=67,
+            primary_key=["intt"],
+            partition_key=["region", "year"],
+        )
+        json = self._partitioned_response(backend_fixtures)
+        json["partitionKey"] = ["region", "year"]
+
+        # Act
+        fg.update_from_response_json(json)
+
+        # Assert
+        assert fg.partition_key == ["region", "year"]
+
+    def test_to_dict_partition_key(self):
+        # Arrange
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=["id"],
+            partition_key=["region", "year"],
+        )
+
+        # Act
+        result = fg.to_dict()
+
+        # Assert
+        assert result["partitionKey"] == ["region", "year"]
 
     def test_from_response_json_basic_info(self, backend_fixtures):
         # Arrange
@@ -1160,6 +1284,119 @@ class TestFeatureGroup:
         assert fg.stream is False
 
 
+def test_finalize_multi_part_insert_keeps_the_insert_when_the_flush_fails(mocker):
+    fg = feature_group.FeatureGroup(
+        name="test", version=1, featurestore_id=99, primary_key=[], partition_key=[]
+    )
+    fg._multi_part_insert = True
+    producer = mocker.Mock()
+    fg._kafka_producer = producer
+    fg._kafka_headers = {"projectId": b"1"}
+    flush = mocker.patch(
+        "hsfs.core.kafka_engine._flush_producer",
+        side_effect=[FeatureStoreException("Failed to deliver row"), None],
+    )
+
+    with pytest.raises(FeatureStoreException, match="Failed to deliver row"):
+        fg.finalize_multi_part_insert()
+
+    # A retry flushes the same producer, as confluent-kafka's flush did before.
+    assert fg._kafka_producer is producer
+    assert fg._multi_part_insert
+    fg.finalize_multi_part_insert()
+    assert flush.call_count == 2
+    assert fg._kafka_producer is None
+    assert fg._kafka_headers is None
+    assert not fg._multi_part_insert
+
+
+class TestAreStatisticsMissing:
+    @staticmethod
+    def _fg(**config):
+        return feature_group.FeatureGroup(
+            name="test_fg",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            statistics_config=statistics_config.StatisticsConfig(**config),
+        )
+
+    @staticmethod
+    def _statistics(*fds):
+        return statistics.Statistics(
+            computation_time=1, feature_descriptive_statistics=list(fds)
+        )
+
+    def test_a_string_feature_without_its_histogram_is_missing_statistics(self):
+        fg = self._fg(histograms=True)
+
+        assert fg._are_statistics_missing(
+            self._statistics(
+                FeatureDescriptiveStatistics(feature_name="s", feature_type="String")
+            )
+        )
+
+    def test_kll_enabled_after_the_statistics_were_computed(self):
+        fg = self._fg(kll=True)
+        computed_without_kll = FeatureDescriptiveStatistics(
+            feature_name="n", feature_type="Integral", min=0, max=10
+        )
+        computed_with_kll = FeatureDescriptiveStatistics(
+            feature_name="n",
+            feature_type="Integral",
+            min=0,
+            max=10,
+            extended_statistics={"kll": {}},
+        )
+
+        assert fg._are_statistics_missing(self._statistics(computed_without_kll))
+        assert not fg._are_statistics_missing(self._statistics(computed_with_kll))
+
+    def test_features_outside_the_configured_columns_are_not_checked(self):
+        fg = self._fg(histograms=True, columns=["n"])
+        with_histogram = FeatureDescriptiveStatistics(
+            feature_name="n",
+            feature_type="Integral",
+            extended_statistics={"histogram": []},
+        )
+        another_configuration_s = FeatureDescriptiveStatistics(
+            feature_name="s", feature_type="String"
+        )
+
+        assert not fg._are_statistics_missing(
+            self._statistics(with_histogram, another_configuration_s)
+        )
+
+
+class TestComputeStatistics:
+    def test_without_a_wallclock_time_the_latest_commit_is_profiled(self, mocker):
+        # A client clock or time zone behind the server's would otherwise select an older commit.
+        fg = feature_group.FeatureGroup(
+            name="test_fg",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            time_travel_format="HUDI",
+            statistics_config=statistics_config.StatisticsConfig(),
+        )
+        commit_details = mocker.patch.object(
+            fg._feature_group_engine,
+            "_commit_details",
+            return_value={1700000000000: {}},
+        )
+        mocker.patch.object(fg, "get_statistics_by_commit_window", return_value=None)
+        compute = mocker.patch.object(
+            fg._statistics_engine, "_compute_and_save_statistics"
+        )
+
+        fg.compute_statistics()
+
+        commit_details.assert_called_once_with(fg, None, 1)
+        compute.assert_called_once_with(fg, feature_group_commit_id=1700000000000)
+
+
 class TestExternalFeatureGroup:
     def test_from_response_json(self, backend_fixtures):
         # Arrange
@@ -1897,12 +2134,124 @@ class TestFeatureGroupExecuteOdts:
         )
 
 
+_START = "2026-01-01T00:00:00Z"
+_END = "2026-02-01T00:00:00Z"
+
+# Scheduled and backfill runs may set either variable alone, or both.
+_SCHEDULER_WINDOWS = [
+    pytest.param({"HOPS_START_TIME": _START}, (_START, None), id="start-only"),
+    pytest.param({"HOPS_END_TIME": _END}, (None, _END), id="end-only"),
+    pytest.param(
+        {"HOPS_START_TIME": _START, "HOPS_END_TIME": _END}, (_START, _END), id="both"
+    ),
+]
+
+_EXPLICIT_BOUNDS = [
+    pytest.param({"start_time": "2024-01-01"}, id="start_time"),
+    pytest.param({"end_time": "2024-01-31"}, id="end_time"),
+    pytest.param({"start_time": 0}, id="start_time-zero"),
+]
+
+
+def _set_scheduler_env(monkeypatch, env):
+    monkeypatch.delenv("HOPS_START_TIME", raising=False)
+    monkeypatch.delenv("HOPS_END_TIME", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
 class TestFeatureGroupRead:
     @pytest.fixture(autouse=True)
     def mock_has_deltalake(self, mocker):
         mocker.patch(
             "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
         )
+
+    @staticmethod
+    def _fg_with_mock_query(mocker):
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=1,
+            featurestore_name="fs",
+            features=[feature.Feature("pk", primary=True), feature.Feature("ts")],
+            primary_key=["pk"],
+            partition_key=[],
+            event_time="ts",
+            time_travel_format="DELTA",
+        )
+        query = mock.MagicMock()
+        query.filter.return_value = query
+        query.limit.return_value = query
+        query.as_of.return_value = query
+        mocker.patch.object(fg, "select_all", return_value=query)
+        mocker.patch("hsfs.engine._get_instance")
+        build_filter = mocker.patch("hsfs.util._build_time_filter")
+        return fg, query, build_filter
+
+    @pytest.mark.parametrize("all_rows", [None, False])
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_applies_scheduler_window_unless_all_rows(
+        self, mocker, monkeypatch, env, window, all_rows
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter = self._fg_with_mock_query(mocker)
+
+        fg.read(all_rows=all_rows)
+
+        assert build_filter.call_args.args[1:] == window
+        query.filter.assert_called_once_with(build_filter.return_value)
+
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_all_rows_ignores_scheduler_window(
+        self, mocker, monkeypatch, env, window
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter = self._fg_with_mock_query(mocker)
+
+        fg.read(all_rows=True)
+
+        build_filter.assert_not_called()
+        query.filter.assert_not_called()
+        query.read.assert_called_once()
+
+    def test_read_all_rows_false_without_scheduler_env_reads_everything(
+        self, mocker, monkeypatch
+    ):
+        _set_scheduler_env(monkeypatch, {})
+        fg, query, _ = self._fg_with_mock_query(mocker)
+
+        fg.read(all_rows=False)
+
+        query.filter.assert_not_called()
+
+    @pytest.mark.parametrize("bounds", _EXPLICIT_BOUNDS)
+    def test_read_all_rows_with_explicit_bound_raises(self, mocker, bounds):
+        fg, query, _ = self._fg_with_mock_query(mocker)
+
+        with pytest.raises(FeatureStoreException, match="Cannot use all_rows=True"):
+            fg.read(all_rows=True, **bounds)
+        query.read.assert_not_called()
+
+    def test_read_all_rows_online_ignores_scheduler_window(self, mocker, monkeypatch):
+        _set_scheduler_env(monkeypatch, {"HOPS_START_TIME": _START})
+        fg, query, _ = self._fg_with_mock_query(mocker)
+
+        fg.read(online=True, all_rows=True)
+
+        query.filter.assert_not_called()
+        query.read.assert_called_once_with(True, "default", {})
+
+    def test_read_all_rows_keeps_wallclock_time_and_limit(self, mocker, monkeypatch):
+        _set_scheduler_env(monkeypatch, {"HOPS_START_TIME": _START})
+        fg, query, _ = self._fg_with_mock_query(mocker)
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+
+        fg.read(wallclock_time="2024-01-01", limit=5, all_rows=True)
+
+        query.as_of.assert_called_once_with("2024-01-01")
+        query.limit.assert_called_once_with(5)
+        query.filter.assert_not_called()
 
     def test_read_with_start_time_no_event_time_raises(self):
         # Arrange
@@ -2103,6 +2452,110 @@ class TestExternalFeatureGroupRead:
 
         fake_query.filter.assert_not_called()
         fake_query.read.assert_called_once()
+
+    @staticmethod
+    def _external_fg_with_mock_query(mocker, backend_fixtures, unity_catalog_df=None):
+        json = backend_fixtures["external_feature_group"]["get"]["response"]
+        fg = feature_group.ExternalFeatureGroup.from_response_json(json)
+        query = mock.MagicMock()
+        query.filter.return_value = query
+        query.limit.return_value = query
+        mocker.patch.object(fg, "select_all", return_value=query)
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        mocker.patch("hsfs.engine._get_instance")
+        build_filter = mocker.patch("hsfs.util._build_time_filter")
+        read_unity_catalog = mocker.patch.object(
+            fg, "_maybe_read_unity_catalog_via_spark", return_value=unity_catalog_df
+        )
+        return fg, query, build_filter, read_unity_catalog
+
+    @pytest.mark.parametrize("all_rows", [None, False])
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_applies_scheduler_window_unless_all_rows(
+        self, mocker, monkeypatch, backend_fixtures, env, window, all_rows
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        fg.read(all_rows=all_rows)
+
+        assert build_filter.call_args.args[1:] == window
+        query.filter.assert_called_once_with(build_filter.return_value)
+        read_unity_catalog.assert_not_called()
+
+    @pytest.mark.parametrize(("env", "window"), _SCHEDULER_WINDOWS)
+    def test_read_all_rows_ignores_scheduler_window(
+        self, mocker, monkeypatch, backend_fixtures, env, window
+    ):
+        _set_scheduler_env(monkeypatch, env)
+        fg, query, build_filter, _ = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        fg.read(all_rows=True)
+
+        build_filter.assert_not_called()
+        query.filter.assert_not_called()
+        query.read.assert_called_once()
+
+    def test_read_all_rows_false_without_scheduler_env_reads_everything(
+        self, mocker, monkeypatch, backend_fixtures
+    ):
+        _set_scheduler_env(monkeypatch, {})
+        fg, query, _, _ = self._external_fg_with_mock_query(mocker, backend_fixtures)
+
+        fg.read(all_rows=False)
+
+        query.filter.assert_not_called()
+
+    def test_read_all_rows_online_ignores_scheduler_window(
+        self, mocker, monkeypatch, backend_fixtures
+    ):
+        _set_scheduler_env(monkeypatch, {"HOPS_START_TIME": _START})
+        fg, query, _, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        fg.read(online=True, all_rows=True)
+
+        query.filter.assert_not_called()
+        read_unity_catalog.assert_not_called()
+        query.read.assert_called_once_with(
+            dataframe_type="default", online=True, read_options={}
+        )
+
+    @pytest.mark.parametrize("bounds", _EXPLICIT_BOUNDS)
+    def test_read_all_rows_with_explicit_bound_raises(
+        self, mocker, backend_fixtures, bounds
+    ):
+        fg, query, _, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures
+        )
+
+        with pytest.raises(FeatureStoreException, match="Cannot use all_rows=True"):
+            fg.read(all_rows=True, **bounds)
+        read_unity_catalog.assert_not_called()
+        query.read.assert_not_called()
+
+    def test_read_all_rows_reaches_unity_catalog_path_with_limit(
+        self, mocker, monkeypatch, backend_fixtures
+    ):
+        _set_scheduler_env(
+            monkeypatch, {"HOPS_START_TIME": _START, "HOPS_END_TIME": _END}
+        )
+        unity_catalog_df = mock.MagicMock()
+        fg, query, _, read_unity_catalog = self._external_fg_with_mock_query(
+            mocker, backend_fixtures, unity_catalog_df=unity_catalog_df
+        )
+
+        result = fg.read(limit=10, all_rows=True)
+
+        read_unity_catalog.assert_called_once_with(force_vended=False)
+        unity_catalog_df.limit.assert_called_once_with(10)
+        assert result is unity_catalog_df.limit.return_value
+        query.read.assert_not_called()
 
 
 def _fg_with_partitioned_by(

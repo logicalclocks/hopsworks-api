@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
+from .. import _claude_code
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -56,7 +58,8 @@ if TYPE_CHECKING:
 # contact with time — model names change faster than this file will. The UI asks
 # each provider what it currently offers rather than trusting these; they are
 # what the runner falls back to when a spec names no model at all.
-# Verified against provider documentation on 31 July 2026.
+# Verified against provider documentation on 31 July 2026; the OpenAI, Anthropic and Google defaults on
+# 27 November 2026.
 log = logging.getLogger(__name__)
 
 PROVIDERS: dict[str, dict[str, str]] = {
@@ -65,14 +68,14 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "adapter": "openai",
         "env_var": "OPENAI_API_KEY",
         "base_url": "",
-        "default_model": "gpt-5.6-terra",
+        "default_model": "gpt-6.1-terra",
     },
     "anthropic": {
         "label": "Anthropic",
         "adapter": "anthropic",
         "env_var": "ANTHROPIC_API_KEY",
         "base_url": "",
-        "default_model": "claude-sonnet-5",
+        "default_model": "claude-sonnet-5-5",
     },
     "google": {
         "label": "Google Gemini",
@@ -80,7 +83,7 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "env_var": "GEMINI_API_KEY",
         # Gemini's OpenAI-compatible surface, so it needs no separate client
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "default_model": "gemini-3.6-flash",
+        "default_model": "gemini-3.8-flash",
     },
     "mistral": {
         "label": "Mistral AI",
@@ -128,7 +131,113 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "base_url": "",
         "default_model": "",
     },
+    # The project's own LLM gateway: the deployments and providers a cluster
+    # admin or a Data Owner gave the project, behind one address. Nothing about
+    # it is configured on a judge. Hopsworks hands every job the address, the
+    # model to call and a key of the job's own, which is where they are read.
+    "hopsworks": {
+        "label": "Hopsworks LLM gateway",
+        "adapter": "openai",
+        "env_var": "SERVING_API_KEY",
+        "base_url": "",
+        "default_model": "",
+    },
 }
+
+#: The provider that is the project's LLM gateway.
+HOPSWORKS = "hopsworks"
+#: Where Hopsworks tells a workload its project's gateway is, and which model
+#: it should call: the one picked for the workload, or `default` for the
+#: project's default model.
+GATEWAY_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"
+GATEWAY_MODEL_ENV = "HOPSWORKS_LLM_MODEL"
+GATEWAY_KEY_ENV = "SERVING_API_KEY"
+#: Where each model the project's gateway routes for chat is called, as JSON:
+#: ``{"<source>:<id>": {"base_url": ..., "model": ...}}``. Hopsworks sets it on an
+#: evaluation job for the models the run's checks pick, so an evaluator that picks
+#: its own model reaches it at the endpoint that serves it -- a shared
+#: deployment's owner's, not the job's. A pick it leaves out is not routable now.
+GATEWAY_ROUTES_ENV = "HOPSWORKS_LLM_ROUTES"
+#: Set to "1" by Hopsworks on a job whose judge is the project's LLM gateway.
+GATEWAY_JUDGE_ENV = "HOPSWORKS_LLM_JUDGE"
+#: The sources a gateway model is picked from.
+GATEWAY_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
+
+
+def _gateway_ref(value: Any) -> str:
+    """A gateway pick as ``<source>:<id>``, from ``{source, id}`` or that string.
+
+    Raises JudgeConfigError for anything else: a bare name does not say whose
+    endpoint serves it.
+    """
+    if isinstance(value, dict):
+        source = str(value.get("source") or "").strip().upper()
+        model_id = str(value.get("id") or "").strip()
+    elif isinstance(value, str) and ":" in value:
+        source, _, model_id = value.partition(":")
+        source, model_id = source.strip().upper(), model_id.strip()
+    else:
+        source, model_id = "", ""
+    if source not in GATEWAY_SOURCES or not model_id:
+        raise JudgeConfigError(
+            "llm must be {source, id} or '<source>:<id>', with the source one of "
+            + ", ".join(GATEWAY_SOURCES)
+            + "; judge_models('hopsworks') lists them"
+        )
+    return f"{source}:{model_id}"
+
+
+def _gateway_route(ref: str) -> dict[str, str] | None:
+    """Where the gateway pick ``ref`` is called, or None when Hopsworks gave no route for it."""
+    try:
+        routes = json.loads(os.environ.get(GATEWAY_ROUTES_ENV) or "{}")
+    except ValueError:
+        return None
+    route = routes.get(ref) if isinstance(routes, dict) else None
+    if (
+        not isinstance(route, dict)
+        or not route.get("base_url")
+        or not route.get("model")
+    ):
+        return None
+    return {"base_url": str(route["base_url"]), "model": str(route["model"])}
+
+
+def _gateway_unusable(config: Any = None) -> str:
+    """Why the project's LLM gateway cannot be called from here, or "" when it can.
+
+    With a judge that picks its own model, also whether Hopsworks said where that
+    model is called: there is no falling back to the job's endpoint, which would
+    grade with another model, or send the name to a project that does not serve it.
+    """
+    ref = getattr(config, "llm", "") or ""
+    if ref and not _gateway_route(ref):
+        return (
+            f"the judge picks {ref}, which the project's LLM gateway does not route "
+            f"for chat now ({GATEWAY_ROUTES_ENV} has no entry for it): the model is "
+            "stopped, no longer shared or granted, or blocked by the project's policy"
+        )
+    # The job's own address is needed only by a judge that grades with the job's
+    # model: one with a route of its own is called there, and is not stopped by
+    # the job's model having gone (a shared deployment whose owner was deleted).
+    if not ref and not os.environ.get(GATEWAY_BASE_URL_ENV):
+        return (
+            f"{GATEWAY_BASE_URL_ENV} is not set: the LLM gateway is not published "
+            "on the cluster or is switched off for the project, or the job's model "
+            "cannot be resolved"
+        )
+    if not os.environ.get(GATEWAY_KEY_ENV):
+        return (
+            f"{GATEWAY_KEY_ENV} is not set, so the job cannot authenticate to the "
+            "LLM gateway"
+        )
+    return ""
+
+
+def _gateway_model(named: str = "") -> str:
+    """The model a gateway judge calls: the one named, else the workload's own."""
+    return named or os.environ.get(GATEWAY_MODEL_ENV) or "default"
+
 
 # Enumerated rather than free text. An open-ended "what went wrong" field gives
 # a different phrasing every trial, which cannot be counted or compared — the
@@ -164,6 +273,10 @@ INPUTS = (
     "tool_calls",
     "tool_results",
     "rubric",
+    # The pictures the task attached and the ones the reply returned, sent to
+    # the model as images. Not a default: it needs a model that reads images,
+    # and costs tokens per picture on every trial.
+    "images",
 )
 
 DEFAULT_INPUTS = ("user_request", "expected_result", "agent_response", "rubric")
@@ -209,6 +322,9 @@ class JudgeConfig:
     #: of the form "$NAME" is read from the environment at call time, so a secret
     #: header lives where the key does and never in a stored configuration.
     headers: dict[str, str] = field(default_factory=dict)
+    #: On the hopsworks provider, the model the judge picked, as ``<source>:<id>``.
+    #: Empty is the job's own model at the job's own endpoint.
+    llm: str = ""
     inputs: tuple[str, ...] = DEFAULT_INPUTS
     criteria: list[Criterion] = field(default_factory=list)
     score_min: float = 1.0
@@ -263,17 +379,34 @@ def _as_float(value: Any, where: str) -> float:
         raise JudgeConfigError(f"{where} must be a number") from None
 
 
+def _judge_provider_of(entry: dict[str, Any]) -> str:
+    """The provider a spec entry names, trimmed and in lower case; empty when it names none.
+
+    Absent, null and only whitespace all name none, which leaves the check on the job's judge.
+    Anything but a string is refused: read as text, ``["openai"]`` became the provider ``['openai']``.
+    The backend reads it the same way when the check is saved (AgentEvalController.judgeProviderOf).
+    """
+    raw = entry.get("provider")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise JudgeConfigError(
+            f"provider must be a string, the name of a judge provider, not {raw!r}"
+        )
+    return raw.strip().lower()
+
+
 def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
     """Read a judge configuration out of a spec entry, or explain why not."""
     config = JudgeConfig()
 
-    provider = str(entry.get("provider") or config.provider).strip().lower()
+    provider = _judge_provider_of(entry) or config.provider
     if provider not in PROVIDERS:
         raise JudgeConfigError(
             f"provider must be one of {', '.join(PROVIDERS)}, got {provider!r}"
         )
     config.provider = provider
-    config.model = str(entry.get("model") or "")
+    config.model = str(entry.get("model") or "").strip()
     config.base_url = str(entry.get("base_url") or entry.get("baseUrl") or "")
     if provider == "custom" and not config.base_url:
         raise JudgeConfigError(
@@ -283,6 +416,29 @@ def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
     config.api_key_env = str(
         entry.get("api_key_env") or entry.get("apiKeyEnv") or config.api_key_env
     )
+    if provider == HOPSWORKS:
+        # One address and one key, both given to the job by Hopsworks. Whatever
+        # was typed for the provider this judge was on before does not apply. A
+        # model it picks is called where Hopsworks says it is served; without one
+        # it is the job's own.
+        config.base_url = ""
+        config.api_key_env = ""
+        raw_llm = entry.get("llm")
+        if raw_llm not in (None, "", {}):
+            config.llm = _gateway_ref(raw_llm)
+            route = _gateway_route(config.llm)
+            config.model = route["model"] if route else ""
+        else:
+            if config.model:
+                # A name alone does not say which project's endpoint serves it,
+                # and sent to the job's it can be another model or none: the
+                # check grades with the job's model, and says so.
+                log.warning(
+                    "a hopsworks judge names the model %r; a gateway model is "
+                    "picked as llm, so it grades with the job's model",
+                    config.model,
+                )
+            config.model = _gateway_model()
     raw_headers = entry.get("headers", entry.get("extra_headers"))
     if raw_headers not in (None, "", {}):
         if isinstance(raw_headers, str):
@@ -300,6 +456,10 @@ def _parse_judge_config(entry: dict[str, Any]) -> JudgeConfig:
                 "headers must be an object of header name to string value"
             )
         config.headers = {k.strip(): v for k, v in raw_headers.items()}
+    if provider == HOPSWORKS:
+        # Headers typed for another endpoint would be sent to the gateway, which
+        # takes its own key and nothing else.
+        config.headers = {}
 
     if "temperature" in entry:
         config.temperature = _as_float(entry["temperature"], "temperature")
@@ -483,6 +643,7 @@ def _render_prompt(
     tool_results: str = "",
     transcript: str = "",
     subject: str = "",
+    images: str = "",
 ) -> str:
     """The prompt for one trial, showing only what `inputs` allows."""
     sections = []
@@ -522,6 +683,11 @@ def _render_prompt(
         sections.append(f"\n<tool_calls>\n{tool_calls}\n</tool_calls>\n")
     if "tool_results" in config.inputs and tool_results:
         sections.append(f"\n<tool_results>\n{tool_results}\n</tool_results>\n")
+    if "images" in config.inputs and images:
+        sections.append(
+            "\n<images>\nThe images sent with this message, in order:\n"
+            f"{images}\n</images>\n"
+        )
     context = "".join(sections)
 
     if config.prompt_template:
@@ -539,6 +705,7 @@ def _render_prompt(
             context=context,
             transcript=transcript,
             subject=subject,
+            images=images,
             criteria=_criteria_block(config),
             score_min=_number(config.score_min),
             score_max=_number(config.score_max),
@@ -640,6 +807,16 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
     base_url = config.base_url or registry["base_url"]
     model = config.model or registry["default_model"]
     headers = _resolve_headers(config)
+    if config.provider == HOPSWORKS:
+        route = _gateway_route(config.llm) if config.llm else None
+        base_url = (
+            route["base_url"] if route else os.environ.get(GATEWAY_BASE_URL_ENV, "")
+        )
+        model = route["model"] if route else _gateway_model(config.model)
+        # The gateway's authenticator takes the key under the ApiKey scheme,
+        # which is not the bearer token the client sends on its own. Nothing
+        # else: headers are not the gateway's to be sent.
+        headers = {"Authorization": f"ApiKey {api_key}"}
     if registry["adapter"] == "openai":
         parameters = _ChatCompletionParameters(
             config.provider,
@@ -649,15 +826,30 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
             config.reasoning_effort,
         )
 
-        def complete_openai(prompt: str) -> str:
+        def complete_openai(prompt: str, images: list[Any] | None = None) -> str:
             import openai
 
             client = openai.OpenAI(**_client_options(api_key, base_url, headers))
+            content: Any = prompt
+            if images:
+                content = [
+                    {"type": "text", "text": prompt},
+                    *(
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{image.media_type};base64,"
+                                + _b64(image.data)
+                            },
+                        }
+                        for image in images
+                    ),
+                ]
 
             def call(**extra: Any) -> str:
                 response = client.chat.completions.create(
-                    model=model or "gpt-5.6-terra",
-                    messages=[{"role": "user", "content": prompt}],
+                    model=model or "gpt-6.1-terra",
+                    messages=[{"role": "user", "content": content}],
                     **extra,
                 )
                 choice = response.choices[0]
@@ -669,19 +861,66 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
 
         return complete_openai
 
+    if _claude_code._is_login(api_key):
+        # Claude Code's own credential: one Claude Code session per grading, with
+        # no tools and nothing read from the pod. Temperature and the token limit
+        # are Claude Code's to set; the reasoning effort is passed when it is one
+        # of its levels. A judge routed through its own endpoint or headers (a
+        # gateway, a tenant) cannot go this way: Claude Code calls its own
+        # endpoint, and the route would be dropped on the floor. _api_key_for
+        # never hands the login to such a judge; this guards a key given by hand.
+        if config.base_url or config.headers:
+            raise JudgeConfigError(
+                "this judge names a base_url or headers, which Claude Code cannot "
+                "honour, so it cannot run on the Claude Code login; set "
+                f"{registry['env_var']} for it, or drop the route"
+            )
+        chosen = model or "claude-sonnet-5-5"
+        effort = config.reasoning_effort
+
+        def complete_claude_code(prompt: str, images: list[Any] | None = None) -> str:
+            if images:
+                # A Claude Code session is handed text; there is no way to show
+                # it a picture without writing it somewhere it may read, which
+                # this judge deliberately has no access to.
+                raise JudgeConfigError(
+                    "the Claude Code login cannot show a judge images; set "
+                    f"{registry['env_var']} to judge with an API key, or drop "
+                    "`images` from this judge's inputs"
+                )
+            return _claude_code._reply_sync(prompt, model=chosen, effort=effort)
+
+        return complete_claude_code
+
     parameters = _AnthropicMessagesParameters(
         model, config.temperature, config.max_tokens, config.reasoning_effort
     )
 
-    def complete_anthropic(prompt: str) -> str:
+    def complete_anthropic(prompt: str, images: list[Any] | None = None) -> str:
         import anthropic
 
         client = anthropic.Anthropic(**_client_options(api_key, base_url, headers))
+        content: Any = prompt
+        if images:
+            content = [
+                *(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": _b64(image.data),
+                        },
+                    }
+                    for image in images
+                ),
+                {"type": "text", "text": prompt},
+            ]
 
         def call(**extra: Any) -> str:
             response = client.messages.create(
-                model=model or "claude-sonnet-5",
-                messages=[{"role": "user", "content": prompt}],
+                model=model or "claude-sonnet-5-5",
+                messages=[{"role": "user", "content": content}],
                 **extra,
             )
             if getattr(response, "stop_reason", None) == "max_tokens":
@@ -695,6 +934,12 @@ def _completer_for(config: JudgeConfig, api_key: str) -> Callable[[str], str]:
         return parameters._send(call)
 
     return complete_anthropic
+
+
+def _b64(data: bytes) -> str:
+    import base64
+
+    return base64.b64encode(data).decode()
 
 
 def _message_text(content: Any) -> str:
@@ -784,7 +1029,12 @@ class _TemperatureParameter:
 
 
 class _ReasoningEffortParameter:
-    """Provider-specific kwargs for reasoning effort, with one rejection retry."""
+    """Provider-specific kwargs for reasoning effort, with one rejection retry.
+
+    The fields go in ``extra_body``: the SDKs take them as arguments only from anthropic
+    0.77 (``output_config``) and openai 1.58 (``reasoning_effort``), and the eval extra
+    allows anthropic 0.40 and openai 1.0, which would refuse them before sending.
+    """
 
     def __init__(self, extra: dict[str, Any]):
         self._extra = extra
@@ -793,7 +1043,7 @@ class _ReasoningEffortParameter:
     def _for_anthropic(cls, model: str, effort: str) -> _ReasoningEffortParameter:
         if not _supports_anthropic_reasoning_effort(model, effort):
             return cls({})
-        return cls({"output_config": {"effort": effort}})
+        return cls({"extra_body": {"output_config": {"effort": effort}}})
 
     @classmethod
     def _for_chat_completion(
@@ -1060,13 +1310,11 @@ def _chat_completion_reasoning_effort_extra(
         return {}
     if provider == "deepseek":
         thinking_type = "disabled" if effort == "none" else "enabled"
-        extra: dict[str, Any] = {
-            "extra_body": {"thinking": {"type": thinking_type}},
-        }
+        body: dict[str, Any] = {"thinking": {"type": thinking_type}}
         if effort != "none":
-            extra["reasoning_effort"] = effort
-        return extra
-    return {"reasoning_effort": effort}
+            body["reasoning_effort"] = effort
+        return {"extra_body": body}
+    return {"extra_body": {"reasoning_effort": effort}}
 
 
 def _supports_chat_completion_reasoning_effort(
@@ -1077,22 +1325,13 @@ def _supports_chat_completion_reasoning_effort(
     if not effort:
         return False
     if provider == "openai":
-        return effort in {
-            "none",
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-        } and _is_openai_reasoning_model(model)
+        if not _is_openai_reasoning_model(model):
+            return False
+        return effort in _openai_reasoning_efforts(model)
     if provider == "google":
-        return effort in {
-            "none",
-            "minimal",
-            "low",
-            "medium",
-            "high",
-        } and _has_model_prefix(model, "gemini-")
+        if not _has_model_prefix(model, "gemini-"):
+            return False
+        return effort in _gemini_reasoning_efforts(model)
     if provider == "deepseek":
         return effort in {
             "none",
@@ -1128,16 +1367,16 @@ def _supports_chat_completion_reasoning_effort(
         return effort in {"low", "medium", "high"} and _has_model_prefix(
             model, "grok-4", "grok-4.5", "grok-4.3"
         )
-    if provider == "custom":
+    if provider in ("custom", HOPSWORKS):
         return _supports_inferred_chat_reasoning_effort(model, effort)
     return False
 
 
 def _supports_inferred_chat_reasoning_effort(model: str, effort: str) -> bool:
     if _is_openai_reasoning_model(model):
-        return effort in {"none", "minimal", "low", "medium", "high", "xhigh"}
+        return effort in _openai_reasoning_efforts(model)
     if _has_model_prefix(model, "gemini-"):
-        return effort in {"none", "minimal", "low", "medium", "high"}
+        return effort in _gemini_reasoning_efforts(model)
     if _is_deepseek_thinking_model(model):
         return effort in {"none", "low", "medium", "high", "xhigh", "max"}
     if _has_model_prefix(model, "kimi-", "qwen", "glm", "minimax", "gpt-oss"):
@@ -1164,6 +1403,7 @@ def _supports_anthropic_reasoning_effort(model: str, effort: str) -> bool:
         return _has_model_prefix(
             model,
             "claude-fable-5",
+            "claude-haiku-5",
             "claude-mythos-5",
             "claude-opus-5",
             "claude-opus-4-8",
@@ -1173,6 +1413,7 @@ def _supports_anthropic_reasoning_effort(model: str, effort: str) -> bool:
     return _has_model_prefix(
         model,
         "claude-fable-5",
+        "claude-haiku-5",
         "claude-mythos-5",
         "claude-mythos-preview",
         "claude-opus-5",
@@ -1203,7 +1444,33 @@ def _omits_temperature(provider: str, model: str) -> bool:
 
 
 def _is_openai_reasoning_model(model: str) -> bool:
-    return _has_model_prefix(model, "o1", "o3", "o4", "gpt-5")
+    return _has_model_prefix(model, "o1", "o3", "o4", "gpt-5", "gpt-6")
+
+
+def _openai_reasoning_efforts(model: str) -> set[str]:
+    """The reasoning efforts an OpenAI reasoning model accepts.
+
+    GPT-6 takes none to max but not minimal, and its Sol and Astra models reject none.
+    """
+    if not _has_model_prefix(model, "gpt-6"):
+        return {"none", "minimal", "low", "medium", "high", "xhigh"}
+    if any("-sol" in name or "-astra" in name for name in _model_identifiers(model)):
+        return {"low", "medium", "high", "xhigh", "max"}
+    return {"none", "low", "medium", "high", "xhigh", "max"}
+
+
+def _gemini_reasoning_efforts(model: str) -> set[str]:
+    """The reasoning efforts a Gemini model accepts.
+
+    Gemini 3.8 Flash and Gemini 4 think at low to high and cannot turn thinking off.
+    Google lists minimal as unsupported on 3.8 Flash, while its OpenAI-compatible
+    endpoint runs minimal on Gemini 4 at low, so a judge saved with minimal keeps it.
+    """
+    if _has_model_prefix(model, "gemini-3.8"):
+        return {"low", "medium", "high"}
+    if _has_model_prefix(model, "gemini-4"):
+        return {"minimal", "low", "medium", "high"}
+    return {"none", "minimal", "low", "medium", "high"}
 
 
 def _is_claude_fixed_sampling_model(model: str) -> bool:
@@ -1705,25 +1972,83 @@ def _api_key_for(config: JudgeConfig) -> str | None:
     everything else. Otherwise the provider's conventional name, which is what its
     own SDK reads and what a project will already have set.
     """
-    import os
+    if config.provider == HOPSWORKS:
+        # The job's own key, and only where the gateway can be reached: a key
+        # with no address to send it to is not a judge. No other variable is
+        # read for it, named or not.
+        return None if _gateway_unusable(config) else os.environ.get(GATEWAY_KEY_ENV)
 
     named = getattr(config, "api_key_env", "") or ""
     if named:
         return os.environ.get(named) or None
 
-    env_var = PROVIDERS.get(config.provider, {}).get("env_var") or ""
-    return (os.environ.get(env_var) or None) if env_var else None
+    registry = PROVIDERS.get(config.provider, {})
+    env_var = registry.get("env_var") or ""
+    key = (os.environ.get(env_var) or None) if env_var else None
+    if key is None and _claude_code._login():
+        if _runs_on_claude_code(config):
+            # The Claude Code login the user connected, which the platform hands
+            # the job as it hands it an agent deployment. It is Claude Code's
+            # credential, not the API's: _completer_for sends the judge's prompt
+            # through Claude Code when it sees this value, never through the
+            # Anthropic client.
+            return _claude_code._login()
+        if _routed_through_its_own_endpoint(config):
+            log.warning(
+                "the %s judge names a base_url or headers, which Claude Code "
+                "cannot honour, so the Claude Code login is not used for it; "
+                "set %s to grade through that route",
+                config.provider,
+                env_var,
+            )
+    return key
+
+
+def _routed_through_its_own_endpoint(config: JudgeConfig) -> bool:
+    """Whether the judge is pointed at its own endpoint or sends its own headers.
+
+    A gateway, a proxy, a tenant header: a route Claude Code cannot follow, since
+    it calls its own endpoint with its own headers.
+    """
+    return bool(config.base_url or config.headers)
+
+
+def _runs_on_claude_code(config: JudgeConfig) -> bool:
+    """Whether a judge with no API key of its own may run on the Claude Code login.
+
+    Only the Anthropic judge, the one Claude Code can stand in for, and only one
+    on the provider's own endpoint: naming a variable, an endpoint or headers is
+    a choice, and is not replaced by the login any more than by the ambient key.
+    """
+    named = getattr(config, "api_key_env", "") or ""
+    return (
+        not named
+        and not _routed_through_its_own_endpoint(config)
+        and PROVIDERS.get(config.provider, {}).get("adapter") == "anthropic"
+    )
 
 
 def _api_key_source(config: JudgeConfig) -> str:
     """Which variable would be read, for an error that can be acted on."""
+    if config.provider == HOPSWORKS:
+        return (
+            f"{GATEWAY_BASE_URL_ENV} and {GATEWAY_KEY_ENV}, which Hopsworks sets on "
+            "a job when the project's LLM gateway is available"
+            + (f" ({_gateway_unusable(config)})" if _gateway_unusable(config) else "")
+        )
     named = getattr(config, "api_key_env", "") or ""
     if named:
         return f"the environment variable {named}"
     env_var = PROVIDERS.get(config.provider, {}).get("env_var") or ""
     if env_var:
-        return (
+        source = (
             f"the environment variable {env_var}, which is set for a job by adding "
             "it to your account's environment variables"
         )
+        if _runs_on_claude_code(config):
+            source += (
+                f", or {_claude_code.LOGIN_ENV}, which a Claude Code login connected "
+                "to your account sets"
+            )
+        return source
     return "nowhere: an OpenAI-compatible endpoint must name its own variable"

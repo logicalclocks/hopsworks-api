@@ -18,12 +18,25 @@ from __future__ import annotations
 import base64
 import itertools
 import logging
+import math
+import time
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
+import requests
+from hopsworks_common.client import online_store_rest_client
+from hopsworks_common.core import native
+from hopsworks_common.core.constants import HAS_NUMPY
 from hsfs import training_dataset_feature as td_feature_mod
 from hsfs import util
 from hsfs.core import online_store_rest_client_api
+
+
+if HAS_NUMPY:
+    import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 _logger = logging.getLogger(__name__)
@@ -41,6 +54,96 @@ def _parse_date(value: str) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()
 
 
+def _split_top_level(text: str) -> list[str]:
+    """Split on the commas that are not inside `<...>` or `(...)`."""
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(text):
+        if c in "<(":
+            depth += 1
+        elif c in ">)":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _native_sends_keys(entries: dict[str, Any] | list[dict[str, Any]]) -> bool:
+    """Whether hopsworks-native sends every key value of `entries` as the Python client does, as it checks again in Rust.
+
+    Checked before a read takes a connection slot, so that a key it refuses, a datetime for one, goes through urllib3 without first waiting for a slot.
+    """
+    for entry in [entries] if isinstance(entries, dict) else entries:
+        for value in entry.values():
+            if value is None or isinstance(value, (bool, str)):
+                continue
+            if isinstance(value, float) and math.isfinite(value):
+                continue
+            if type(value) is int and -(2**63) <= value < 2**64:
+                continue
+            # Sent as int() and float() of them, as NpDatetimeEncoder sends them.
+            if HAS_NUMPY and (
+                isinstance(value, np.integer)
+                or (isinstance(value, np.floating) and math.isfinite(value))
+            ):
+                continue
+            return False
+    return True
+
+
+def _float_coercer(type_name: str) -> Callable[[Any], Any] | None:
+    """A function giving a value of `type_name` with every float and double inside it a float, or `None` when it holds none.
+
+    The REST server writes a whole-number float without a fraction, which json reads as an int, and polars refuses an int among the floats of a list.
+    A decimal is left as json reads it, so that an integral one above 2**53 stays exact.
+    """
+    t = type_name.strip()
+    lower = t.lower()
+    if lower in ("float", "double"):
+        return lambda v: float(v) if type(v) is int else v
+    if lower.startswith("array<") and t.endswith(">"):
+        item = _float_coercer(t[6:-1])
+        if item is None:
+            return None
+        return lambda v: [item(x) for x in v] if isinstance(v, list) else v
+    if lower.startswith("map<") and t.endswith(">"):
+        parts = _split_top_level(t[4:-1])
+        value = _float_coercer(parts[1]) if len(parts) == 2 else None
+        if value is None:
+            return None
+        return lambda v: (
+            {k: value(x) for k, x in v.items()} if isinstance(v, dict) else v
+        )
+    if lower.startswith("struct<") and t.endswith(">"):
+        fields = {}
+        for part in _split_top_level(t[7:-1]):
+            name, _, field_type = part.partition(":")
+            coercer = _float_coercer(field_type)
+            if coercer is not None:
+                fields[name.strip()] = coercer
+        if not fields:
+            return None
+        return lambda v: (
+            {k: fields[k](x) if k in fields else x for k, x in v.items()}
+            if isinstance(v, dict)
+            else v
+        )
+    return None
+
+
+class _NativeRead(NamedTuple):
+    """The columns a hopsworks-native read returns: their positions in a response row, their feature types and names, in the caller's order."""
+
+    positions: tuple[int, ...]
+    types: tuple[str, ...]
+    names: tuple[str, ...]
+
+
+# Returned by `_native_read` when the request is left to the urllib3 path.
+_NOT_NATIVE = object()
+
+
 class OnlineStoreRestClientEngine:
     RETURN_TYPE_FEATURE_VALUE_DICT = "feature_value_dict"
     RETURN_TYPE_FEATURE_VALUE_LIST = "feature_value_list"
@@ -49,6 +152,8 @@ class OnlineStoreRestClientEngine:
     BINARY_TYPE = "binary"
     DATE_TYPE = "date"
     FEATURE_TYPE_TO_DECODE = [BINARY_TYPE, DATE_TYPE]
+    # The server writes a float or double that is a whole number without a fraction, which json reads as an int.
+    FLOAT_KIND = "float"
 
     def __init__(
         self,
@@ -103,6 +208,13 @@ class OnlineStoreRestClientEngine:
                 else:
                     self._is_inference_helpers_list.append(False)
         self._feature_to_decode = self._get_feature_to_decode(features)
+        self._float_coercers = {
+            position: _float_coercer(feat.type)
+            for position, feat in enumerate(feat for feat in features if not feat.label)
+            if self._feature_to_decode.get(position) == self.FLOAT_KIND
+        }
+        # Aligned with `_ordered_feature_names`: one per position of a response row.
+        self._response_types = [feat.type for feat in features if not feat.label]
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
                 f"Mapping fg_id to feature names: {self._feature_names_per_fg_id}."
@@ -132,6 +244,8 @@ class OnlineStoreRestClientEngine:
                 continue
             if feat.type in self.FEATURE_TYPE_TO_DECODE:
                 feature_to_decode[position] = feat.type
+            elif _float_coercer(feat.type or "") is not None:
+                feature_to_decode[position] = self.FLOAT_KIND
             position += 1
         return feature_to_decode
 
@@ -258,6 +372,10 @@ class OnlineStoreRestClientEngine:
                 and feature_values[feature_index] is not None
             ):
                 feature_values[feature_index] = _parse_date(
+                    feature_values[feature_index]
+                )
+            elif data_type == self.FLOAT_KIND:
+                feature_values[feature_index] = self._float_coercers[feature_index](
                     feature_values[feature_index]
                 )
         return feature_values
@@ -444,6 +562,112 @@ class OnlineStoreRestClientEngine:
             ]
         return response
 
+    def _native_read(
+        self,
+        entries: dict[str, Any] | list[dict[str, Any]],
+        drop_missing: bool,
+        read: _NativeRead,
+        arrow: bool = False,
+        timeout: float | None = None,
+    ) -> Any:
+        """Read feature vectors through hopsworks-native, which sends the request and decodes the response in Rust.
+
+        `entries` is the key dictionary of one vector, or the list of them of a batch.
+        Returns what `_get_single_feature_vector` and `_get_batch_feature_vectors` return with a projection: the caller's vector, read by position, per entry.
+        With `arrow`, a batch comes back as a pyarrow RecordBatch of the vectors kept instead.
+        A response whose rows cannot be read by position comes back as those methods return it without one, by name.
+
+        It takes one of the client's `max_connections` connection slots, as the urllib3 path does, and its time goes against the same deadline.
+
+        Returns `_NOT_NATIVE` when hopsworks-native is not in use, refuses a key value, cannot parse the response, or cannot reach the server in a call without `timeout`.
+        The caller then sends the request through urllib3, which reports a failure as it always has.
+
+        Raises:
+            TimeoutError: The call ran out of `timeout`, as from the urllib3 path: `requests.exceptions.ConnectTimeout` while connecting, `requests.exceptions.ReadTimeout` after.
+            requests.exceptions.ConnectionError: The server could not be reached in a call with `timeout`, which leaves no time to try urllib3: `requests.exceptions.SSLError` when the TLS handshake failed.
+            hopsworks.client.exceptions.RestAPIError: The server answered with a status other than 200, as from the urllib3 path.
+        """
+        # Making the client and checking the keys count against the caller's deadline too.
+        started = time.monotonic()
+        rest = online_store_rest_client._get_instance()
+        native_client = rest._native_client()
+        if native_client is None or not _native_sends_keys(entries):
+            return _NOT_NATIVE
+        from hopsworks_common import _native as hopsworks_native
+
+        with rest._admission(timeout, started) as (remaining, deadline, whole_call):
+            rest._raise_if_spent(remaining(), deadline)
+            try:
+                with native._bug_report("read"):
+                    result = native_client.read(
+                        util._strip_feature_store_suffix(self._feature_store_name),
+                        self._feature_view_name,
+                        self._feature_view_version,
+                        entries,
+                        drop_missing,
+                        len(self._is_inference_helpers_list),
+                        list(read.positions),
+                        list(read.types),
+                        list(read.names),
+                        arrow=arrow,
+                        # Without a caller's timeout, the native client bounds each connection attempt and read with the configured one.
+                        timeout=remaining() if whole_call else None,
+                    )
+            except hopsworks_native.ConnectTimeout as e:
+                raise online_store_rest_client._OnlineStoreConnectTimeout(str(e)) from e
+            except TimeoutError as e:
+                raise online_store_rest_client._OnlineStoreTimeout(str(e)) from e
+            except ConnectionError as e:
+                if whole_call:
+                    # Sending again would run past the caller's deadline; urllib3 does not retry either.
+                    error = (
+                        requests.exceptions.SSLError
+                        if isinstance(e, hopsworks_native.TlsError)
+                        else requests.exceptions.ConnectionError
+                    )
+                    raise error(str(e)) from e
+                _logger.debug("Reading through urllib3: %s", e)
+                return _NOT_NATIVE
+            except hopsworks_native.UnsupportedByRust as e:
+                _logger.debug("Reading through urllib3: %s", e)
+                return _NOT_NATIVE
+        api = self._online_store_rest_client_api
+        endpoint = (
+            api.SINGLE_VECTOR_ENDPOINT
+            if isinstance(entries, dict)
+            else api.BATCH_VECTOR_ENDPOINT
+        )
+        if isinstance(result, tuple):
+            status, body, headers, reason = result
+            # Raises the RestAPIError the urllib3 path raises, rather than sending the request again.
+            api._handle_rdrs_feature_store_response(
+                rest._native_response([endpoint], status, body, headers, reason)
+            )
+        if not isinstance(result, bytes):
+            return result
+        # Decoded as the urllib3 path decodes it, so that a body that is not JSON raises requests' JSONDecodeError.
+        response = api._handle_rdrs_feature_store_response(
+            rest._native_response([endpoint], 200, result)
+        )
+        if isinstance(entries, dict):
+            return self._convert_rdrs_response_to_feature_value_row(
+                row_feature_values=response["features"],
+                detailed_status=response.get("detailedStatus", None),
+                drop_missing=drop_missing,
+                return_type=self.RETURN_TYPE_FEATURE_VALUE_DICT,
+            )
+        return [
+            self._convert_rdrs_response_to_feature_value_row(
+                row_feature_values=row,
+                detailed_status=detailed_status,
+                drop_missing=drop_missing,
+                return_type=self.RETURN_TYPE_FEATURE_VALUE_DICT,
+            )
+            for row, detailed_status in itertools.zip_longest(
+                response["features"], response.get("detailedStatus", []) or []
+            )
+        ]
+
     def _convert_rdrs_response_to_feature_value_row(
         self,
         row_feature_values: list[Any] | None,
@@ -599,6 +823,11 @@ class OnlineStoreRestClientEngine:
                 if is_helper is inference_helpers_only
             }
         return None
+
+    @property
+    def response_types(self) -> list[str]:
+        """The feature type at each position of a response row."""
+        return self._response_types
 
     @property
     def feature_store_name(self) -> str:

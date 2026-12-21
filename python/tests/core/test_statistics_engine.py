@@ -85,6 +85,34 @@ class TestStatisticsEngine:
         assert mock_statistics_engine_profile_statistics.call_count == 0
         assert mock_statistics_engine_save_statistics.call_count == 0
         assert mock_engine_get_instance.return_value._profile_by_spark.call_count == 1
+        profile_by_spark = mock_engine_get_instance.return_value._profile_by_spark
+        assert profile_by_spark.call_args.kwargs["end_commit_time"] is None
+
+    def test_compute_and_save_statistics_python_job_profiles_the_given_commit(
+        self, mocker
+    ):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        s_engine = statistics_engine.StatisticsEngine(99, "featuregroup")
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            id=10,
+        )
+
+        s_engine._compute_and_save_statistics(
+            metadata_instance=fg,
+            feature_dataframe=None,
+            feature_group_commit_id=1700000000000,
+        )
+
+        mock_engine_get_instance.return_value._profile_by_spark.assert_called_once_with(
+            fg, end_commit_time=1700000000000
+        )
 
     def test_compute_and_save_statistics_get_type_spark(self, mocker):
         # Arrange
@@ -1048,6 +1076,29 @@ class TestStatisticsEngine:
         assert result.event_time == "datetime"
         assert result.window_start_commit_time is None
         assert result.window_end_commit_time is None
+
+    def test_compute_and_save_monitoring_statistics_probes_emptiness_once(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="spark")
+        mock_engine = mocker.patch("hsfs.engine._get_instance")
+        mock_engine.return_value._profile.return_value = '{"columns": []}'
+        mocker.patch("hsfs.core.statistics_engine.StatisticsEngine._save_statistics")
+        s_engine = statistics_engine.StatisticsEngine(99, "featuregroup")
+        feature_dataframe = mocker.Mock()
+        feature_dataframe.head.return_value = [mocker.Mock()]
+
+        s_engine._compute_and_save_monitoring_statistics(
+            metadata_instance=mocker.Mock(),
+            feature_dataframe=feature_dataframe,
+            window_start_commit_time=1000,
+            window_end_commit_time=2000,
+            row_percentage=1.0,
+            feature_name=["amount"],
+        )
+
+        # Each head(1) is a Spark job over the monitoring window.
+        assert feature_dataframe.head.call_count == 1
+        mock_engine.return_value._profile.assert_called_once()
 
     def test_parse_deequ_statistics_exact_uniqueness(self, mocker):
         # Arrange

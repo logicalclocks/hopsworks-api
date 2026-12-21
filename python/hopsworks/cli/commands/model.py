@@ -65,7 +65,8 @@ def model_info(ctx: click.Context, name: str, version: int | None) -> None:
         raise click.ClickException(f"Model '{name}' not found: {exc}") from exc
 
     if model is None:
-        raise click.ClickException(f"Model '{name}' not found.")
+        label = f"'{name}'" if version is None else f"'{name}' version {version}"
+        raise click.ClickException(f"Model {label} not found.")
 
     if output.JSON_MODE:
         output.print_json(_model_to_dict(model))
@@ -135,6 +136,7 @@ _FRAMEWORK_ATTRS = {
     "pytorch": "torch",
     "python": "python",
     "llm": "llm",
+    "triton": "triton",
 }
 
 
@@ -187,7 +189,7 @@ def model_register(
         ctx: Click context.
         name: Model name.
         path: Local path to the model artifact (file or directory).
-        framework: ML framework category (``sklearn``/``tensorflow``/``torch``/``python``/``llm``).
+        framework: ML framework category (``sklearn``/``tensorflow``/``torch``/``python``/``llm``/``triton``).
         metrics_spec: Metrics as ``key=value`` pairs.
         description: Description string.
         feature_view: Feature view the model was trained on.

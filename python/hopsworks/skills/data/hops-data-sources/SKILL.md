@@ -1,13 +1,13 @@
 ---
 name: hops-data-sources
-description: Mount or ingest a table from a supported datasource. Mount tables from a datasource as an external feature group or ingest data into a new feature group using DLTHub. Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, REST APIs) or copies files from SharePoint into a dataset.
+description: Mount or ingest a table from a supported datasource. Mount tables from a datasource as an external feature group or ingest data into a new feature group using DLTHub. Auto-invoke when user works with external data (Snowflake, BigQuery, Redshift, S3, ADLS, GCS, JDBC, SQL, Databricks Unity Catalog, Postgres, MySQL, Oracle, ClickHouse, Teradata, SQL Server, SAP, MongoDB, Elasticsearch, another Hopsworks cluster, CRM, REST APIs, Gmail, Outlook, Confluence) or copies files from SharePoint, S3, GCS, ADLS, an SFTP server or a Google Drive folder into a dataset. For searching copied emails use hops-email-search; for searching copied Confluence pages use hops-confluence-search; for searching copied files use hops-files-search.
 ---
 
 Prefer the `hops` CLI for mounting or ingesting external tables from a datasource. Use the `hopsworks` Python SDK if the CLI is unsuccessful.
 
 A secret option of `hops datasource create` (`--password`, `--api-key`, ...) takes the value itself, `-` to read it from stdin, or `account:NAME` to read your account variable `NAME`. Use `account:NAME` for a credential the user saved in their account (the Factory's forms do): the value goes to the data source without a shell, a file or a printout, and never through `$(...)` around a command that also prints, such as `hopsworks.login()`.
 
-Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion: whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
+Never ask the user for a password, token or key in the conversation, in a message or with AskUserQuestion (`ask_user` in GitHub Copilot): whatever is typed there reaches the model. In the Factory's chat, end your reply with a `hops-secret` block instead. It is a form: the secret as a hidden field, the plain settings that go with it (`fields`, never a secret) and, for a data source, a `test` command the form's Test button runs:
 
 ```hops-secret
 {"name": "CRM_PASSWORD", "label": "CRM password", "description": "Password of the hopsworks_reader user",
@@ -41,7 +41,9 @@ Use platform intelligence to (1) select the primary key and event_time columns a
 hops datasource infer-metadata <connector-name> <table> [--database <db>]
 ```
 
-If platform intelligence is not configured on the cluster, the command exits with a clear error. Ask the cluster admin to set `PLATFORM_INTELLIGENCE_LLM_API_KEY` rather than guessing the metadata by hand.
+If platform intelligence is not available to the project, the command exits with the reason: the cluster does not publish the LLM Gateway, the project has no default model it can call, or the gateway does not admit your role.
+Ask the cluster admin to change what the error names rather than guessing the metadata by hand.
+To find out first without calling the model, `hops datasource platform-intelligence` prints `enabled` or `disabled`.
 
 Programmatic equivalent: `data_source.infer_metadata()` on a `DataSource` returned by `data_source.get_tables()`; it raises `hopsworks.client.exceptions.PlatformIntelligenceException` (with `.reason` of `NOT_CONFIGURED` or `INFERENCE_FAILED`) on the same failure modes.
 
@@ -114,6 +116,7 @@ hops datasource create sql <name> --database-type CLICKHOUSE --host H --port 812
 hops datasource create sql <name> --database-type TERADATA --host H --port 1025 --database D --user U --password - < pw.txt   # --argument logmech=LDAP for LDAP logon; a Trino catalog needs the Teradata plugin in the cluster's Trino image and `teradata` in the trino_connectors variable
 hops datasource create sql <name> --database-type SQLSERVER --host H --port 1433 --database D --user U --password - < pw.txt   # tables are database.schema.table, so pick the schema (often dbo) as the group; --argument trustServerCertificate=true for a self-signed server certificate (Spark, Trino)
 hops datasource create s3 <name> --bucket my-bucket --access-key AK --secret-key - --region eu-north-1 < secret_key.txt
+hops datasource create s3 <name> --bucket my-bucket --access-key AK --secret-key - --endpoint https://s3.example.com:9021 --path-style-access < secret_key.txt   # S3-compatible store (MinIO, Dell ECS, Ceph); needs keys, no IAM roles; region defaults to us-east-1
 hops datasource create gcs <name> --bucket my-bucket --key-path /Projects/<project>/Resources/key.json
 hops datasource create adls <name> --account-name A --generation 2 --container-name C --directory-id T --application-id APP --service-credential - < credential.txt
 hops datasource create hopsfs <name> --dataset Resources
@@ -133,6 +136,8 @@ hops datasource create sharepoint <name> --tenant-id T --client-id C --client-se
 hops datasource create google-sheets <name> --spreadsheet-id ID --key-path /Projects/<project>/Resources/key.json
 hops datasource create rest <name> --base-url https://api.example.com --auth-type API_KEY --api-key - < api_key.txt
 hops datasource create crm <name> --crm-type HUBSPOT --api-key - < api_key.txt
+hops datasource create sftp <name> --host sftp.example.com --port 22 --username U --path /outgoing --password - < pw.txt   # or --private-key-file ~/.ssh/id_ed25519 [--passphrase -]; files only, see "Copy files"
+hops datasource create google-drive <name> --key-file ./drive-sa.json --folder-id 1AbC...   # uploads the key to Resources/datasources/<name>/; --key-path for a key already in the project; files only
 hops datasource delete <name> --yes
 ```
 
@@ -140,7 +145,15 @@ Files a connector points at (`--key-path`, truststores, keystores, wallets) are 
 
 `--argument key=value` (and Kafka's or MongoDB's `--option`) carries plain connector settings only. Those values are stored and returned in clear text, so a key that looks like a credential (`sasl.jaas.config`, anything containing `password`, `secret`, `token`) is refused; there is no safe way to pass Kafka SASL credentials through the CLI until the backend keeps them in the secret store.
 
-**Confirm before deleting.** `hops datasource delete` removes the storage connector irreversibly; confirm the exact name with the user, and never delete one that feature groups still read from unless they asked.
+**Confirm before deleting.** `hops datasource delete` removes the storage connector and every feature group on it irreversibly; confirm the exact name with the user, and never delete one that feature groups still read from unless they asked.
+`--keep-data` (Hopsworks 5.3+) keeps the offline data of its feature groups on an S3, GCS or Glue data source.
+
+## Tag a data source
+
+Schematized tags classify a data source (owner, source system, sensitivity) and make it findable in search.
+A tag that an admin made mandatory for data sources must be passed when the data source is created.
+`hops datasource create` cannot attach tags, so it fails while a tag is mandatory; create the data source from Python with `sc.save(tags=[...])` or `fs.create_data_source(sc, tags=[...])` instead.
+The SDK calls, mandatory tags and search are in [references/tags.md](references/tags.md).
 
 ## Provided credentials (Oracle)
 
@@ -166,7 +179,7 @@ A mounted table a member cannot read shows `no_access` in `hops fg list`; their 
 Fetching a `PROVIDED` data source never returns credential values, only the names of your secrets and env var; the SDK reads the values from your account when it connects.
 Inside Hopsworks runtimes your credentials are also available as `HOPS_DS_<NAME>_USER`, `HOPS_DS_<NAME>_PASSWORD`, `HOPS_DS_<NAME>_WALLET_PATH` and `HOPS_DS_<NAME>_WALLET_PASSWORD`, with `HOPS_DS_<NAME>_CONNECTOR_ID` naming the data source they belong to.
 A Trino catalog on a `PROVIDED` data source is private to the member who creates it (`_<username>__<name>`), so each member creates their own with `sc.create_trino_catalog()`.
-It runs the owner's queries with their own login when they connect through `project.get_trino_api()`; other Trino clients must send the extra credentials described in the reference.
+It reads the data source with the owner's own login from every Trino client, Superset included.
 SDK equivalents, the naming rules and the access states are in [references/provided-credentials.md](references/provided-credentials.md).
 
 ## Ingest into a new feature group with DLTHub
@@ -174,6 +187,13 @@ SDK equivalents, the naming rules and the access states are in [references/provi
 DLTHub copies a source into a managed feature group for the cases mounting cannot serve: loading the online store or a vector index, or pulling from an API/SaaS/REST endpoint. Ingestion runs server-side in the `dlthub-ingestion-pipeline` environment, driven by a `SinkJobConfiguration` attached to a sink-enabled feature group. It is configuration plus a server job, not an in-process `dlt` call.
 
 The per-feature-group `sink_job` shown here is for ingesting a **single** table. When ingesting more than one table from the same connector, default to one multi-table job for all of them — see [Ingest many tables with one job](#ingest-many-tables-with-one-job) — instead of looping this pattern.
+
+A SQL source (the SQL databases, Snowflake, Redshift, BigQuery and SAP HANA) is ingested from a table or from a SQL query, never both.
+For a table, give the feature group a `DataSource` with its `database` and `table`, such as one from `get_tables()`.
+For a query, give it `DataSource(storage_connector=..., query="SELECT ...")` with no `table`: the job runs the query against the connector's database, so a filter or a join can be ingested without a view.
+A `DataSource` with both a `table` and a `query` is rejected with HTTP 400 and error code 270136; a cluster older than Hopsworks 5.3 rejects a query with no `table` with the same code.
+The query must be a single `SELECT` or `WITH` statement; anything else is rejected with the same code.
+An incremental load of a query filters its cursor column over the query's result, so the query must return that column; full loads run the query as written, while incremental loads wrap it in a derived table, where SQL Server and Teradata reject an `ORDER BY` and SQL Server rejects a `WITH` clause.
 
 ```python
 import hopsworks
@@ -198,6 +218,19 @@ fg = fs.create_feature_group(
     ),
 )
 fg.save()
+
+# size the job's worker from the backend estimate before the first run (see "Size resources before ingesting")
+# pass the knobs the job runs with: the transform script adds to the estimate
+est = fs.get_data_source("my_connector").estimate_ingestion_resources(
+    fg, write_mode="APPEND", transform_script_path="Resources/ingest/transform.py"
+)
+# merge into the existing resources: assigning a fresh dict resets gpus, shmSize and diskGb
+fg.sink_job.config["resourceConfig"] = {
+    **(fg.sink_job.config.get("resourceConfig") or {}),
+    "memory": est["recommendedMemoryMb"],
+    "cores": est["recommendedCpuCores"],
+}
+fg.sink_job.save()
 
 fg.sink_job.run()   # runs the ingestion job server-side (see hops-job to monitor)
 ```
@@ -229,7 +262,7 @@ fg.add_tag("analytics_table", {"layer": "bronze", "lifecycle": "dev"})
 
 **This is the default whenever more than one table is ingested from the same connector.** The per-feature-group `sink_job` above creates one ingestion job per feature group — use it only for a single table. To copy several source tables under a **single** job — one worker pod per table, at most `table_parallelism` at a time — create the ingestion job first and pass it in as each feature group is created. Only fall back to a loop of per-FG sink jobs when the tables come from different connectors or genuinely need independent schedules.
 
-Create the empty job with `data_source.new_ingestion_job(name)`, then pass it as `sink_job=` to each feature group. Each `.save()` registers that feature group as a target **locally**; nothing is created on the server until you call the job's `.save()`, so a failed or partial set of feature groups never leaves a half-built job behind. It is one job to schedule, run, and monitor instead of N.
+Create the empty job with `data_source.new_ingestion_job(name)`, then pass it as `sink_job=` to each feature group. A new feature group is registered as a target by its `.save()`, and one that exists already when `get_or_create_feature_group` returns it, both **locally**; nothing is created on the server until you call the job's `.save()`, so a failed or partial set of feature groups never leaves a half-built job behind. It is one job to schedule, run, and monitor instead of N.
 
 ```python
 import hopsworks
@@ -243,30 +276,37 @@ ds = fs.get_data_source("my_connector")   # the source all targets pull from
 # 1. create the ingestion job first
 job = ds.new_ingestion_job(
     name="crm_nightly_ingest",
-    table_parallelism=3,                  # copy at most 3 tables concurrently
+    table_parallelism=2,                  # tables copied concurrently: 1 up to the number of targets
     write_mode="APPEND",                  # job-level default for every target
 )
 
 # 2. pass it in as each feature group is created
-fs.get_or_create_feature_group(
+accounts = fs.get_or_create_feature_group(
     "accounts", version=1, data_source=ds,
     sink_enabled=True, sink_job=job,
-).save()                                  # local: registers "accounts" as a target
-
-fs.get_or_create_feature_group(
+)                                         # an existing "accounts" is registered as a target here
+contacts = fs.get_or_create_feature_group(
     "contacts", version=1, data_source=ds,
     sink_enabled=True, sink_job=job,
     sink_job_conf=SinkJobConfiguration(write_mode="MERGE"),   # override this table only
-).save()                                  # local: registers "contacts" (with its override)
+)
+for fg in (accounts, contacts):
+    if fg.id is None:                     # a new one is created, and registered, by save();
+        fg.save()                         # saving one that exists is refused, so a rerun skips it
 
-# 3. create the job with all its targets, then run it
+# 3. size each table's worker from the backend estimate (see "Size resources before ingesting")
+for fg in (accounts, contacts):
+    est = ds.estimate_ingestion_resources(fg, write_mode="MERGE" if fg.name == "contacts" else "APPEND")
+    job.set_resource_config(fg, resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]})
+
+# 4. create the job with all its targets, then run it
 job.save()   # ONE atomic create with both feature groups as targets
 job.run()    # runs the multi-table job server-side (see hops-job to monitor)
 ```
 
-A feature group's own `sink_job_conf` supplies that target's overrides; only the fields it changes from the defaults are applied, so a feature group with a bare config (or none) inherits the job-level defaults. Each target's column mappings are generated automatically from its feature group's schema — where the SDK sanitized a source column name (e.g. `"Total Amount"` -> `total_amount`), the mapping back to the original source column is added for you, just like a single-table sink job. For REST sources, the endpoint from the feature group's data source is carried onto its target automatically. Attach a schedule with `schedule_config=` on `new_ingestion_job` to run the whole set on a cadence.
+A feature group's own `sink_job_conf` supplies that target's overrides: the settings the config was created with or assigned, whatever their value, so `SinkJobConfiguration(write_mode="APPEND")` appends under a job created with `write_mode="MERGE"`, and a feature group with a bare config (or none) inherits the job-level defaults. Each target's column mappings are generated automatically from its feature group's schema — where the SDK sanitized a source column name (e.g. `"Total Amount"` -> `total_amount`), the mapping back to the original source column is added for you, just like a single-table sink job. For REST sources, the endpoint from the feature group's data source is carried onto its target automatically. Attach a schedule with `schedule_config=` on `new_ingestion_job` to run the whole set on a cadence.
 
-Passing `sink_job=` to `get_or_create_feature_group` registers the feature group whether it is newly created or already exists, so re-running the same script rebuilds the full job. To add a feature group object you already hold (not via `get_or_create`), call `job.add_target(fg)` before `job.save()`.
+Passing `sink_job=` to `get_or_create_feature_group` registers the feature group whether it is newly created or already exists, so re-running the same script rebuilds the full job. To add a feature group object you already hold (not via `get_or_create`), call `job.add_target(fg)` before `job.save()`. `add_target` does not read the feature group's own `sink_job_conf`: give the table's settings as keywords, so `job.add_target(fg, write_mode="APPEND")` appends that table under a job that merges, as `sink_job_conf=SinkJobConfiguration(write_mode="APPEND")` does through `sink_job=`.
 
 ### Control and monitor individual tables
 
@@ -295,25 +335,27 @@ job.run()                      # "contacts" is skipped; its config and mappings 
 
 ### Size resources before ingesting
 
-Rather than guessing the memory and CPU an ingestion needs, ask the backend with `data_source.estimate_ingestion_resources`. It derives a recommendation from the target feature group's schema and the runtime knobs you pass (the same `write_mode`, `batch_size`, worker counts you intend to run with — a bigger batch or more workers raises the estimate). Use it to set a target's `resource_config`, or a single sink job's worker resources, deliberately.
+**Always** size an ingestion job's workers with `data_source.estimate_ingestion_resources` before its first run; never guess memory and CPU, and never leave the defaults unchecked. The backend derives a recommendation from the target feature group's schema and the runtime knobs you pass, so pass the same `write_mode`, `loading_strategy`, `transform_script_path`, batch sizes and worker counts the job will run with (a bigger batch or more workers raises the estimate). Leave `batch_size` and `sql_source_fetch_chunk_size` out unless you set them on the job too: the backend then applies the same per-source defaults as the job. `batch_size` is 800 rows for REST, CRM and Google Sheets sources, which the job writes while it pages the source, and 100000 for the others. `sql_source_fetch_chunk_size` applies to SQL sources only (default 50000); other sources are read page by page and ignore it. The estimate never recommends less than 2048 MB, and the backend refuses to save a job or a table with a lower `memory`: the worker needs that much to start and log in to Hopsworks, however small the batches are.
+
+The estimate needs the feature group to exist, so call it after the feature group's `save()` and before the job runs:
 
 ```python
 est = ds.estimate_ingestion_resources(
     fs.get_feature_group("contacts", 1),
     write_mode="MERGE",
-    batch_size=200000,
 )
 print(est["recommendedMemoryMb"], est["recommendedCpuCores"], est["confidence"])
+resources = {"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]}
 
-# Feed the recommendation into a target's worker resources when you build the job:
-job = ds.new_ingestion_job(name="crm_nightly_ingest")
-job.add_target(
-    fs.get_feature_group("contacts", 1),
-    resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]},
-)
+# multi-table job: set it on the table's target, which keeps the target's column mappings and overrides
+job.set_resource_config(fs.get_feature_group("contacts", 1), resource_config=resources)
+
+# single-table sink job: merge it into the job's resources, keeping gpus, shmSize and diskGb
+fg.sink_job.config["resourceConfig"] = {**(fg.sink_job.config.get("resourceConfig") or {}), **resources}
+fg.sink_job.save()
 ```
 
-The returned dict also carries `peakStage`, `reasons`, and `warnings` explaining the recommendation. Pass `configured_memory_mb`/`configured_cpu_cores` to have the estimate compare against resources you already plan to give the job.
+Do not re-add a table with `job.add_target(fg, resource_config=...)` to set its resources: that replaces the target, dropping the column mappings and overrides it got from `sink_job=`. The returned dict also carries `peakStage`, `reasons`, and `warnings` explaining the recommendation; tell the user about any warning. Pass `configured_memory_mb`/`configured_cpu_cores` to have the estimate compare against resources you already plan to give the job.
 
 ## Ingest from Google Sheets
 
@@ -376,14 +418,18 @@ ds = fs.get_data_source("my_google_sheets_connector")
 job = ds.new_ingestion_job(name="gsheets_ingest", table_parallelism=2)
 
 for tab, fg_name in [("Users", "gs_users"), ("Orders", "gs_orders")]:
-    fs.get_or_create_feature_group(
+    fg = fs.get_or_create_feature_group(
         name=fg_name,
         version=1,
         primary_key=["id"],
         data_source=DataSource(storage_connector=connector, table=tab),
         sink_enabled=True,
         sink_job=job,
-    ).save()                # local: registers the tab as a target
+    )                       # local: an existing feature group is registered as a target here
+    if fg.id is None:
+        fg.save()           # a new one is created, and registered, by save()
+    est = ds.estimate_ingestion_resources(fg)   # size the tab's worker before the first run
+    job.set_resource_config(fg, resource_config={"memory": est["recommendedMemoryMb"], "cores": est["recommendedCpuCores"]})
 
 job.save()   # ONE atomic create with every tab as a target
 job.run()    # one job copies all tabs, one worker pod per tab
@@ -434,7 +480,7 @@ There is no SQL query and no Trino catalog for this data source type.
 ## Copy or sync SharePoint folders into a dataset
 
 A SharePoint data source has no tables: it copies a folder of a document library into a new top-level dataset of the project, once or on a cron schedule.
-With `index_files` a sync also keeps a Delta feature group with one row per file in the dataset; search it with **hops-sharepoint-search**.
+With `index_files` a sync also keeps a Delta feature group with one row per file in the dataset; search it with **hops-files-search**.
 Each sync is an ordinary Python job, `sharepoint_<connector>_<dataset>`, running the script `DataSources/<connector>/sharepoint_sync.py` that data owners can edit; `reset_script()` restores the template.
 Creating, running and changing syncs needs the Data Owner role; members read the dataset and the audit log.
 With mirror deletions (the default for a schedule) the dataset equals the folder after each run; files edited or deleted in Hopsworks are restored, and data never flows back to SharePoint.
@@ -504,11 +550,189 @@ hops datasource sharepoint sync list|status|run|pause|resume|resync|schedule|set
 hops datasource sharepoint reset-script <name>
 ```
 
-The index feature group is partitioned by `ingestion_date`, the day a file was first indexed, and keyed by the SharePoint item id; its columns are listed in **hops-sharepoint-search**.
+The index feature group is partitioned by `ingestion_date`, the day a file was first indexed, and keyed by the SharePoint item id; its columns are listed in **hops-files-search**.
 Each run writes the rows of new, changed, renamed and removed files with delta-rs, and compacts each earlier day that holds more than one file into files of about 200 MB.
 Deleting a sync deletes its index feature group unless `keep_files=True`.
 
 The audit log is CSV in `date=YYYY-MM-DD` partitions (columns `execution_id, op, kind, path, src_path`), written only by runs that changed something and kept 7 days by default; read it with DuckDB `read_csv(..., hive_partitioning = true)` to prune by date.
+
+## Copy files from S3, GCS, ADLS, SFTP or Google Drive into a dataset
+
+An S3, GCS or ADLS data source can also copy files, not tables: a files ingestion job copies every object under a prefix of the bucket or container into a project dataset, once or on a cron schedule.
+An `sftp` or `google-drive` data source exists for this alone: it holds no tables, cannot be mounted as a feature group or read through Spark (`read()` raises), and `prefix` is relative to the SFTP root `--path` or to the Drive folder.
+It is the DLT ingestion job in `FILES` mode (`hops job` shows it as an INGESTION job), so it runs in the `dlthub-ingestion-pipeline` environment and needs no script.
+Only data owners create, change or run one; members read the dataset.
+The dataset may be new or an existing one the caller owns, and one job owns a dataset: a second files job on the same dataset is refused.
+An S3 data source with an IAM role works when the cluster maps a role for it; the backend assumes the role at launch.
+
+**SFTP.** `hops datasource create sftp <name> --host H [--port 22] --username U [--path /] (--password - | --private-key-file PATH [--passphrase -])`: the key file is read locally and stored in Hopsworks, never uploaded to the project; `--password` and `--passphrase` also read `HOPSWORKS_DS_SFTP_PASSWORD` / `HOPSWORKS_DS_SFTP_PASSPHRASE`.
+The credentials are write-only (`credentials_set` on read) and belong to the data source, so `hops datasource credentials set` does not apply; rotate them with `sc.set_credentials(password=...)` or `sc.set_credentials(private_key=..., passphrase=...)` then `sc.update()`.
+`--test` only checks that an SSH server answers at the host and port.
+
+**Google Drive.** `hops datasource create google-drive <name> --key-file ./sa.json --folder-id ID [--folder-name N]` uploads the service-account key to `Resources/datasources/<name>/` and sends its path, refusing to replace a key already there (`--key-path /Projects/<project>/...` reuses a key already in the project); the folder ID is the last part of the folder's URL in Drive.
+Share the folder, or its shared drive, with the service account as `Viewer`: `hops datasource info <name>` shows its address as `Service account`, and `--test` reports it.
+The Drive API must be enabled in the service account's Google Cloud project; neither `--test` nor the UI checks sharing or the API, the first run does.
+Console steps and a troubleshooting table by Google's error message (`403 ... API has not been used`, `404 File not found` = not shared, `invalid_grant: Invalid JWT Signature` = key deleted or rotated) are in [references/google-drive-setup.md](references/google-drive-setup.md).
+
+```python
+sftp = hsfs.storage_connector.SftpConnector(id=None, name="partner_drop", featurestore_id=fs.id,
+    host="sftp.example.com", port=22, username="hopsworks", path="/outgoing",
+    private_key=open("id_ed25519").read())            # or password="..."; auth_type follows
+sftp.save()
+drive = hsfs.storage_connector.GoogleDriveConnector(id=None, name="shared_docs", featurestore_id=fs.id,
+    key_path="/Projects/<project>/Resources/drive-sa.json",   # upload the key first, as for GCS
+    folder_id="1AbCdEfGhIjKlMnOpQrStUvWxYz", folder_name="Handbook")
+drive.save()
+```
+
+```bash
+hops datasource ingest-files <source> --dataset NAME [--prefix P] [--include GLOB]... [--exclude GLOB]... [--mirror-deletions] [--index | --index-name FG] [--max-file-size-mb N] [--copy-workers N] [--transform-script Resources/transform.py [--keep-original]] [--cron "0 0 2 ? * *"] [--name JOB] [--no-run]
+hops datasource files-jobs <source>          # the files jobs of this data source: job, dataset, prefix, schedule, mirror, index
+hops job history <job>                       # runs; a run that failed on some files is FAILED, the successful copies stay
+```
+
+```python
+sc = fs.get_data_source("my_s3").storage_connector     # S3, GCS, ADLS, SFTP or Google Drive; others raise ValueError
+job = sc.ingest_files(
+    dataset="acme_docs_handbook",      # existing (owned) or new
+    prefix="handbook/2026/",           # relative to the bucket root, SFTP --path or Drive folder, no leading "/"; "" = everything
+    include=["**/*.pdf"],              # globs over the path below the prefix; [] = every file
+    exclude=["**/~$*"],
+    mirror_deletions=False,            # True: files gone from the source are deleted from the dataset
+    index=False,                       # True -> feature group files_<dataset>; or a name
+    max_file_size_mb=None,             # None or 0 = no cap; larger files are counted as oversized
+    copy_workers=4,                    # files downloaded at the same time, 1-16; 1 = one at a time
+    transform_script=None,             # project path of a .py with a HopsFileTransformer, see "Transform files" below
+    keep_original=False,               # with a script: also store the file as it is in the source
+    schedule=None,                     # Quartz cron in UTC, seconds first; None = run only when started
+    resources=None,                    # {"cores": 1, "memory": 2048, "gpus": 0}
+    name=None,                         # default "<source>_<dataset>_files"
+)                                      # created on the server at once
+execution = job.run(await_termination=True)
+execution.files_progress               # {"status": "ok|partial|failed", "listed", "copied", "updated", "skipped",
+                                       #  "deleted", "failed", "oversized", "bytesCopied", "failedFiles": [...], "auditPath", ...}
+job.last_stats                         # the same dict for the latest run, None before the first
+job.update(prefix="handbook/2027/", include=["**/*.pdf", "**/*.docx"], mirror_deletions=True, index=True, schedule="0 0 2 ? * *")
+job.index_feature_group                # "files_acme_docs_handbook" | None
+job.delete(delete_files=False, delete_index=False)   # the job, its runs and state; the dataset and index only when asked
+sc.get_files_ingestion_jobs()          # the FILES jobs of this data source in the project
+```
+
+Each run lists the prefix (`files_per_page` objects per request), copies new and changed files (size, modification time or ETag differ from the manifest), and skips the rest; a file that fails does not stop the run (unless `fail_on_first_error=True`), the copies that succeeded stay, and the run ends FAILED with the failures in `files_progress["failedFiles"]`.
+`copy_workers` files are downloaded at the same time; raise it for many small files, lower it when the source throttles or refuses connections (SFTP and Google Drive open one connection per worker).
+The transform script, when there is one, still runs on one file at a time.
+`prefix`, `include`, `exclude`, `mirror_deletions`, `index`, `max_file_size_mb`, `copy_workers`, `transform_script`, `keep_original`, `schedule` and `resources` can change with `update(...)`; the data source and the dataset cannot, create another job instead.
+
+**Transform files before they are stored.** `transform_script` names a `.py` file in the project (upload it first, e.g. to `Resources/`) that runs on every downloaded and checksum-verified file before anything of it is in the dataset:
+
+```python
+# Resources/transform.py: runs in dlthub-ingestion-pipeline, not locally.
+import os
+from dlt.destinations.impl.hopsworks_fg import HopsFileTransformer
+
+class Redact(HopsFileTransformer):
+    def transform(self, path: str, context: dict) -> str | None:
+        if context["file_name"].startswith("~"):
+            return None                                  # store nothing of this file
+        out = os.path.join(context["work_dir"], os.path.splitext(context["file_name"])[0] + ".txt")
+        with open(path, errors="replace") as src, open(out, "w") as dst:
+            dst.write(src.read().replace("SECRET", "***"))
+        return out                                       # its name becomes the stored name
+```
+
+Return a new file written under `context["work_dir"]`, `path` itself (edited in place, or to store it unchanged), or `None`.
+`context` also has `relative_path`, `source_url`, `size_bytes`, `modified_at`, `mime_type`, `etag`, `connector`, `dataset`, `job_name`, `execution_id` and `keep_original`.
+By default the output replaces the file at the source's path (`handbook/a.docx` becomes `handbook/a.txt`); with `keep_original=True` the original is stored as usual and the output goes to `_transformed/<path>`, and `path` is then the stored original, which must not be modified.
+A raising transform fails that file only (`transform failed: ...` in `failedFiles`); a script that does not import fails the run before it lists anything.
+Editing the script, changing `transform_script` or removing it processes every file again on the next run, from the stored originals when they are kept and from the source otherwise.
+Two source files must not produce the same output path; the second fails with `output path ... is already used by ...`.
+`files_progress` counts `transformed` and, for files a transform stored nothing of, `dropped`.
+Keep heavy work (PDF parsing, chunking, embedding) in a separate job that reads the index; the script needs its imports installed in the job's environment.
+
+**Mirror semantics.** With `mirror_deletions=True` the dataset equals the prefix after each run: copies whose source file disappeared, or that a new `prefix`, `include`, `exclude` or size cap now leaves out, are deleted from the dataset (and from the index).
+Deletions are skipped, and the run reports `deletionsSkipped: true`, when the listing did not complete (`listingComplete: false`), so a source outage never empties the dataset.
+Without mirror deletions nothing is ever deleted from the dataset; data never flows back to the source.
+
+**State** lives in `DataSources/<source>/files/<dataset>/` of the project (`/hopsfs/DataSources/...` in a terminal), owned by the job and deleted with it:
+
+- `owner.json` names the job that owns the dataset; `lease.json` is the running execution's lease, so two overlapping runs do not race (the second exits at once).
+- `manifest.jsonl` has one row per source file: `file_id`, `source_url`, `relative_path`, `hopsfs_path`, `size_bytes`, `modified_at`, `etag`, `content_hash`, `execution_id`, `copied_at`; with a transform also `original_path`, `output_path`, `source_size_bytes`, `transform_hash`, and `hopsfs_path`, `size_bytes` and `content_hash` describe the output.
+- `audit/date=YYYY-MM-DD/<HHMMSS>Z_<executionId>.csv` lists what a run changed (`execution_id, op, kind, path, src_path`; op `copied|updated|deleted|failed|oversized|unsupported|transformed|dropped`), written only by runs that changed something and kept for the cluster's audit retention (7 days by default); read it with DuckDB `read_csv(..., hive_partitioning = true)`.
+- `<executionId>_files_stats.json` is the run's result, the same object as `execution.files_progress`.
+
+**Index.** With `index=True` (or a name) the backend creates a Delta feature group `files_<dataset>` version 1 at job creation, keyed by `file_id` (SHA-1 of the source URL) and partitioned by `ingestion_date`, the day a file was first indexed; each run upserts the rows of new and changed files and removes the rows of mirrored-away files.
+Turning the index on later indexes every file of the manifest on the next run.
+Its columns are listed in **hops-files-search**; `delete(delete_index=True)` removes it only when this job created it.
+
+## Copy a Gmail mailbox into a feature group
+
+A `gmail` data source is a mailbox, read with an OAuth refresh token or a Workspace service account with domain-wide delegation, both with the `gmail.readonly` scope.
+Its credentials are write-only; code that calls Gmail itself asks for a short-lived token with `get_access_token()`.
+It is not browsed or mounted: a sync job upserts its emails into a Delta feature group named after the mailbox (`jane.doe@gmail.com` → `jane_doe_gmails`), partitioned by the `day` of the UTC receive time (an hourly job adds a file per run, and the first run after midnight compacts the finished day), and writes attachments as files whose paths the `attachments` column lists.
+
+```bash
+hops datasource create gmail support_inbox --mailbox support@example.com --auth-type OAUTH --client-id CID --client-secret - < client_secret.txt   # HOPSWORKS_DS_GMAIL_REFRESH_TOKEN for the refresh token
+hops datasource labels support_inbox    # label ids and names: INBOX, SENT, Label_12 (receipts), ...
+hops datasource sync support_inbox --label INBOX --label SENT --start-date 2026-01-01 --schedule hourly
+hops datasource sync-jobs support_inbox
+```
+
+Each `--label` (SDK `labels=[...]`) adds the messages carrying that label; without any label, every message except spam, trash and drafts is copied.
+
+```python
+fs.get_data_source("support_inbox").sync(query="-category:promotions", schedule="daily")
+emails = fs.get_feature_group("support_examples", version=1)
+```
+
+`INCREMENTAL_TIMESTAMP` (the default) upserts messages received since the previous run, and its first run backfills from `initial_value`; `FULL_LOAD` copies every selected message on every run, then removes the rows and attachments of the messages it did not copy.
+The copy is an archive: deletions and label changes in Gmail after a message was copied do not reach it until a full load.
+A sync job is a Python job; schedule it `hourly` or `daily`, and monitor it like any job.
+To search the emails, use **hops-email-search**.
+
+## Copy an Outlook mailbox into a feature group
+
+An `outlook` data source is a Microsoft 365 or Outlook.com mailbox, read through Microsoft Graph with an app registration in Microsoft Entra ID:
+- `OAUTH`: a refresh token the mailbox owner granted with `Mail.Read offline_access`;
+- `CLIENT_CREDENTIALS`: a client secret of an app with the `Mail.Read` application permission in the mailbox's tenant, which needs `--tenant-id`.
+
+Its credentials are write-only, and Hopsworks stores the new refresh token Microsoft returns on each use.
+It syncs exactly like Gmail, into a feature group with the same columns (`jane.doe@outlook.com` → `jane_doe_outlooks`), so **hops-email-search** works on it too.
+It selects folders instead of labels and takes no query:
+
+```bash
+hops datasource create outlook support_outlook --mailbox support@contoso.com --auth-type CLIENT_CREDENTIALS --tenant-id contoso.com --client-id APP_ID --client-secret - < secret.txt
+hops datasource labels support_outlook    # folder ids and paths: Inbox, Inbox/Projects, Sent Items, ...
+hops datasource sync support_outlook --label <inbox folder id> --start-date 2026-01-01 --schedule hourly
+```
+
+Without `--label` (SDK `folders=[...]`), every folder but Deleted Items, Junk Email, Drafts and Outbox and the folders below them is copied; a chosen folder's subfolders need choosing too.
+A message keeps its key when moved between folders, but its `labels` keep the folder it was in when copied.
+
+## Mirror Confluence spaces into a feature group
+
+A `confluence` data source is a Confluence Cloud site, read with the email address and API token of an account (or a service account's scoped token), or a Confluence Data Center 7.9+ server, read with a personal access token.
+The token is write-only; set it up as [references/confluence-setup.md](references/confluence-setup.md) describes.
+It is not browsed or mounted: a sync job mirrors the current pages and blog posts of up to 50 spaces into a Delta feature group (default `<data source>_pages`), one row per page keyed by `page_id`, with the body as Markdown (`body`) and in Confluence's storage format (`body_storage`), and writes attachments as files whose paths the `attachments` column lists.
+
+```bash
+hops datasource create confluence eng_wiki --deployment CLOUD --url https://example.atlassian.net --username sync@example.com --token account:CONFLUENCE_TOKEN
+hops datasource spaces eng_wiki           # space keys the token can read
+hops datasource sync eng_wiki --space ENG --space OPS --schedule daily
+hops datasource sync-jobs eng_wiki
+```
+
+```python
+confluence = fs.get_data_source("eng_wiki").storage_connector
+job = confluence.sync(spaces=["ENG"], include_attachments=False, schedule="daily")
+pages = fs.get_feature_group("eng_wiki_pages", version=1)
+```
+
+The copy is a mirror of what the token can read: each run lists every page of the spaces, copies new and changed pages, and removes pages deleted, archived, restricted away from the token or moved out of the spaces.
+A run that cannot list a space fails and removes nothing, so a space the token lost keeps its last copy until it is taken out of the job.
+A label-only or attachment-only change does not change a page's version, so it arrives with the next full fetch, which an incremental run does on its own every 7 days (`--full-refresh-days`, SDK `full_refresh_days`); `--full-load` fetches every page on every run.
+The feature group and attachments path of a sync job cannot change; sync into a new feature group instead.
+Everyone who can read the feature group or the attachments directory reads every page the token could read, whatever page restrictions apply in Confluence, so pick a token limited to the spaces the project may see.
+To search the pages, use **hops-confluence-search**.
 
 ## Next Steps
 

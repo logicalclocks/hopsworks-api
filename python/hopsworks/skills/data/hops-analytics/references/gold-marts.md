@@ -6,7 +6,7 @@ One gold layer is one directory, in the GitHub repository it shares with the sil
 
 ## The data mart's requirements
 
-The Factory's form asks these questions and `system.yaml` records the answers under `marts[].requirements`; `/hops-gold` asks the ones left blank, one `AskUserQuestion` call at a time, before designing anything.
+The Factory's form asks these questions and `system.yaml` records the answers under `marts[].requirements`; `/hops-gold` asks the ones left blank, one `AskUserQuestion` (`ask_user` in GitHub Copilot) call at a time, before designing anything.
 
 | Key | Question |
 | --- | --- |
@@ -53,6 +53,15 @@ Every mart follows the layer's `standards`; the Factory proposes these, and the 
 - **Modeling**: one declared grain per fact; surrogate keys on every dimension; no measure without a unit; no nulls in foreign keys (an "unknown" dimension member instead).
 - **Documentation**: every table and column has a description, every metric its formula in the feature group description, and the mart's `README.md` in the repository lists its tables, grain, metrics, owner and approver.
 - **Quality**: dbt tests (or Great Expectations) for keys, not-null foreign keys, accepted values and the mart's invariants; the reconciliation checks run on every refresh; a check failure is handled as `on_check_failure` says.
+
+## Semantic layer
+
+A mart whose dbt project, `marts/<mart>/`, has `semantic_models:` (load **hops-semantic**) is registered as the semantic project `<layer>_<mart>`, `<layer>` being the slug and each `-` in either name becoming `_`, unless `hops semantic show <layer>_<mart>` already finds it: `hops semantic create <layer>_<mart> --path <dir>`, with `<dir>` the mart's HopsFS directory (`$PWD/marts/<mart>` under the terminal's HopsFS mount, or where the backfill uploaded it from an external client) and the cluster's mandatory semantic project tags as `--tag` when a create is refused for them.
+Then `hops semantic test <layer>_<mart>` runs, and the YAML is fixed until every metric passes; the mart records `semantic_project: {name, id, path, build, tested, created}`: its `id` from `hops --json semantic show <layer>_<mart>`, the build the test compiled, `tested` in UTC, and `created: true` when a build of this layer created it with `hops semantic create`.
+A teardown deletes only a semantic project its layer created.
+A mart without `semantic_models:` registers nothing.
+A silver layer with `semantic_models:` in its dbt project, `dbt/`, does the same as one semantic project, `<layer>_silver`, from `$PWD/dbt`, recorded in `outputs.semantic_project`.
+A dashboard chart of a metric the semantic project defines reads it as hops-superset's "Metrics from the semantic layer" says.
 
 ## Dashboards
 

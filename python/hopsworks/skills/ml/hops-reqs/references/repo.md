@@ -7,7 +7,7 @@ checked), or `{url, provider}` for an existing repository the user gave, where
 `provider` is `github`, `gitlab`, `bitbucket` or `git` (any other host), or
 `{url: local, provider: local}` for code kept in Hopsworks only (the Factory's
 **Keep the code in Hopsworks only**).
-A GitHub Enterprise host works through `gh`'s `GH_HOST`, recorded as `system.repo.host`.
+The cluster's GitHub host is `${GH_HOST:-github.com}`: a Hopsworks terminal sets `GH_HOST` when the cluster uses a GitHub Enterprise Cloud tenant (`<tenant>.ghe.com`), and `gh` follows it. It is recorded as `system.repo.host`, and every `github.com` below means that host.
 A repository on GitLab, Bitbucket or another host follows **Other git hosts**
 below instead of the GitHub steps, and code kept in Hopsworks follows
 **Kept in Hopsworks only**.
@@ -22,14 +22,17 @@ Any one of three is enough. Check them in this order and use the first that work
 # 1. The GitHub CLI's own login.
 gh auth status
 
-# 2. A GitHub token registered in Hopsworks (Account Settings, Git providers). A Hopsworks
-#    terminal writes it to ~/.git-credentials for git over HTTPS; gh takes the same token
-#    from GH_TOKEN. Export it in each shell that runs gh, and never print it.
-export GH_TOKEN="$(sed -nE 's#^https://[^:@]*:([^@]+)@github\.com.*#\1#p' ~/.git-credentials 2>/dev/null | head -1)"
+# 2. A GitHub token registered in Hopsworks (Account Settings, Git providers) for the
+#    cluster's GitHub host. A Hopsworks terminal writes it to ~/.git-credentials for git over
+#    HTTPS; gh takes the same token from GH_TOKEN. Export it in each shell that runs gh, and
+#    never print it.
+export GH_TOKEN="$(hops factory github-token 2>/dev/null)"
 [ -n "$GH_TOKEN" ] && gh api user --jq .login || unset GH_TOKEN
+#    The command says on stderr what holds a token back: git here would push with another
+#    credential, or (with --account, below) the Terminal still holds another account's.
 
 # 3. An SSH key GitHub accepts: <project home>/.ssh/id_rsa, which is ~/.ssh in a terminal.
-ssh -o BatchMode=yes -T git@github.com 2>&1 | grep -oE "Hi [A-Za-z0-9-]+"   # "Hi <login>" when it works
+ssh -o BatchMode=yes -T "git@${GH_HOST:-github.com}" 2>&1 | grep -oE "Hi [A-Za-z0-9-]+"   # "Hi <login>" when it works
 ```
 
 With the CLI login or a token, `gh` works: it creates the repository, opens the pull
@@ -37,19 +40,67 @@ request and requests the Copilot review.
 
 **Push-only over SSH.** An SSH key alone reaches git, not the GitHub API: no repository
 can be created, no pull request opened, no reviewer requested. Say so and ask with
-`AskUserQuestion`: add a `gh` login or an Account Settings token (the full path), or push
-to an existing repository the user names (one they create empty on github.com counts). On
+`AskUserQuestion` (`ask_user` in GitHub Copilot): add a `gh` login or an Account Settings token (the full path), or push
+to an existing repository the user names (one they create empty on the GitHub host counts). On
 the second answer, record `system.repo.push: ssh`, use the
-`git@github.com:<owner>/<repo>.git` remote, push the branch at every phase as usual, and
+`git@<host>:<owner>/<repo>.git` remote, push the branch at every phase as usual, and
 replace the pull request step with its compare link,
-`https://github.com/<owner>/<repo>/compare/<default>...<branch>`, reported for the user to
+`https://<host>/<owner>/<repo>/compare/<default>...<branch>`, reported for the user to
 open. Never ask the user to paste a token into the session.
 
 None of the three: stop and tell the user any one fixes it: `gh auth login`, a GitHub
-token in Hopsworks Account Settings (Git providers) and a new terminal, or an SSH key
+token in Hopsworks Account Settings (Git providers), which reaches a running terminal
+within a few minutes (a new terminal has it at once), or an SSH key
 at `<project home>/.ssh/id_rsa` added to their GitHub account. Hopsworks terminals keep
 `~/.config/gh` and `~/.ssh` in the project's HopsFS home, so each project needs one of
 them once.
+
+**The account the Factory showed.** `system.repo.account`, when recorded, is the GitHub
+account the Factory showed the user who asked for the new repository. The repository is
+created under that account and no other: the login GitHub gives for the access in use must
+be it. The user name a token is saved under in Account Settings is a label, not the
+token's owner, so GitHub is asked on both paths. Before `gh repo create`:
+
+```bash
+account="<system.repo.account>"
+# One of the two, by the access in use.
+# With the gh login: the login is the account.
+[ "$(gh api user --jq .login | tr '[:upper:]' '[:lower:]')" = "$(printf %s "$account" | tr '[:upper:]' '[:lower:]')" ]
+# With the Account Settings token: github-token asks GitHub whose the token is, and prints
+# it only when it is the account's.
+export GH_TOKEN="$(hops factory github-token --account "$account")" && [ -n "$GH_TOKEN" ]
+```
+
+The token is checked and captured in that one command, and every later shell that runs
+`gh` exports it the same way, with `--account`. Never check the account in one command
+and export the token in another: the Terminal's token can change in between, and `gh`
+would create the repository as the account that was not checked. Never run
+`hops factory github-token` without capturing its output: it prints the token.
+
+A token saved or replaced in Account Settings reaches a running terminal within a few
+minutes, so a check that fails is tried again for up to five minutes. Still failing, stop
+and tell the user what the command said on stderr: which account the terminal acts as and
+which the Factory showed. They restart the terminal, correct the token in Account
+Settings, or create the system again. Never create the repository, or push, as another
+account. Without `system.repo.account` (a system recorded in a shell, or by an earlier
+Factory) there is nothing to compare.
+
+**The credential git pushes with.** With the Account Settings token, git must send that
+same token to every URL a push to `origin` goes to. A push URL can differ from the fetch
+URL (`pushurl`, `pushInsteadOf`), a user name in the URL or a credential helper set for
+one owner or repository can select another credential, and over SSH or on another host
+the token is not what git sends at all. From the work tree, once `origin` is set and
+before the first push:
+
+```bash
+hops factory github-token ${account:+--account "$account"} --remote origin >/dev/null
+```
+
+It reads the push URLs itself (`git remote get-url --push --all origin`) and fails unless
+each is an HTTPS URL on the cluster's GitHub host that git sends the token to, with no
+`Authorization` header of git's own (`http.extraHeader`) in the way; with
+`--account`, the token is also the recorded account's. When it fails, do not push: tell
+the user what it said on stderr, which never shows a password a URL carries.
 
 ```bash
 git rev-parse --show-toplevel        # inside a work tree?
@@ -59,7 +110,7 @@ gh api user --jq .login              # the owner for a new repository (CLI login
 
 - **Existing or new repository is the user's call.** A `system.repo.url` the
   Factory recorded is that answer: `new`, or the URL to use. Without one, ask with
-  `AskUserQuestion`.
+  `AskUserQuestion` (`ask_user` in GitHub Copilot).
   Inside a work tree whose `origin` is on GitHub (outside a Hopsworks home), propose
   that repository with the system under `<repo>/<slug>/`. Otherwise, or when the user
   declines, a new repository whose root is the system directory, below. Never create
@@ -68,7 +119,7 @@ gh api user --jq .login              # the owner for a new repository (CLI login
   owner's Hopsworks-built systems sort together and read as such on GitHub.
 - **A name the owner already uses is never reused.** When `system.repo.url` is `new`
   (the interview's answer, and every example's), check `gh repo view <owner>/hops-<slug>`
-  (push-only: `git ls-remote git@github.com:<owner>/hops-<slug>.git`) first; if it exists,
+  (push-only: `git ls-remote git@<host>:<owner>/hops-<slug>.git`) first; if it exists,
   the same system was built before in another project, so name the new one
   `hops-<slug>-<project>`, then `hops-<slug>-<project>-2` and so on. Never push to, or take
   over, a repository this build did not create, unless the user names it.
@@ -95,7 +146,9 @@ gh api user --jq .login              # the owner for a new repository (CLI login
 ```bash
 cd <slug>
 git init -b main && git add .gitignore AGENTS.md && git commit -m "[<slug>] init"
-gh repo create <owner>/hops-<slug> --private --source . --push   # push-only: git remote add origin <url> && git push -u origin main
+gh repo create <owner>/hops-<slug> --private --source . --remote origin   # push-only: git remote add origin <url>
+# With the Account Settings token: the push-URL check above, here.
+git push -u origin main
 git switch -c hops/<slug>            # or hops/<slug>-<project>, above; an example stays on main
 ```
 
@@ -151,7 +204,8 @@ request a review or run `gh release`.
 - **Branches.** Every phase commits straight to `main`: no `hops/<slug>`
   branch and no pull request. Record `system.repo.branch: main`.
 - **Releases.** An annotated tag, `git tag -a v<version> <commit> -m "<system.name> <version>"`,
-  recorded in `system.releases` with the tag in place of a URL.
+  recorded in `system.releases` with the tag in place of a URL: the first is
+  `{version: 0.1.0, kind: initial, tag: v0.1.0, commit: <commit>, at: <date>}`.
 - **Verify** fails a dirty work tree; with no remote there is nothing to push.
 - **Finishing.** Report the system directory and the commit `verify` passed on,
   and say once that `github-login` (or a remote added with `git remote add
@@ -205,8 +259,8 @@ without a human. Real rows go into the body only when `data_policy.export_ok`.
 
 ### Request Copilot
 
-`gh pr edit --add-reviewer` does not reach a bot. Use the GraphQL mutation with
-Copilot's bot id, then confirm the request landed:
+`gh pr edit --add-reviewer` does not reach a bot. On github.com, use the GraphQL mutation
+with Copilot's bot id, then confirm the request landed:
 
 ```bash
 PR_NODE=$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){id}}}' \
@@ -214,6 +268,12 @@ PR_NODE=$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){reposito
 gh api graphql -f query='mutation($p:ID!){requestReviews(input:{pullRequestId:$p,botIds:["BOT_kgDOCnlnWA"]}){pullRequest{id}}}' -f p="$PR_NODE"
 gh api repos/<owner>/<repo>/issues/<pr>/events --jq '.[] | select(.event=="review_requested") | .requested_reviewer.login'
 ```
+
+That bot id is github.com's. On a GitHub Enterprise Cloud tenant (`<tenant>.ghe.com`), try
+`gh pr edit <pr> --add-reviewer @copilot` and confirm with the same events query. When the
+tenant has no Copilot reviewer (the command refuses the name, or no `review_requested` event
+names Copilot), skip Copilot and say so in the report; an authentication, permission or API
+error is reported as that error, not as a missing reviewer.
 
 Also request the reviewers the user named during `reqs`
 (`gh pr edit <pr> --add-reviewer <login>`). When Copilot cannot be requested on
@@ -263,7 +323,7 @@ release. A version not yet in `system.releases` is the release still to come:
 
 Choose the kind from what changed since the last release's tag
 (`git diff v<last>..HEAD -- system.yaml` and the commits between them). When the
-kind is unclear, and always before a `major` release, ask with `AskUserQuestion`:
+kind is unclear, and always before a `major` release, ask with `AskUserQuestion` (`ask_user` in GitHub Copilot):
 the three versions as options, the proposed one first, and one line on what
 changed.
 
@@ -287,7 +347,8 @@ gh release view v<version> --json url --jq .url      # recorded in system.releas
 With `system.repo.push: ssh` there is no API: push an annotated tag instead
 (`git tag -a v<version> <commit> -m "<system.name> <version>"`, `git push origin
 v<version>`), and report that the release page is created from that tag on
-GitHub. Record each release in `system.releases`, one commit `[<slug>] release:
+GitHub. Record each release in `system.releases` as `{version, kind, tag: v<version>, commit, at, url}`,
+the first with `kind: initial` and version `0.1.0`, one commit `[<slug>] release:
 v<version>`, pushed; that commit records the release and leaves `system.version`
 as it is, so it is not released itself. A release is never moved or deleted: a
 mistake is fixed by the next release.

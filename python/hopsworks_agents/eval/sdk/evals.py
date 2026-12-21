@@ -8,8 +8,10 @@ calls back through the client it came from.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import mimetypes
 import time
 from datetime import datetime
 from pathlib import Path
@@ -33,13 +35,14 @@ from .models import (
     Task,
     TaskDiff,
     Trial,
+    as_json,
     change_of,
     verdict_of,
 )
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from .client import AgentServing
 
@@ -154,10 +157,18 @@ class Suites:
         )
 
     @public
-    def find(self, name: str) -> Suite | None:
-        """The newest version of the suite with this name, or none."""
-        matches = [s for s in self.list() if s.name == name]
-        return max(matches, key=lambda s: s.version) if matches else None
+    def find(self, name: str, *, published: bool = False) -> Suite | None:
+        """The newest version of the suite with this name, or none.
+
+        The newest version can be a draft, which cannot run: a ``new_version()``
+        that was never published stands in front of the version before it.
+        ``published=True`` returns the newest published version instead, which
+        is the one to hand to ``agent.run()``.
+        """
+        matches = [
+            s for s in self.list() if s.name == name and (s.published or not published)
+        ]
+        return max(matches, key=lambda s: s.version or 0) if matches else None
 
     @public
     def create(
@@ -267,6 +278,22 @@ class Suites:
         return Check.list_from_api(rows)
 
     @public
+    def checks_manifest(
+        self, suite: Suite | str, version: int | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """What a published version froze its code checks to, by snapshot name.
+
+        Each value carries ``url``, ``ref``, ``path``, ``commit``, ``sha256``
+        and ``pinned_at``, written by the job on the version's first run for a
+        git source. Empty for a draft, or a version that froze nothing.
+        """
+        suite_id, version = _suite_ref(suite, version)
+        manifest = self._http.get(
+            f"{EVALS}/suites/{suite_id}/checks-manifest", version=version
+        )
+        return dict(manifest or {})
+
+    @public
     def publish(self, suite: Suite | str, version: int | None = None) -> Suite:
         """Freeze it, which is what lets a run say exactly what it executed."""
         suite_id, version = _suite_ref(suite, version)
@@ -354,24 +381,123 @@ class Suites:
         suite: Suite | str,
         tasks: Iterable[dict[str, Any]],
         version: int | None = None,
+        *,
+        base_dir: str | Path | None = None,
     ) -> dict[str, int]:
         """Load many tasks at once; each is ``{"inputMessages"|"question", "expectations", ...}``.
 
+        A row may carry ``"attachments": ["chart.png", ...]``, files on the local disk that the task attaches: a run sends them on the first turn as the chat panel would.
+        The paths are relative to ``base_dir``, the working directory unless given, and must stay inside it: an absolute path, or one that climbs out with ``..``, is refused.
+        The rows may come from a file someone else wrote, and they decide which local files are uploaded into the project.
+        Every path is checked before anything is created.
+
+        Rows that attach files are added one at a time, before the rest go in one bulk import.
+        A row the suite already holds, with the same turns and the same files, is skipped, so a call can be repeated.
+        If any step fails, the tasks this call created are deleted before the error is raised, so a failed call leaves the suite as it found it.
+
         Returns ``{"imported": n, "skipped": m}``.
+
+        Raises:
+            FileNotFoundError: A row attaches a file that is not there.
+            ValueError: A row attaches two files of the same name, or a file outside ``base_dir``.
         """
         suite_id, version = _suite_ref(suite, version)
+        root = (
+            Path(base_dir).resolve() if base_dir is not None else Path.cwd().resolve()
+        )
         rows = []
+        files: list[list[str]] = []
         for task in tasks:
             row = dict(task)
             if "question" in row and "inputMessages" not in row:
                 row["inputMessages"], row["taskType"] = _messages(row.pop("question"))
+            # Local files to attach once the task exists; the import itself takes
+            # JSON only.
+            attached = row.pop("attachments", None) or []
+            if isinstance(attached, (str, Path)):
+                attached = [attached]
+            files.append([_inside(root, a) for a in attached])
             rows.append(row)
-        return (
-            self._http.post(
-                f"{EVALS}/suites/{suite_id}/tasks/import", rows, version=version
+        # Before anything is created: a missing file found halfway would leave
+        # the tasks before it imported and its own task created but unattached.
+        missing = [a for attached in files for a in attached if not Path(a).is_file()]
+        if missing:
+            raise FileNotFoundError(
+                f"attachments not found: {', '.join(missing)} (paths are relative to "
+                f"{root})"
             )
-            or {}
-        )
+        # A file is attached under its own name, so two of one name in one row
+        # are one attachment: the second upload replaces the first, and the
+        # task would be imported, reported as fine, and missing a file.
+        for attached in files:
+            names = [Path(a).name for a in attached]
+            twice = sorted({n for n in names if names.count(n) > 1})
+            if twice:
+                raise ValueError(
+                    f"a task cannot attach two files named {', '.join(twice)}: "
+                    f"{', '.join(a for a in attached if Path(a).name in twice)}; "
+                    "rename one, since a task holds one file per name"
+                )
+        plain = [row for row, attached in zip(rows, files, strict=True) if not attached]
+
+        def bulk(batch: list[dict[str, Any]]) -> dict[str, int]:
+            if not batch:
+                return {}
+            return (
+                self._http.post(
+                    f"{EVALS}/suites/{suite_id}/tasks/import", batch, version=version
+                )
+                or {}
+            )
+
+        if not any(files):
+            return bulk(rows)
+
+        # The bulk import answers with counts, not ids, so a task that attaches
+        # files is created on its own for its files to have somewhere to go.
+        # What the suite already holds is read once, to skip a row it has: the
+        # bulk import skips duplicates itself, and a repeated call must not
+        # make a second copy of every task with a picture.
+        held = {
+            _case_key(task, [t for t in _user_turns(task.input_messages) if t])
+            for task in self.tasks(suite_id, version=version)
+        }
+        imported = skipped = 0
+        created: list[Task] = []
+        try:
+            for row, attached in zip(rows, files, strict=True):
+                if not attached:
+                    continue
+                identity = _row_case_key(row, attached)
+                if identity in held:
+                    skipped += 1
+                    continue
+                task = Task.from_api(self._http.post(f"{EVALS}/tasks", row))
+                created.append(task)
+                for file in attached:
+                    self._client.tasks.attach(task, file)
+                self._client.tasks.add_to_suite(
+                    task, suite_id, version, expectations=row.get("expectations")
+                )
+                held.add(identity)
+                imported += 1
+            outcome = bulk(plain)
+        except Exception:
+            # All or nothing, as the bulk import is on its own: what this call
+            # created is taken back, so a retry starts from the same suite.
+            for task in created:
+                try:
+                    self._client.tasks.delete(task)
+                except Exception:  # noqa: BLE001 -- the first error is the one to raise
+                    log.warning(
+                        "could not delete task %s after a failed import",
+                        task.task_id,
+                    )
+            raise
+        return {
+            "imported": imported + int(outcome.get("imported") or 0),
+            "skipped": skipped + int(outcome.get("skipped") or 0),
+        }
 
 
 class Tasks:
@@ -491,6 +617,8 @@ class Tasks:
 
         The name is the file's own unless given, and must be a single file name:
         no directories, and nothing starting with a dot.
+        The media type is guessed from the name unless given; it is what decides
+        whether the run sends the file as a picture, a recording or a file.
         """
         if isinstance(file, bytes):
             if not name:
@@ -500,6 +628,7 @@ class Tasks:
             path = Path(file)
             payload = path.read_bytes()
             name = name or path.name
+        mime_type = mime_type or mimetypes.guess_type(name)[0]
         return self._http.request(
             "POST",
             f"{EVALS}/tasks/{_task_id(task)}/attachments/{name}",
@@ -637,8 +766,13 @@ class Tasks:
 
         The tasks promoted from it and the frozen copies of those in any published
         suite, the verdicts people gave on it -- a corrected answer quotes the turn
-        it corrects -- and the proposals the analysis model wrote from those. The
-        trace's own spans go with the tracing store's retention.
+        it corrects -- and the proposals the analysis model wrote from those.
+
+        The trace's own spans are not erased here. Online they expire with the
+        tracing store's retention. The offline copy, which an agent writes
+        unless it traces online only, is kept until the deployment itself is
+        deleted: the messages and the user id of the trace stay readable there
+        until then.
 
         Returns what was removed: ``{"tasks": n, "feedback": n, "triage": n,
         "clusters": n}``, where ``clusters`` counts the recurring failures that
@@ -798,6 +932,211 @@ class Evaluators:
         )
 
 
+#: The tag every library entry that holds a code check carries.
+CUSTOM_CODE_TAG = "custom-code"
+
+
+class Checks:
+    """Checks the project wrote in Python: upload them, register what they declare.
+
+    A check is a function decorated with
+    [`check`][hopsworks_agents.eval.checks.check] in a file the project owns.
+    A suite names the file; every check it declares runs, each reported under
+    its own name. This puts the file where the evaluation job reads it and
+    saves one library entry for it, so a suite picks the file like any other
+    check.
+    """
+
+    DEFAULT_DIR = "Resources/agent_evals/checks"
+
+    def __init__(self, client: AgentServing):
+        self._client = client
+
+    @public
+    def declared(self, local_path: str) -> list[dict[str, Any]]:
+        """What a local file or package declares, by importing it here.
+
+        Each entry carries ``name``, ``description``, ``needs_trace``,
+        ``reads_expectation``, ``timeout_s`` and the parameter ``defaults`` read
+        off the function's signature.
+        """
+        from ..checks import _declared_in, _import_path
+
+        module, _held, submodules, _read = _import_path(str(Path(local_path).resolve()))
+        return [d._as_dict() for d in _declared_in(module, submodules).values()]
+
+    @public
+    def declared_in(self, file: str) -> list[dict[str, Any]]:
+        """What a file already in the project declares, as the backend lists it.
+
+        A text scan on the server, never an import, and the same list the UI
+        shows for that file. Each entry carries the keys ``declared`` does --
+        ``name``, ``description``, ``needs_trace``, ``reads_expectation`` and
+        the parameter ``defaults`` the scan could read -- so the two lists
+        compare directly.
+        """
+        rows = self._client.http.request(
+            "GET", f"{EVALS}/checks/declared", params={"path": file}
+        )
+        return [_snake_keys(dict(row)) for row in (rows or [])]
+
+    @public
+    def upload(
+        self,
+        local_path: str,
+        *,
+        to: str = DEFAULT_DIR,
+        name: str | None = None,
+        register: bool = True,
+        tags: Sequence[str] | None = None,
+        overwrite: bool = True,
+    ) -> EvaluatorTemplate | None:
+        """Upload a check file or package to the project and register it.
+
+        The file lands under ``to`` in the project's HopsFS (the directory the
+        UI's picker opens on) and becomes one library entry, named after the
+        file unless ``name`` says otherwise, describing the checks it declares.
+        A suite that applies the entry copies the reference in and runs every
+        check the file declares.
+
+        Parameters:
+            local_path: A ``.py`` file or a package directory on this machine.
+            to: The HopsFS directory to upload into, relative to the project.
+            name: The library entry's name; the file's stem when omitted.
+            register: Whether to save the library entry.
+            tags: Tags for the library entry; the agent's name, typically.
+            overwrite: Replace a file of the same name already there.
+
+        Returns:
+            `EvaluatorTemplate`: the library entry saved, or `None` when not registered.
+        """
+        from hopsworks_common.core import dataset_api
+
+        source = Path(local_path).resolve()
+        if not source.exists():
+            raise AgentServingError(f"{local_path} does not exist")
+        declared = self.declared(str(source)) if register else []
+        api = dataset_api.DatasetApi()
+        target = to.strip("/")
+        try:
+            api.mkdir(target)
+        except Exception:  # noqa: BLE001 -- exists already, most often
+            log.debug("%s not created", target)
+        api.upload(str(source), target, overwrite=overwrite)
+        if not register:
+            return None
+        return self._register(
+            name or source.stem, declared, {"file": f"{target}/{source.name}"}, tags
+        )
+
+    @public
+    def register(
+        self,
+        local_path: str,
+        *,
+        git: dict[str, Any] | str | None = None,
+        path: str | None = None,
+        file: str | None = None,
+        name: str | None = None,
+        tags: Sequence[str] | None = None,
+    ) -> EvaluatorTemplate:
+        """Register a local check file as a library entry, without uploading it.
+
+        For code the job reads from git: ``git={"url": ..., "ref": ...}`` or
+        ``git="deployment"`` for the evaluated deployment's own repository, with
+        ``path`` the file's path inside it (worked out from the local clone when
+        omitted). ``file`` instead names a HopsFS path already in the project.
+
+        Returns:
+            `EvaluatorTemplate`: the library entry.
+        """
+        source = Path(local_path).resolve()
+        declared = self.declared(str(source))
+        if git is not None:
+            where: dict[str, Any] = {"git": git, "path": path or _repo_relative(source)}
+        elif file:
+            where = {"file": file}
+        else:
+            raise AgentServingError("register needs git=... or file=...")
+        return self._register(name or source.stem, declared, where, tags)
+
+    def _register(
+        self,
+        name: str,
+        declared: list[dict[str, Any]],
+        where: dict[str, Any],
+        tags: Sequence[str] | None,
+    ) -> EvaluatorTemplate:
+        row = {"type": "python", "name": name, **where}
+        defaults = {
+            d["name"]: dict(d.get("defaults") or {})
+            for d in declared
+            if d.get("defaults")
+        }
+        if defaults:
+            row["params"] = defaults
+        description = "; ".join(
+            f"{d['name']}: {d['description']}" if d.get("description") else d["name"]
+            for d in declared
+        )
+        # Every entry holding a code check carries CUSTOM_CODE_TAG, so the
+        # library can be filtered to them; the backend adds it as well, this
+        # just keeps what the caller sees honest without a second read.
+        tagged = [t for t in (tags or []) if t != CUSTOM_CODE_TAG] + [CUSTOM_CODE_TAG]
+        existing = self._client.evaluators.find(name)
+        if existing is not None:
+            # Updated only when it is this same source's entry: an LLM judge
+            # that happens to share the file's stem is not replaced by it.
+            same = [
+                c
+                for c in existing.checks
+                if isinstance(c, dict) and c.get("type") == "python"
+            ]
+            if len(existing.checks) != 1 or not same or not _same_source(same[0], row):
+                raise AgentServingError(
+                    f"a library entry named {name!r} already exists and is not "
+                    "this source's; pass name= to register under another name"
+                )
+            kept = (
+                [t for t in existing.tags if t != CUSTOM_CODE_TAG]
+                if tags is None
+                else []
+            )
+            return self._client.evaluators.update(
+                existing,
+                checks=[row],
+                description=description or existing.description,
+                tags=kept + tagged if tags is None else tagged,
+            )
+        return self._client.evaluators.save(name, [row], description, tags=tagged)
+
+
+def _same_source(existing: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Whether two python rows name the same file, module or repository path."""
+    keys = ("file", "module", "git", "path")
+    return all(existing.get(k) == row.get(k) for k in keys)
+
+
+def _snake_keys(row: dict[str, Any]) -> dict[str, Any]:
+    """The backend's camelCase keys as the SDK's snake_case ones."""
+    renamed = {
+        "readsExpectation": "reads_expectation",
+        "needsTrace": "needs_trace",
+        "timeoutS": "timeout_s",
+    }
+    return {renamed.get(k, k): v for k, v in row.items()}
+
+
+def _repo_relative(source: Path) -> str:
+    """A file's path inside the repository it is in, found by walking up to ``.git``."""
+    for parent in [source, *source.parents]:
+        if (parent / ".git").exists():
+            return source.relative_to(parent).as_posix()
+    raise AgentServingError(
+        f"{source} is not inside a git checkout; pass path= explicitly"
+    )
+
+
 class Runs:
     def __init__(self, client: AgentServing):
         self._client = client
@@ -904,6 +1243,45 @@ class Runs:
         return Trial.list_from_api(self._http.get(f"{EVALS}/runs/{run_id}/trials"))
 
     @public
+    def output_part(self, trial: Trial, part: int | str | dict[str, Any] = 0) -> bytes:
+        """The bytes of a picture, recording or file the agent returned in a trial.
+
+            trial = next(t for t in run.trials() if t.output_parts)
+            png = agents.runs.output_part(trial, "chart.png")
+
+        `part` is an index into `trial.output_parts`, a part's name, or the part itself.
+        The run keeps a part's bytes up to 10 MB; one it did not keep has no `path` and raises.
+
+        Raises:
+            ValueError: The trial has no such part, or the run did not keep its bytes.
+        """
+        parts = trial.output_parts or []
+        if isinstance(part, dict):
+            chosen = part
+        elif isinstance(part, int):
+            if not 0 <= part < len(parts):
+                raise ValueError(
+                    f"trial {trial.trial_id} has {len(parts)} output parts"
+                )
+            chosen = parts[part]
+        else:
+            chosen = next((p for p in parts if p.get("name") == part), None)
+            if chosen is None:
+                raise ValueError(
+                    f"trial {trial.trial_id} returned no part named {part!r}; it returned "
+                    f"{[p.get('name') for p in parts]}"
+                )
+        path = chosen.get("path")
+        if not path:
+            raise ValueError(
+                f"the run did not keep the bytes of {chosen.get('name')!r} (too large, or "
+                "the write failed); its type and size are all there is"
+            )
+        return self._http.request(
+            "GET", f"{EVALS}/runs/{trial.run_id}/outputs/{path}", raw=True
+        )
+
+    @public
     def results(
         self, run: Run | str, trial: Trial | str | None = None
     ) -> list[EvaluatorResult]:
@@ -912,6 +1290,87 @@ class Runs:
         return EvaluatorResult.list_from_api(
             self._http.get(f"{EVALS}/runs/{run_id}/evaluator-results", trialId=trial_id)
         )
+
+    @public
+    def replay(
+        self,
+        run: Run | str,
+        fn: Callable[..., Any],
+        **params: Any,
+    ) -> list[tuple[Trial, EvaluatorResult]]:
+        """Grade a finished run's trials with a check, without writing anything.
+
+        Reads each trial's answer and trace back and runs ``fn`` on them with
+        the context the job built -- the task's messages, subject, request
+        context and details, the trial's status and latency -- so a check that
+        reads any of those grades here as it did there. Trials whose trace is
+        gone are graded without one, which a check that needs it reports as
+        ungradable.
+
+        Returns:
+            `list[tuple[Trial, EvaluatorResult]]`: each trial with the verdict the check gave it.
+        """
+        from ..checks import run_check
+
+        run = run if isinstance(run, Run) else self.get(run)
+        agent = self._client.get_agent(run.deployment_id) if run.deployment_id else None
+        tasks: dict[str, Task] = {}
+        if run.suite_id:
+            try:
+                for task in self._client.suites.tasks(
+                    run.suite_id, version=run.suite_version
+                ):
+                    tasks[task.task_id] = task
+            except AgentServingError:
+                log.debug("could not read the tasks of suite %s", run.suite_id)
+        graded = []
+        for trial in self.trials(run):
+            trace = None
+            if agent is not None and trial.trace_id:
+                try:
+                    trace = agent.trace(trial.trace_id)
+                except AgentServingError:
+                    trace = None
+            task = tasks.get(trial.task_id)
+            messages = as_json(task.input_messages, None) if task else None
+            graded.append(
+                (
+                    trial,
+                    run_check(
+                        fn,
+                        answer=trial.final_output or "",
+                        question=_first_user_turn(task.input_messages) if task else "",
+                        messages=messages if isinstance(messages, list) else None,
+                        expectations=dict(task.expectations or {}) if task else {},
+                        subject=(task.subject or "") if task else "",
+                        context=task.request_context if task else None,
+                        task={
+                            "task_id": trial.task_id,
+                            "version": task.version if task else 1,
+                            "task_type": task.task_type if task else "single_turn",
+                            "category": (task.category or "") if task else "",
+                            "tags": list(getattr(task, "tags", None) or [])
+                            if task
+                            else [],
+                        },
+                        trial={
+                            "trial_id": trial.trial_id,
+                            "run_id": trial.run_id,
+                            "trial_index": trial.trial_index,
+                            "deployment_id": run.deployment_id,
+                            "status": trial.status,
+                            "latency_ms": trial.latency_ms,
+                            "trace_status": trial.trace_status,
+                            "session_id": trial.session_id,
+                            "input_tokens": trial.input_tokens,
+                            "output_tokens": trial.output_tokens,
+                        },
+                        trace=trace,
+                        **params,
+                    ),
+                )
+            )
+        return graded
 
     @public
     def failure_history(
@@ -1209,9 +1668,13 @@ def _user_turns(input_messages: str | None) -> list[str]:
     try:
         messages = json.loads(input_messages)
     except (TypeError, ValueError):
-        return []
+        messages = None
     if not isinstance(messages, list):
-        return []
+        # A plain prompt, which the backend and the runner both take as one
+        # user turn. Read as no turns at all, every such task was the same
+        # empty case: "how many red bars?" and "how many blue bars?" were one.
+        text = str(input_messages).strip()
+        return [text] if text else []
     return [
         str(message.get("content") or "").strip()
         for message in messages
@@ -1270,6 +1733,9 @@ class Jobs:
         analysis_budget_calls: int | None = None,
         judge_provider: str | None = None,
         judge_model: str | None = None,
+        judge_base_url: str | None = None,
+        judge_api_key_env: str | None = None,
+        llm: dict[str, str] | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
@@ -1295,6 +1761,23 @@ class Jobs:
         job where somebody turned analysis off does not quietly turn it back on. The provider is guessed from the agent's framework when
         ``judge_provider`` names none -- an agent on the OpenAI Agents SDK has an OpenAI key
         in its environment, one on the Claude SDK an Anthropic one.
+
+        ``judge_base_url`` is where the judge's API is when not the provider's own.
+        It is refused without ``judge_provider``, which says what protocol it speaks.
+        The ``custom`` provider, any OpenAI-compatible endpoint such as a model served on
+        the cluster, has no address and no default model of its own, so the job is refused
+        without ``judge_base_url`` and ``judge_model``.
+        ``judge_api_key_env`` names the environment variable holding the key when it is
+        not the provider's own; a ``custom`` judge that names none is called without a key.
+
+        The ``hopsworks`` provider is the project's LLM gateway: the deployments and the
+        providers a cluster admin or a Data Owner gave the project.
+        It needs no key, address or ``judge_model``.
+        It grades with the job's ``llm``, a model of the gateway as
+        ``{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": ...}`` taken from
+        ``project.get_model_serving().get_llm_models()``, and with the project's default
+        model when ``llm`` is left out.
+        The job is refused when the gateway is not available to the project.
         """
         body = {
             "name": name,
@@ -1319,6 +1802,9 @@ class Jobs:
             "analysisBudgetCalls": analysis_budget_calls,
             "judgeProvider": judge_provider,
             "judgeModel": judge_model,
+            "judgeBaseUrl": judge_base_url,
+            "judgeApiKeyEnv": judge_api_key_env,
+            "llm": llm,
             "environmentName": environment_name,
             "cores": cores,
             "memory": memory,
@@ -1350,10 +1836,25 @@ class Jobs:
         analysis_budget_calls: int | None = None,
         judge_provider: str | None = None,
         judge_model: str | None = None,
+        judge_base_url: str | None = None,
+        judge_api_key_env: str | None = None,
+        llm: dict[str, str] | None = None,
         environment_name: str | None = None,
         cores: int | None = None,
         memory: int | None = None,
     ) -> EvalJob:
+        """Change what the evaluation job is configured with.
+
+        Only what is passed is changed; an empty list clears a list, and an empty string
+        clears a judge setting.
+        Changing ``judge_provider`` drops the ``judge_model``, ``judge_base_url`` and
+        ``judge_api_key_env`` of the old provider unless the same call sets them.
+        Changing ``judge_base_url`` to another host drops ``judge_api_key_env`` unless the
+        same call sets it, since the variable names the old host's credential.
+        ``llm`` is the model of the project's LLM gateway the job is given, which the
+        ``hopsworks`` judge provider grades with; ``{"source": "DEFAULT"}`` puts the job
+        back on the project's default model.
+        """
         body: dict[str, Any] = {}
         if suites is not None:
             body["suites"] = [
@@ -1377,6 +1878,9 @@ class Jobs:
             ("analysisBudgetCalls", analysis_budget_calls),
             ("judgeProvider", judge_provider),
             ("judgeModel", judge_model),
+            ("judgeBaseUrl", judge_base_url),
+            ("judgeApiKeyEnv", judge_api_key_env),
+            ("llm", llm),
             ("environmentName", environment_name),
             ("cores", cores),
             ("memory", memory),
@@ -1446,6 +1950,10 @@ class Jobs:
         ``api_key_env``, ``base_url``, ``headers`` (a dict), ``budget_calls``, ``context_turns``,
         ``sources`` (a list or comma-separated text), ``read_source_code``, ``auto_promote`` and its
         thresholds, plus ``name``, ``environment_name``, ``cores``, ``memory``.
+
+        With the provider ``hopsworks`` the analysis reads with the project's LLM gateway: no key,
+        address or ``model`` is needed, and ``llm`` picks the gateway model as
+        ``{"source": ..., "id": ...}``, the project's default model when left out.
         """
         return self._client._bind(
             ReviewJob.from_api(
@@ -1550,4 +2058,68 @@ def _case_key(task: Task, turns: list[str]) -> str:
     context = task.request_context
     if context:
         key += "\n\u241econtext:" + json.dumps(context, sort_keys=True)
+    attached = _attachment_identity(task.attachments)
+    if attached:
+        # The same question about two pictures is two cases. Left out for a
+        # task that attaches nothing, so its key is what it always was.
+        key += "\n\u241eattachments:" + attached
     return key
+
+
+def _inside(root: Path, attachment: str | Path) -> str:
+    """An attachment's path under ``root``, refused when it would leave it."""
+    given = Path(attachment)
+    resolved = (root / given).resolve()
+    if given.is_absolute() or not resolved.is_relative_to(root):
+        raise ValueError(
+            f"attachment {str(attachment)!r} is outside {root}: a row attaches files "
+            "by a path relative to base_dir, and may not leave it"
+        )
+    return str(resolved)
+
+
+def _attachment_identity(attachments: Iterable[dict[str, Any]] | None) -> str:
+    """What a task's attachments are, in one line: each one's name, type and content digest.
+
+    In the order they are attached, and with the media type, because a run
+    sends them in that order and the type decides how each is sent: "which
+    picture is first?" about the same two pictures swapped is another case,
+    and so is a picture sent as a file. Mirrors the backend's case digest.
+    The digest is the backend's ``sha256`` of the bytes; an attachment listed
+    without one (stored before digests were kept) is told apart by its size.
+    """
+    return "|".join(
+        f"{a.get('name')}:{a.get('mimeType') or _DEFAULT_MEDIA_TYPE}:"
+        f"{a.get('sha256') or a.get('size') or ''}"
+        for a in attachments or []
+        if isinstance(a, dict)
+    )
+
+
+#: What the backend records for an attachment sent without a media type.
+_DEFAULT_MEDIA_TYPE = "application/octet-stream"
+
+
+def _row_case_key(row: dict[str, Any], attached: Sequence[str]) -> str:
+    """The case an import row would become, by the key its task would have.
+
+    The same identity as a task already in the suite has -- its user turns, who
+    asks, the context, and what is attached -- so a row is matched to a held
+    task by what it is rather than by how its JSON happens to be spelled.
+    """
+    context = row.get("context")
+    task = Task(
+        task_id="",
+        subject=str(row.get("subject") or ""),
+        # the JSON text the API keeps, whichever way the row spelled it
+        context=context if isinstance(context, str) else json.dumps(context or {}),
+        attachments=[
+            {
+                "name": Path(a).name,
+                "mimeType": mimetypes.guess_type(Path(a).name)[0],
+                "sha256": hashlib.sha256(Path(a).read_bytes()).hexdigest(),
+            }
+            for a in attached
+        ],
+    )
+    return _case_key(task, [t for t in _user_turns(row.get("inputMessages")) if t])

@@ -43,6 +43,10 @@ EVALUATOR_FAMILIES: dict[str, str] = {
     "llm_judge": "final_answer",
     "pairwise": "final_answer",
     "human_review": "final_answer",
+    # What the reply carried beyond its text is part of the answer.
+    "response_part": "final_answer",
+    "file_part_contains": "final_answer",
+    "file_part_regex": "final_answer",
     "tool_call": "tool_use",
     "no_tool_error": "tool_use",
     "tool_arguments": "tool_use",
@@ -53,6 +57,9 @@ EVALUATOR_FAMILIES: dict[str, str] = {
     "tool_order": "trajectory",
     "tool_result_used": "trajectory",
     "sql_state": "trajectory",
+    # A check the project wrote may read anything; its family is its own, so a
+    # dashboard neither folds it into the answer rate nor leaves it uncounted.
+    "python": "custom",
 }
 
 # Coarse enough to read at a glance, fine enough to show a judge clustering at

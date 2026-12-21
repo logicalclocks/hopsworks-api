@@ -25,16 +25,21 @@ d = project.get_model_serving().get_deployment("<name>")
 d.predictor.scaling_configuration.describe()      # what the backend stored, defaults filled in
 d.get_state().available_predictor_instances       # the live replica count, polled while load runs
 ```
-Inside a terminal with cluster access, **hops-kubectl-debug** shows the autoscaler objects in the project namespace: `kubectl get scaledobject,hpa -n <namespace>` (KEDA's `<name>-predictor` ScaledObject and its `keda-hpa-<name>-predictor` HPA, or KServe's own HPA).
+In a Hopsworks terminal, **hops-kubectl-debug** shows the replicas themselves, `kubectl get pods | grep <name>-predictor` and `kubectl top pods`, but not the autoscaler objects, which a terminal's `kubectl` may not read.
+A cluster administrator, with `kubectl` on the cluster, sees them with `kubectl get scaledobject,hpa -n <namespace>` (KEDA's `<name>-predictor` ScaledObject and its `keda-hpa-<name>-predictor` HPA, or KServe's own HPA).
 
 ## Ask the user (only when state is ambiguous)
 - **Idle most of the time?** Then a minimum of 0 (scale to zero when idle) saves the GPU or the cores, at the price of a cold start on the first request; an LLM reloads its weights on every wake.
 - **What should trigger a scale-out?** Resource pressure (cpu, memory), the request rate at the door (concurrency, rps), or, for vLLM, engine pressure (queue depth, KV cache, running requests, latency). The metric decides, not the mode.
 - **Fixed count or a range?** Equal `min_instances` and `max_instances` run a fixed replica count with no autoscaler (the default for LLM deployments, which rarely fit more than one GPU replica).
-- **Which mode?** Standard (the default for new deployments: a plain Deployment scaled by KEDA, or by KServe's HPA where KEDA is absent) or Knative (`knative_mode=True`, Knative's request-based autoscaler). Knative is the opt-in; change the mode only while the deployment is stopped.
+- **Which mode?** Standard (the default for new deployments: a plain Deployment scaled by KEDA, or by KServe's HPA where KEDA is absent) or Knative (`knative_mode=True`, Knative's request-based autoscaler), which is deprecated since 5.3 and removed in 5.4; a 5.3 cluster refuses it unless an administrator allows it. Change the mode only while the deployment is stopped.
 
 ## Steps (generic, non-binding)
-1. **Pick the mode.** Leave `knative_mode` unset for Standard; set `knative_mode=True` only when Knative's autoscaler is wanted (its stable window, panic window and scale-to-zero retention knobs exist there alone). The mode cannot change while the deployment runs.
+1. **Pick the mode.** Leave `knative_mode` unset for Standard; do not set `knative_mode=True`: Knative mode is deprecated and removed in 5.4.
+   To convert an existing Knative deployment, set `deployment.knative_mode = False` and call `deployment.save()` while it is stopped.
+   Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+   Knative-only scaling settings are dropped and Standard defaults fill the gaps.
+   The mode cannot change while the deployment runs.
 2. **Pick the range.** `min_instances` 0 means scale to zero when idle in both modes (Standard: through the KEDA HTTP add-on, predictor without a transformer only); 1 or more keeps that many running. Through the SDK the minimum is 1 unless set (the UI defaults a new deployment to 0 where KEDA is installed), so pass `min_instances=0` for scale to zero. `max_instances` caps the scale-out; the cluster administrator caps it in turn (`kube_serving_max_num_instances`).
 3. **Pick the metric and its target.** Standard mode: `CPU` or `MEMORY` (utilization %, under KEDA or the HPA), `CONCURRENCY` or `RPS` (per instance, measured at the gateway by the KEDA HTTP add-on; predictor without a transformer, not vLLM), or a vLLM engine metric under KEDA. Knative mode: `CONCURRENCY` or `RPS`. The full table with units, defaults and rules is in [references/metrics.md](references/metrics.md).
 4. **Tune KEDA where it matters.** `scale_down_stabilization_window_seconds` (how long the metric must stay low before instances go, default 300) and `scale_up_stabilization_window_seconds` (default 0) damp flapping; `additional_scale_metrics` lets a second metric scale the same deployment, the most demanding one winning (e.g. queue depth plus KV-cache usage for vLLM).
@@ -80,7 +85,7 @@ d.save()
 ## Toolset
 - **CLI:** `hops deployment create ... --knative|--standard` picks the mode; `hops deployment info|status <name>`; the scaling fields themselves are set through the SDK.
 - **SDK:** `hsml.scaling_config.PredictorScalingConfig` / `TransformerScalingConfig`, `ScaleMetric`, `Autoscaler`; `deployment.predictor.scaling_configuration` (read back, edit, `deployment.save()`); `deployment.get_state()`.
-- **Cluster:** `kubectl get scaledobject,hpa -n <namespace>` and the Grafana dashboards, through **hops-kubectl-debug** and the deployment page.
+- **Cluster:** the replica pods through **hops-kubectl-debug** (`kubectl get pods`, `kubectl top pods`) and the Grafana dashboards from the deployment page; `kubectl get scaledobject,hpa -n <namespace>` is for a cluster administrator, since a Hopsworks terminal cannot read autoscaler objects.
 
 ## Next steps
 - Deploy the model this scales: **hops-online-inference**; the agent: **hops-agent-deployment**.

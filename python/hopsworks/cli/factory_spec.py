@@ -14,6 +14,7 @@ import yaml
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -26,14 +27,25 @@ BUILTINS = (
     "ml-realtime",
     "ml-streaming",
     "ml-agent",
+    "ml-finetune",
+    "ml-rag",
     "analytics-bronze",
     "analytics-silver",
     "analytics-gold",
     "analytics-pipeline",
     "analytics-ingestion",
+    "analytics-semantic",
+    "ontology",
+    "custom-factory",
 )
 # The builds a factory can hand its answers to instead of writing its own instructions.
-BUILTIN_BUILDS = ("mlsystem", "analytics-bronze", "analytics-silver", "analytics-gold")
+BUILTIN_BUILDS = (
+    "mlsystem",
+    "analytics-bronze",
+    "analytics-silver",
+    "analytics-gold",
+    "analytics-semantic",
+)
 FIELD_TYPES = (
     "slug",
     "text",
@@ -48,16 +60,39 @@ FIELD_TYPES = (
     "account_env",
     "secrets",
     "datetime",
+    "directories",
     "entry",
     "repository",
+    "files",
+    "semantic_project",
+    "llm",
 )
+# The sources of a model of the project's LLM gateway an llm field can pick; DEFAULT follows the project default.
+LLM_SOURCES = ("PROJECT", "SHARED", "EXTERNAL")
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 ID = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 SLUG = re.compile(r"^[a-z][a-z0-9-]*$")
 PATH = re.compile(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$")
 ENV = re.compile(r"^[A-Z][A-Z0-9_]{0,62}$")
+# A semantic project's name, as the semantic layer takes it.
+SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+# The longest include or exclude pattern of a files item, in characters (code points),
+# and the control characters (Unicode category Cc) none may hold, as hopsworks-ee's Glob refuses them.
+MAX_PATTERN = 200
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# What the ontology app's guard (auto_ontology/documents/guard.py) and hopsworks-ee's ProjectFiles refuse in a files
+# item's path: `:` starts a scheme or a shared dataset's alias, `%` an encoded character.
+REFUSED_IN_PATH = re.compile(r"[:%\\\x00-\x1f\x7f-\x9f]")
+# The extensions of the formats the ontology's documents job reads, hopsworks-ee's ProjectFiles.READ.
+READ_EXTENSIONS = ("pdf", "docx", "xlsx", "pptx", "md", "markdown", "txt")
 # Blocks of system.yaml a phase cannot be named after.
 RESERVED_PHASES = ("system", "factory", "schema_version")
+# What a definition's `requires` can name: its systems start only where the cluster has it.
+PLATFORM_INTELLIGENCE = "platform_intelligence"
+REQUIREMENTS = (PLATFORM_INTELLIGENCE,)
+# The only `default_from` of a choice field: the Hopsworks form preselects the first of the browser's
+# languages that is one of its options; `hops factory run` has no browser and takes the field's default.
+BROWSER_LANGUAGE = "browser_language"
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -146,6 +181,15 @@ def problems(doc: dict) -> list[str]:
         found.append(
             "chat must be text: what the requirements chat asks about, in prose."
         )
+    requires = doc.get("requires")
+    if requires is not None and (
+        not isinstance(requires, list) or any(r not in REQUIREMENTS for r in requires)
+    ):
+        found.append(
+            "requires must be a list of what the factory needs of the cluster: "
+            + ", ".join(REQUIREMENTS)
+            + "."
+        )
     ids = _check_form(doc.get("form"), "form", False, found)
     _check_phases(doc.get("phases"), found)
     _check_build(doc.get("build"), found)
@@ -185,18 +229,20 @@ def fields(doc: dict) -> list[dict]:
 def form_fields(form: Any) -> list[dict]:
     """Every top-level field of a form, the create form or a change's, in order.
 
+    A part of the wrong shape, such as `fields` that is not a list or a field that is not a mapping, holds none, so a definition not yet checked can be read.
+
     Args:
         form: The form.
 
     Returns:
         The fields.
     """
-    sections = (form if isinstance(form, dict) else {}).get("sections") or []
+    sections = (form if isinstance(form, dict) else {}).get("sections")
     return [
         f
-        for s in sections
-        if isinstance(s, dict)
-        for f in (s.get("fields") or [])
+        for s in (sections if isinstance(sections, list) else [])
+        if isinstance(s, dict) and isinstance(s.get("fields"), list)
+        for f in s["fields"]
         if isinstance(f, dict)
     ]
 
@@ -210,6 +256,7 @@ def _check_form(form: Any, path: str, change: bool, found: list[str]) -> set[str
         return ids
     section_ids: set[str] = set()
     keys: set[str] = set()
+    choices = _choice_options(form)
     slug = False
     for s, section in enumerate(sections):
         where = f"{path}.sections[{s}]"
@@ -226,7 +273,14 @@ def _check_form(form: Any, path: str, change: bool, found: list[str]) -> set[str
         if "collapsed" in section and not isinstance(section["collapsed"], bool):
             found.append(f"{where}.collapsed must be true or false.")
         slug |= _check_fields(
-            section.get("fields"), f"{where}.fields", ids, keys, True, change, found
+            section.get("fields"),
+            f"{where}.fields",
+            ids,
+            keys,
+            choices,
+            True,
+            change,
+            found,
         )
     if not slug and not change:
         found.append(
@@ -235,11 +289,23 @@ def _check_form(form: Any, path: str, change: bool, found: list[str]) -> set[str
     return ids
 
 
+def _choice_options(form: Any) -> dict[str, list]:
+    """The option values of each top-level choice field of a form, by field id: what a `required_when` can name."""
+    return {
+        f["id"]: [_option_value(o) for o in f["options"]]
+        for f in form_fields(form)
+        if isinstance(f.get("id"), str)
+        and f.get("type") == "choice"
+        and isinstance(f.get("options"), list)
+    }
+
+
 def _check_fields(
     items: Any,
     where: str,
     earlier: set[str],
     keys: set[str],
+    choices: dict[str, list],
     top: bool,
     change: bool,
     found: list[str],
@@ -249,7 +315,9 @@ def _check_fields(
         return False
     slug = False
     for f, field in enumerate(items):
-        slug |= _check_field(field, f"{where}[{f}]", earlier, keys, top, change, found)
+        slug |= _check_field(
+            field, f"{where}[{f}]", earlier, keys, choices, top, change, found
+        )
     return slug
 
 
@@ -258,6 +326,7 @@ def _check_field(
     where: str,
     earlier: set[str],
     keys: set[str],
+    choices: dict[str, list],
     top: bool,
     change: bool,
     found: list[str],
@@ -286,7 +355,7 @@ def _check_field(
         if fid in keys:
             found.append(f"{where}.id {fid} is used as another field's key.")
         keys.add(fid)
-    if kind in ("choice", "multichoice"):
+    if kind in ("choice", "multichoice", "files"):
         options = field.get("options")
         if (
             not isinstance(options, list)
@@ -296,6 +365,11 @@ def _check_field(
             found.append(
                 f"{where}.options must be a non-empty list of text or of {{value, label}}."
             )
+    if "default_from" in field:
+        if kind != "choice":
+            found.append(f"{where}.default_from is only for a choice field.")
+        elif field["default_from"] != BROWSER_LANGUAGE:
+            found.append(f"{where}.default_from must be {BROWSER_LANGUAGE}.")
     for bound in ("min", "max", "min_items", "max_items"):
         if bound in field and (
             isinstance(field[bound], bool) or not isinstance(field[bound], (int, float))
@@ -308,8 +382,8 @@ def _check_field(
             found.append(f"{where} cannot be an account_env inside a list.")
         if "secret" in field and not isinstance(field["secret"], bool):
             found.append(f"{where}.secret must be true or false.")
-    if kind == "secrets" and not top:
-        found.append(f"{where} cannot be a secrets inside a list.")
+    if kind in ("secrets", "files", "semantic_project", "llm") and not top:
+        found.append(f"{where} cannot be a {kind} inside a list.")
     if kind == "entry":
         if not change or not top:
             found.append(
@@ -328,13 +402,57 @@ def _check_field(
         found.append(
             f"{where}.when is not supported: a factory's form has no conditions; put optional questions in a collapsed section."
         )
+    if "required_when" in field:
+        _check_required_when(
+            field["required_when"], f"{where}.required_when", choices, top, found
+        )
+    if "sources" in field:
+        sources = field["sources"]
+        if kind != "llm":
+            found.append(f"{where}.sources is only for an llm field.")
+        elif (
+            not isinstance(sources, list)
+            or not sources
+            or not all(isinstance(s, str) and s in LLM_SOURCES for s in sources)
+            or len(set(sources)) != len(sources)
+        ):
+            found.append(
+                f"{where}.sources must be a non-empty list of {', '.join(LLM_SOURCES)}, each at most once."
+            )
     if kind == "list":
         _check_fields(
-            field.get("fields"), f"{where}.fields", set(), set(), False, change, found
+            field.get("fields"),
+            f"{where}.fields",
+            set(),
+            set(),
+            choices,
+            False,
+            change,
+            found,
         )
     if isinstance(fid, str):
         earlier.add(fid)
     return top and kind == "slug"
+
+
+def _check_required_when(
+    condition: Any, where: str, choices: dict[str, list], top: bool, found: list[str]
+) -> None:
+    """Check a field's `required_when: {field, equals}`: required while the form's choice field `field` is answered `equals`, one of its option values."""
+    if not top:
+        found.append(f"{where} is not supported inside a list.")
+        return
+    if not isinstance(condition, dict) or set(condition) != {"field", "equals"}:
+        found.append(
+            f"{where} must be {{field, equals}}: a choice field of the form and one of its option values."
+        )
+        return
+    ref = condition["field"]
+    options = choices.get(ref) if isinstance(ref, str) else None
+    if options is None:
+        found.append(f"{where}.field must be the id of a choice field of the form.")
+    elif condition["equals"] not in options:
+        found.append(f"{where}.equals must be one of {ref}'s option values.")
 
 
 def _check_phases(phases: Any, found: list[str]) -> None:
@@ -494,8 +612,27 @@ REPO_URL = re.compile(r"^(https://[^\s/]+/\S+|ssh://\S+|git@[^\s:]+:\S+)$")
 REPO_PROVIDERS = ("github", "gitlab", "bitbucket")
 
 
+def repo_host(url: str) -> str:
+    """The host of a repository URL, lower case.
+
+    Args:
+        url: The repository URL.
+
+    Returns:
+        The host.
+    """
+    return (
+        re.sub(r"^(https?://|ssh://)?([^@/]*@)?", "", url)
+        .split("/")[0]
+        .split(":")[0]
+        .lower()
+    )
+
+
 def repo_provider(url: str) -> str:
     """The git host a repository URL is on: github, gitlab, bitbucket, or git for any other.
+
+    GitHub is github.com, the cluster's GitHub host, a `<tenant>.ghe.com` tenant, or a host named after GitHub.
 
     Args:
         url: The repository URL.
@@ -503,23 +640,41 @@ def repo_provider(url: str) -> str:
     Returns:
         The provider.
     """
-    host = (
-        re.sub(r"^(https://|ssh://)?([^@/]*@)?", "", url)
-        .split("/")[0]
-        .split(":")[0]
-        .lower()
-    )
+    from hopsworks.cli import github_host
+
+    host = repo_host(url)
+    if github_host.is_github(host):
+        return "github"
     return next((name for name in REPO_PROVIDERS if name in host), "git")
 
 
-# A password, a token-shaped user, or any user on GitHub, whose HTTPS URLs never carry one;
-# a bare username, as Bitbucket's clone URLs give, is not a credential.
+# A password or a token-shaped user; a bare username, as Bitbucket's clone URLs give,
+# is not a credential, except on GitHub (has_credential).
 CREDENTIAL_URL = re.compile(
     r"^https?://(?:[^/@\s]*:[^/@\s]*@"
-    r"|(?:gh[pousr]_|github_pat_|glpat-|x-access-token|x-token-auth|oauth2)[^/@\s]*@"
-    r"|[^/@\s]+@github\.com[/:])",
+    r"|(?:gh[pousr]_|github_pat_|glpat-|x-access-token|x-token-auth|oauth2)[^/@\s]*@)",
     re.IGNORECASE,
 )
+
+
+def has_credential(url: str) -> bool:
+    """Whether an HTTPS repository URL carries a credential: a password, a token-shaped user, or any user on GitHub, whose HTTPS URLs never carry one.
+
+    Args:
+        url: The repository URL.
+
+    Returns:
+        Whether it does.
+    """
+    if CREDENTIAL_URL.match(url):
+        return True
+    return bool(
+        re.match(r"^https?://[^/@\s]+@", url) and repo_provider(url) == "github"
+    )
+
+
+# A GitHub login, or the user name a Git provider credential was saved under.
+ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$")
 
 
 def repository_problems(value: Any, label: str) -> list[str]:
@@ -541,7 +696,7 @@ def repository_problems(value: Any, label: str) -> list[str]:
         return [
             f"{label} is unchecked: give the URL of the repository to store the code in, or keep the code in Hopsworks only."
         ]
-    if CREDENTIAL_URL.match(url):
+    if has_credential(url):
         return [
             f"{label}: the URL must not carry a password or token; the build pushes with the terminal's git login."
         ]
@@ -555,6 +710,10 @@ def repository_problems(value: Any, label: str) -> list[str]:
 def repo_record(value: Any) -> dict:
     """What system.yaml records for a repository answer: url new for one the build creates, local for code kept in Hopsworks only, else url and provider.
 
+    A new repository's answer may name the GitHub `account` the Factory showed the user who asked for it:
+    the user name of the `gh` login or of the Account settings Git provider credential.
+    It is recorded, so the build creates the repository under that account alone; one that is no user name is dropped.
+
     Args:
         value: The answer.
 
@@ -564,7 +723,11 @@ def repo_record(value: Any) -> dict:
     if isinstance(value, str):
         return {"url": value}
     if not isinstance(value, dict) or value.get("create", True):
-        return {"url": "new", "provider": "github"}
+        record = {"url": "new", "provider": "github"}
+        account = value.get("account") if isinstance(value, dict) else None
+        if isinstance(account, str) and ACCOUNT.match(account):
+            record["account"] = account
+        return record
     if value.get("local") is True:
         return {"url": "local", "provider": "local"}
     url = str(value["url"]).strip()
@@ -595,6 +758,179 @@ def secrets_problems(value: Any, label: str) -> list[str]:
     ]
 
 
+def file_kind(item: dict) -> str | None:
+    """The kind of an item of a files answer: its `kind`, or, in the shape before files fields, its `kinds` list, where glossary and guide together are `both`.
+
+    Args:
+        item: The item.
+
+    Returns:
+        The kind, None when the item names none or names several that are not glossary and guide.
+    """
+    if isinstance(item.get("kind"), str):
+        return item["kind"]
+    kinds = item.get("kinds")
+    if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds):
+        return None
+    if set(kinds) == {"glossary", "guide"}:
+        return "both"
+    return kinds[0] if len(set(kinds)) == 1 else None
+
+
+def file_is_directory(item: dict) -> bool:
+    """Whether an item of a files answer is a directory: its `dir`, else, as the form reads an item without one, unless its name ends in the extension of a format the documents job reads.
+
+    So an older directory with a dot in its name, such as `orders.v2`, is a directory.
+
+    Args:
+        item: The item.
+
+    Returns:
+        Whether it is a directory.
+    """
+    if isinstance(item.get("dir"), bool):
+        return item["dir"]
+    name = str(item.get("path") or "").rstrip("/").rsplit("/", 1)[-1]
+    _, dot, extension = name.rpartition(".")
+    return not (dot and extension.lower() in READ_EXTENSIONS)
+
+
+def file_patterns(value: Any) -> list[str] | None:
+    """The shell patterns of a files item's `include` or `exclude`: a list, or, in the shape before files fields, comma-separated text.
+
+    A list is taken as written, so an empty pattern in it, or a space or control character at either end, is checked as it is; only the comma-separated text is split and trimmed.
+
+    Args:
+        value: The answer.
+
+    Returns:
+        The patterns, empty when there are none; None when `value` is neither.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [p.strip() for p in value.split(",") if p.strip()]
+    if isinstance(value, list) and all(isinstance(p, str) for p in value):
+        return list(value)
+    return None
+
+
+def _pattern_problem(pattern: str) -> str | None:
+    # hopsworks-ee's Glob.problem, rule for rule: the form, this CLI, the backend and the app refuse the same patterns.
+    # A space is what str.isspace counts, a no-break space too.
+    if not pattern.strip():
+        return "a pattern is empty."
+    if pattern[0].isspace() or pattern[-1].isspace():
+        return "a pattern starts or ends with a space."
+    if len(pattern) > MAX_PATTERN:
+        return f"a pattern is longer than {MAX_PATTERN} characters."
+    if CONTROL.search(pattern):
+        return f"{CONTROL.sub('?', pattern)} holds a control character."
+    if pattern.startswith("/"):
+        return f"{pattern} is absolute; patterns match the path below the directory."
+    if ".." in pattern.split("/"):
+        return f"{pattern} leaves the directory with .."
+    return None
+
+
+def _entry_problem(path: str) -> str | None:
+    # The ontology app's entry rules that need no system or member: its documents job fails its run on an entry it refuses.
+    parts = path.split("/")
+    if (
+        any(part in ("", ".") for part in parts)
+        or parts[0] == "Projects"
+        or REFUSED_IN_PATH.search(path)
+    ):
+        return (
+            f"{CONTROL.sub('?', path)} is not a path in the project as its datasets name it, such as Resources/handbooks,"
+            " without :, %, a backslash, a control character or a . or .. part."
+        )
+    if path == "Users":
+        return "Users holds every member's home: choose a directory in your own."
+    return None
+
+
+def files_problems(value: Any, kinds: list[str], label: str) -> list[str]:
+    """What is wrong with a files answer: each item a path in the project with one of `kinds` or none, and a directory's patterns below it.
+
+    A file is `{path, kind}`, with `dir: false` or no `dir`, a directory `{path, dir: true, kind, recursive, include, exclude}`; the shape before files fields, `{path, kinds, include: "a, b"}`, is read too.
+    An item that names no kind is left for the system to classify from its text.
+    A path the ontology app refuses to read is a problem too: `Users` itself, or one with a first part `Projects`, an empty or `.` part, a `:`, `%`, backslash or control character.
+
+    Args:
+        value: The answer.
+        kinds: The field's options.
+        label: The question, for the messages.
+
+    Returns:
+        The problems.
+    """
+    if not isinstance(value, list):
+        return [f"{label} must be a list of files and directories in the project."]
+    found: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        path = item.get("path") if isinstance(item, dict) else None
+        if not project_directory(path):
+            found.append(f"{label}: {path or 'an item'} is not a path in the project.")
+            continue
+        path = path.strip("/")
+        refused = _entry_problem(path)
+        if refused:
+            found.append(f"{label}: {refused}")
+            continue
+        if path in seen:
+            found.append(f"{label}: {path} is chosen twice.")
+        seen.add(path)
+        named = item.get("kind") is not None or item.get("kinds") is not None
+        if named and file_kind(item) not in kinds:
+            found.append(f"{label}: choose what {path} is, {', '.join(kinds)}.")
+        for flag in ("dir", "recursive"):
+            if flag in item and not isinstance(item[flag], bool):
+                found.append(f"{label}: {path}'s {flag} must be true or false.")
+        for name in ("include", "exclude"):
+            patterns = file_patterns(item.get(name))
+            if patterns is None:
+                found.append(f"{label}: {path}'s {name} must be a list of patterns.")
+                continue
+            found += [
+                f"{label}: {path}: {problem}"
+                for problem in map(_pattern_problem, patterns)
+                if problem
+            ]
+    return found
+
+
+def semantic_project_problems(value: Any, label: str) -> list[str]:
+    """What is wrong with a semantic project answer: `{create: true}`, optionally with the new project's `name`, or `{create: false, name, id}`, one of the project's own.
+
+    A name alone, the shape before semantic_project fields, is a new project of that name.
+
+    Args:
+        value: The answer.
+        label: The question, for the messages.
+
+    Returns:
+        The problems.
+    """
+    if isinstance(value, str):
+        value = {"create": True, "name": value.strip()}
+    if not isinstance(value, dict) or not isinstance(value.get("create", True), bool):
+        return [f"{label} must say whether to create a new semantic project."]
+    name, ident = value.get("name"), value.get("id")
+    if value.get("create", True) is False and (
+        not name or isinstance(ident, bool) or not isinstance(ident, int)
+    ):
+        return [
+            f"{label}: name one of the project's semantic projects with its id, or create a new one."
+        ]
+    if name and not (isinstance(name, str) and SEMANTIC_NAME.match(name)):
+        return [
+            f"{label}: {name} must be lowercase letters, digits and underscores, starting with a letter."
+        ]
+    return []
+
+
 def _empty(value: Any) -> bool:
     return value is None or value == "" or value == []
 
@@ -621,9 +957,54 @@ def utc_instant(value: Any) -> str | None:
     return moment.strftime("%Y-%m-%dT%H:%MZ")
 
 
+def project_directory(value: Any) -> bool:
+    """Whether `value` names a directory relative to the project root, such as `Resources/docs`.
+
+    Args:
+        value: The answer to check.
+
+    Returns:
+        True for a non-empty relative path with no `..` part.
+    """
+    return (
+        isinstance(value, str)
+        and bool(value.strip("/"))
+        and not value.startswith("/")
+        and ".." not in value.split("/")
+    )
+
+
+def is_required(field: dict, form: Any, answers: dict) -> bool:
+    """Whether a field of `form` must be answered: it is `required`, or its `required_when` holds for `answers`.
+
+    `required_when: {field, equals}` holds when the form's choice field `field` is answered `equals`, or, with no answer, defaults to it.
+
+    Args:
+        field: The field.
+        form: The form the field is in.
+        answers: The answers, nested by each field's key.
+
+    Returns:
+        Whether it must be answered.
+    """
+    if field.get("required"):
+        return True
+    condition = field.get("required_when")
+    if not isinstance(condition, dict):
+        return False
+    ref = next(
+        (f for f in form_fields(form) if f.get("id") == condition.get("field")), None
+    )
+    if ref is None:
+        return False
+    value = value_at(answers, ref.get("key") or ref["id"])
+    return (ref.get("default") if value is None else value) == condition.get("equals")
+
+
 def _field_problems(field: dict, value: Any, label: str) -> list[str]:
     kind = field["type"]
-    if _empty(value):
+    # An llm answer is a pick or nothing: an empty string or list is not left out, but wrong.
+    if value is None if kind == "llm" else _empty(value):
         return (
             [f"{label} is required."] if field.get("required") or kind == "slug" else []
         )
@@ -656,10 +1037,22 @@ def _field_problems(field: dict, value: Any, label: str) -> list[str]:
         and all(isinstance(v, dict) and v.get("name") for v in value)
     ):
         return [f"{label} must be a list of feature groups."]
+    if kind == "directories" and not (
+        isinstance(value, list) and all(project_directory(v) for v in value)
+    ):
+        return [
+            f"{label} must be a list of directories in the project, such as Resources/docs."
+        ]
     if kind == "repository":
         return repository_problems(value, label)
+    if kind == "llm":
+        return llm_pick_problems(value, label, field.get("sources") or LLM_SOURCES)
     if kind == "secrets":
         return secrets_problems(value, label)
+    if kind == "files":
+        return files_problems(value, options, label)
+    if kind == "semantic_project":
+        return semantic_project_problems(value, label)
     if kind == "list":
         if not isinstance(value, list):
             return [f"{label} must be a list."]
@@ -678,6 +1071,156 @@ def _field_problems(field: dict, value: Any, label: str) -> list[str]:
     return []
 
 
+def llm_pick_problems(
+    value: Any, label: str, sources: Sequence[str] = LLM_SOURCES
+) -> list[str]:
+    """What is wrong with the answer of an llm field, one line each.
+
+    The answer is exactly `{"source": "DEFAULT"}` for the project default model, or
+    `{"source": "PROJECT" | "SHARED" | "EXTERNAL", "id": <text>}` for a model of the
+    project's LLM gateway, as `ModelServing.get_llm_models` lists it.
+    An explicit pick must have one of `sources`, the field's `sources`; the project default is always accepted here.
+
+    Args:
+        value: The answer.
+        label: The field's label.
+        sources: The sources an explicit pick may have.
+
+    Returns:
+        The problems.
+    """
+    wrong = [
+        f"{label} must be {{source: DEFAULT}}, or {{source, id}} with source one of {', '.join(LLM_SOURCES)}."
+    ]
+    if not isinstance(value, dict):
+        return wrong
+    if value == {"source": "DEFAULT"}:
+        return []
+    if set(value) != {"source", "id"} or value["source"] not in LLM_SOURCES:
+        return wrong
+    if not isinstance(value["id"], str) or not value["id"].strip():
+        return [f"{label} must name a model: its id is empty."]
+    if value["source"] not in sources:
+        return [
+            f"{label}: {value['id']} is a {value['source']} model; pick the project default or a {' or '.join(sources)} model."
+        ]
+    return []
+
+
+def llm_choices(models: dict, sources: Sequence[str] = LLM_SOURCES) -> list[dict]:
+    """The models an llm field lists: those of the project's LLM gateway of one of `sources` that serve the chat API.
+
+    A model listed as `UNAVAILABLE` is among them, so it can be shown with its reason, but cannot be picked.
+
+    Args:
+        models: What `ModelServing.get_llm_models` returned.
+        sources: The field's `sources`.
+
+    Returns:
+        The models, as that list holds them.
+    """
+    return [
+        m
+        for m in models.get("models") or []
+        if (m.get("apis") or {}).get("chat") and m.get("source") in sources
+    ]
+
+
+def llm_start(models: dict, sources: Sequence[str] = LLM_SOURCES) -> dict:
+    """The pick an llm field starts at, as the Factory page starts it.
+
+    That is the project default when the project can call it, and otherwise the first model of one of `sources` the project's LLM gateway offers, a running one before a stopped one; an `UNAVAILABLE` model is never the start.
+    With neither it stays the project default, whose check says where an LLM is configured.
+
+    Args:
+        models: What `ModelServing.get_llm_models` returned.
+        sources: The field's `sources`.
+
+    Returns:
+        The pick, as `llm_pick_problems` accepts it.
+    """
+    default = {"source": "DEFAULT"}
+    if not models.get("available") or llm_problem(default, models) is None:
+        return default
+    choices = [
+        m for m in llm_choices(models, sources) if m.get("status") != "UNAVAILABLE"
+    ]
+    running = [m for m in choices if m.get("status") == "RUNNING"]
+    first = next(iter(running or choices), None)
+    if first is None:
+        return default
+    return {"source": first.get("source"), "id": first.get("id")}
+
+
+def _listed(models: dict, pick: dict) -> dict | None:
+    return next(
+        (
+            m
+            for m in models.get("models") or []
+            if (m.get("source"), m.get("id")) == (pick.get("source"), pick.get("id"))
+        ),
+        None,
+    )
+
+
+def llm_problem(pick: dict, models: dict) -> str | None:
+    """Why the project cannot call the model an llm field picked, or None when it can.
+
+    A model that is stopped, such as a vLLM deployment, can be picked: it is started before the build needs it.
+    A model listed as `UNAVAILABLE`, such as one of a provider the cluster's policy blocks, cannot, and the reason is the server's.
+
+    Args:
+        pick: The answer, as `llm_pick_problems` accepts it.
+        models: What `ModelServing.get_llm_models` returned.
+
+    Returns:
+        The reason, naming who can change it, or None.
+    """
+    if not models.get("available"):
+        return (
+            "The project's LLM gateway is not available"
+            + (f" ({models['reason']})" if models.get("reason") else "")
+            + ": a cluster administrator publishes it, and a Data Owner switches it on "
+            "for the project in the project settings, LLM Gateway."
+        )
+    if pick.get("source") == "DEFAULT":
+        default = models.get("default_model")
+        if not default:
+            return (
+                "The project has no default LLM: pick a model, or have a Data Owner set "
+                "the project default in the project settings, LLM Gateway."
+            )
+        if not models.get("default_routable"):
+            return (
+                f"The project's default LLM, {default.get('id')}, cannot be called now: "
+                "pick another model, or have a Data Owner change the project default."
+            )
+        listed = _listed(models, default)
+        if listed is not None and not (listed.get("apis") or {}).get("chat"):
+            return (
+                f"The project's default LLM, {default.get('id')}, does not serve the chat API: "
+                "pick another model, or have a Data Owner change the project default."
+            )
+        return None
+    listed = _listed(models, pick)
+    if listed is not None:
+        if not (listed.get("apis") or {}).get("chat"):
+            return (
+                f"The LLM {pick['id']} does not serve the chat API: pick another model."
+            )
+        if listed.get("status") == "UNAVAILABLE":
+            return (
+                f"The LLM {pick['id']} is unavailable"
+                + (f" ({listed['reason']})" if listed.get("reason") else "")
+                + ": pick another model."
+            )
+        return None
+    return (
+        f"The LLM {pick['id']} is not one of the project's models on its LLM gateway: "
+        "pick another, or have a Data Owner add a provider in the project settings, LLM Gateway."
+    )
+
+
 def answer_problems(
     doc: dict, answers: dict, form: Any = None, system: dict | None = None
 ) -> list[str]:
@@ -688,6 +1231,7 @@ def answer_problems(
     The answers are nested by each field's key (its id when it has none); an account_env field's
     value never reaches the answers, since the UI saves it as an account variable, and a
     secrets field's answer is only the names of the account variables the UI saved.
+    A field is required by its `required` or its `required_when`, as `is_required` says.
 
     Args:
         doc: The parsed definition.
@@ -699,11 +1243,13 @@ def answer_problems(
         The problems.
     """
     found = []
-    for field in form_fields(doc.get("form") if form is None else form):
+    form = doc.get("form") if form is None else form
+    for field in form_fields(form):
         if field["type"] == "account_env":
             continue
         value = value_at(answers, field.get("key") or field["id"])
-        found += _field_problems(field, value, field["label"])
+        required = {**field, "required": is_required(field, form, answers)}
+        found += _field_problems(required, value, field["label"])
         if (
             field["type"] == "entry"
             and system is not None

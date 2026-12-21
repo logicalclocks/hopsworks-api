@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 
 import pytest
+from hopsworks_agents.eval.checks import CheckResult
+from hopsworks_agents.eval.checks import check as declare_check
 from hopsworks_agents.eval.sdk import (
     Agent,
     AgentServing,
@@ -266,6 +269,210 @@ class TestSuites:
         ]
         assert rows[1] == {"inputMessages": "[]"}
 
+    def test_an_imported_row_with_attachments_is_created_attached_then_joined(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),  # what the suite holds
+            Reply({"taskId": "t9"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t9"}),
+            Reply({"imported": 1, "skipped": 0}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [
+                {"question": "plain"},
+                {
+                    "question": "what is in the chart?",
+                    "attachments": ["chart.png"],
+                    "expectations": {"names it": "revenue"},
+                },
+            ],
+            version=1,
+        )
+        assert result == {"imported": 2, "skipped": 0}
+        sent = [(method, path) for method, path, _, _ in session.sent]
+        assert sent[:3] == [
+            ("GET", "/agent-evals/suites/s/tasks"),
+            ("POST", "/agent-evals/tasks"),
+            ("POST", "/agent-evals/tasks/t9/attachments/chart.png"),
+        ]
+        # the rows without files go last, in one bulk import
+        assert sent[-1] == ("POST", "/agent-evals/suites/s/tasks/import")
+        assert len(session.sent[-1][3]) == 1
+        # the local path is not part of the task
+        assert "attachments" not in session.sent[1][3]
+        assert session.sent[2][2] == {"mimeType": "image/png"}
+        assert session.sent[2][3] == b"\x89PNG\r\n"
+
+    def test_a_row_the_suite_already_holds_with_the_same_file_is_skipped(
+        self, tmp_path, monkeypatch
+    ):
+        import hashlib
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        digest = hashlib.sha256(b"\x89PNG\r\n").hexdigest()
+        held = {
+            "taskId": "t1",
+            # as the backend returns it: compact, where the SDK writes spaces
+            "inputMessages": '[{"role":"user","content":"what is in the chart?"}]',
+            "attachments": [
+                {"name": "chart.png", "mimeType": "image/png", "sha256": digest}
+            ],
+        }
+        evals, session = client(Reply([held]))
+        result = evals.suites.import_tasks(
+            "s", [{"question": "what is in the chart?", "attachments": ["chart.png"]}]
+        )
+        # a repeated call makes no second copy, however the JSON is spelled
+        assert result == {"imported": 0, "skipped": 1}
+        assert [m for m, _, _, _ in session.sent] == ["GET"]
+
+    def test_the_same_question_and_file_for_two_people_are_two_tasks(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t1"}),
+            Reply({"taskId": "t2"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t2"}),
+        )
+        rows = [
+            {"question": "my chart?", "subject": who, "attachments": ["chart.png"]}
+            for who in ("ada@example.com", "bo@example.com")
+        ]
+        # who asks is part of the case, so neither is the other's duplicate
+        assert evals.suites.import_tasks("s", rows) == {"imported": 2, "skipped": 0}
+
+    def test_two_plain_prompts_about_one_file_are_two_tasks(
+        self, tmp_path, monkeypatch
+    ):
+        import hashlib
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        digest = hashlib.sha256(b"\x89PNG\r\n").hexdigest()
+        held = {
+            "taskId": "t1",
+            # a plain prompt, which the backend and the runner take as it is
+            "inputMessages": "How many red bars?",
+            "attachments": [
+                {"name": "chart.png", "mimeType": "image/png", "sha256": digest}
+            ],
+        }
+        evals, _ = client(
+            Reply([held]),
+            Reply({"taskId": "t2"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t2"}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [{"inputMessages": "How many blue bars?", "attachments": ["chart.png"]}],
+        )
+        assert result == {"imported": 1, "skipped": 0}
+
+    def test_two_files_of_one_name_in_a_row_are_refused(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        for day in ("today", "yesterday"):
+            (tmp_path / day).mkdir()
+            (tmp_path / day / "report.csv").write_text(day)
+        evals, session = client()
+        with pytest.raises(ValueError, match="two files named report.csv"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {
+                        "question": "compare them",
+                        "attachments": ["today/report.csv", "yesterday/report.csv"],
+                    }
+                ],
+            )
+        # refused before anything is created
+        assert session.sent == []
+
+    def test_a_row_cannot_attach_a_file_outside_the_base_directory(
+        self, tmp_path, monkeypatch
+    ):
+        # the rows may come from a file someone else wrote, and they decide
+        # which local files are uploaded into the project
+        inside = tmp_path / "tasks"
+        inside.mkdir()
+        (tmp_path / "secret.txt").write_text("not for upload")
+        monkeypatch.chdir(inside)
+        evals, session = client()
+        for path in ("../secret.txt", str(tmp_path / "secret.txt")):
+            with pytest.raises(ValueError, match="outside"):
+                evals.suites.import_tasks(
+                    "s", [{"question": "q", "attachments": [path]}]
+                )
+        assert session.sent == []
+
+    def test_attachments_are_read_from_the_base_directory_given(self, tmp_path):
+        (tmp_path / "chart.png").write_bytes(b"\x89PNG\r\n")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "chart.png", "size": 6}),
+            Reply({"taskId": "t1"}),
+        )
+        result = evals.suites.import_tasks(
+            "s",
+            [{"question": "q", "attachments": ["chart.png"]}],
+            base_dir=tmp_path,
+        )
+        assert result == {"imported": 1, "skipped": 0}
+        assert session.sent[2][3] == b"\x89PNG\r\n"
+
+    def test_a_failed_import_takes_back_what_it_created(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "a.png").write_bytes(b"a")
+        (tmp_path / "b.png").write_bytes(b"b")
+        evals, session = client(
+            Reply([]),
+            Reply({"taskId": "t1"}),
+            Reply({"name": "a.png", "size": 1}),
+            Reply({"taskId": "t1"}),
+            Reply({"taskId": "t2"}),
+            Reply({"errorMsg": "disk full"}, status=500),  # the second upload fails
+            Reply(None),
+            Reply(None),
+        )
+        with pytest.raises(Exception, match="500|disk full"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {"question": "first", "attachments": ["a.png"]},
+                    {"question": "second", "attachments": ["b.png"]},
+                    {"question": "plain"},
+                ],
+            )
+        deleted = [path for method, path, _, _ in session.sent if method == "DELETE"]
+        # both tasks this call made are gone, and the plain row was never sent
+        assert deleted == ["/agent-evals/tasks/t1", "/agent-evals/tasks/t2"]
+        assert not any(path.endswith("/tasks/import") for _, path, _, _ in session.sent)
+
+    def test_a_missing_attachment_stops_the_import_before_anything_is_created(self):
+        evals, session = client()
+        with pytest.raises(FileNotFoundError, match="nowhere.png"):
+            evals.suites.import_tasks(
+                "s",
+                [
+                    {"question": "plain"},
+                    {"question": "q", "attachments": "nowhere.png"},
+                ],
+            )
+        assert session.sent == []
+
     def test_delete_and_find(self):
         evals, session = client(
             Reply(None),
@@ -284,6 +491,17 @@ class TestSuites:
             None,
         )
         assert evals.suites.find("x").version == 3
+
+    def test_find_can_skip_a_draft_standing_in_front_of_the_published_version(self):
+        rows = [
+            {"suiteId": "a", "name": "x", "version": 1, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 2, "status": "PUBLISHED"},
+            {"suiteId": "a", "name": "x", "version": 3, "status": "DRAFT"},
+        ]
+        evals, _ = client(Reply(rows), Reply(rows), Reply(rows[2:]))
+        assert evals.suites.find("x").version == 3
+        assert evals.suites.find("x", published=True).version == 2
+        assert evals.suites.find("x", published=True) is None
 
 
 class TestTasks:
@@ -376,6 +594,17 @@ class TestTasks:
         # the bytes themselves, not base64 in a JSON field
         assert body == b"\x89PNG\r\n"
         assert session.headers["Content-Type"] == "application/octet-stream"
+
+    def test_an_attachment_is_typed_by_its_name_when_no_type_is_given(self, tmp_path):
+        # the type decides whether a run sends a picture as a picture or a file
+        clip = tmp_path / "clip.wav"
+        clip.write_bytes(b"RIFF")
+        evals, session = client(Reply({"name": "clip.wav", "size": 4}))
+
+        evals.tasks.attach("t", clip)
+
+        # audio/wav or audio/x-wav, depending on the Python's mimetypes table
+        assert session.sent[0][2]["mimeType"] in ("audio/wav", "audio/x-wav")
 
     def test_attaching_bytes_needs_a_name(self):
         evals, _ = client()
@@ -605,6 +834,52 @@ class TestRuns:
         # one model setting, used by the checks that name none and by the analysis
         assert sent["judgeModel"] == "claude-haiku-4-5"
         assert sent["analysisBudgetCalls"] == 100
+
+    def test_the_evaluation_job_can_name_its_judges_endpoint(self):
+        # custom is somebody's own endpoint: without an address the job had a
+        # provider and a model and no judge.
+        evals, session = client(Reply({"name": "nightly"}), Reply({"name": "nightly"}))
+        evals.jobs.ensure_eval_job(
+            7,
+            judge_provider="custom",
+            judge_model="qwen15b",
+            judge_base_url="http://qwen.svc/v1",
+            judge_api_key_env="QWEN_API_KEY",
+        )
+        sent = session.sent[0][3]
+        assert sent["judgeBaseUrl"] == "http://qwen.svc/v1"
+        assert sent["judgeApiKeyEnv"] == "QWEN_API_KEY"
+
+        # an empty string is sent, since it is how the setting is cleared
+        evals.jobs.update_eval_job("nightly", judge_base_url="", judge_api_key_env="")
+        assert session.sent[1][3] == {"judgeBaseUrl": "", "judgeApiKeyEnv": ""}
+
+    def test_the_evaluation_job_can_grade_with_the_projects_llm_gateway(self):
+        # hopsworks needs no key or address: the model is the job's llm pick
+        evals, session = client(
+            Reply({"name": "nightly", "llm": {"source": "EXTERNAL", "id": "gpt"}}),
+            Reply({"name": "nightly"}),
+            Reply({"name": "review"}),
+        )
+        job = evals.jobs.ensure_eval_job(
+            7, judge_provider="hopsworks", llm={"source": "EXTERNAL", "id": "gpt"}
+        )
+        sent = session.sent[0][3]
+        assert sent["judgeProvider"] == "hopsworks"
+        assert sent["llm"] == {"source": "EXTERNAL", "id": "gpt"}
+        assert job.llm == {"source": "EXTERNAL", "id": "gpt"}
+
+        # DEFAULT is how the job goes back to the project's default model
+        evals.jobs.update_eval_job("nightly", llm={"source": "DEFAULT"})
+        assert session.sent[1][3] == {"llm": {"source": "DEFAULT"}}
+
+        evals.jobs.update_review_job(
+            "review", provider="hopsworks", llm={"source": "PROJECT", "id": "qwen"}
+        )
+        assert session.sent[2][3] == {
+            "provider": "hopsworks",
+            "llm": {"source": "PROJECT", "id": "qwen"},
+        }
 
     def test_a_manual_job_run_can_name_the_window_it_samples(self):
         # A scheduled fire grades what arrived since the last one. Trying an
@@ -2007,47 +2282,118 @@ class TestAgents:
         assert session.sent[0][:2] == ("GET", "/serving/7")
 
 
-def sse(*frames):
-    """Lines of a server-sent event stream, one (event, data) per frame."""
+def sse(*events):
+    """Lines of an AG-UI run's server-sent event stream, one event per frame."""
     lines = []
-    for event, data in frames:
-        lines += [f"event: {event}", f"data: {json.dumps(data)}", ""]
+    for event in events:
+        lines += [f"data: {json.dumps(event)}", ""]
     return lines
 
 
-MANIFEST = Reply({"endpoints": {"chat": "/v1/chat", "stream": "/v1/chat/stream"}})
+def started(thread="conv-1", trace="abc"):
+    return {
+        "type": "RUN_STARTED",
+        "threadId": thread,
+        "runId": "r1",
+        "metadata": {"hopsworks": {"trace_id": trace}},
+    }
+
+
+def text(delta, message="m1"):
+    return {"type": "TEXT_MESSAGE_CONTENT", "messageId": message, "delta": delta}
+
+
+def finished(thread="conv-1", **hopsworks):
+    return {
+        "type": "RUN_FINISHED",
+        "threadId": thread,
+        "runId": "r1",
+        "result": {"hopsworks": hopsworks},
+    }
+
+
+MANIFEST = Reply({"endpoints": {"chat": "/v1/chat", "run": "/v1/run"}})
 
 
 class TestChatStream:
+    def test_sse_is_the_run_as_the_agent_sent_it(self):
+        # For a server that relays the run: every line, the lifecycle events and
+        # the keep-alive comments included, whatever the transport handed over.
+        lines = [
+            'data: {"type": "RUN_STARTED", "threadId": "t1", "runId": "r1"}',
+            "",
+            b": keep-alive",
+            b"",
+            'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Hi"}\r\n',
+            "\r\n",
+            'data: {"type": "RUN_ERROR", "message": "the model refused"}\n',
+            "",
+        ]
+        stream = ChatStream(iter(lines))
+        assert not stream._exhausted
+        assert list(stream.sse()) == [
+            'data: {"type": "RUN_STARTED", "threadId": "t1", "runId": "r1"}\n',
+            "\n",
+            ": keep-alive\n",
+            "\n",
+            'data: {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Hi"}\n',
+            "\n",
+            # An event like the others, not an exception.
+            'data: {"type": "RUN_ERROR", "message": "the model refused"}\n',
+            "\n",
+        ]
+        assert stream._exhausted
+        # Relayed, not read.
+        assert stream.text == ""
+
     def test_the_stream_yields_text_and_keeps_tools_and_the_completed_reply(self):
         _, agent7, session = agent(
             MANIFEST,
             Reply(
                 lines=sse(
-                    ("tool_event", {"id": "t1", "name": "lookup", "status": "running"}),
-                    ("message.delta", {"delta": {"text": "Order 42 "}}),
-                    ("tool_event", {"id": "t1", "name": "lookup", "status": "done"}),
-                    ("message.delta", {"delta": {"text": "shipped."}}),
-                    (
-                        "message.completed",
-                        {
-                            "conversation_id": "conv-1",
-                            "message": {
-                                "content": [
-                                    {"type": "text", "text": "Order 42 shipped."}
-                                ]
-                            },
-                            "metadata": {"trace_id": "abc"},
-                        },
-                    ),
+                    started(),
+                    {
+                        "type": "TOOL_CALL_START",
+                        "toolCallId": "t1",
+                        "toolCallName": "lookup",
+                    },
+                    {
+                        "type": "TOOL_CALL_ARGS",
+                        "toolCallId": "t1",
+                        "delta": '{"order": 42}',
+                    },
+                    {"type": "TOOL_CALL_END", "toolCallId": "t1"},
+                    {
+                        "type": "TOOL_CALL_RESULT",
+                        "messageId": "x",
+                        "toolCallId": "t1",
+                        "content": "shipped",
+                    },
+                    {
+                        "type": "TEXT_MESSAGE_START",
+                        "messageId": "m1",
+                        "role": "assistant",
+                    },
+                    text("Order 42 "),
+                    text("shipped."),
+                    {"type": "TEXT_MESSAGE_END", "messageId": "m1"},
+                    {
+                        **finished(subject="alice", subject_source="client"),
+                        "usage": [{"inputTokens": 5, "outputTokens": 3}],
+                    },
                 )
             ),
         )
         stream = agent7.chat_stream("Where is order 42?", subject="alice")
         assert isinstance(stream, ChatStream)
         method, url, _, body = session.sent[1]
-        assert (method, url) == ("POST", "https://gw/v1/g1/support/v1/chat/stream")
-        assert body["subject"] == "alice" and session.streamed is True
+        assert (method, url) == ("POST", "https://gw/v1/g1/support/v1/run")
+        assert session.streamed is True
+        # an AG-UI RunAgentInput, Hopsworks' own fields under forwardedProps
+        assert body["messages"][0]["role"] == "user"
+        assert body["messages"][0]["content"] == "Where is order 42?"
+        assert body["forwardedProps"] == {"hopsworks": {"subject": "alice"}}
+        assert body["threadId"] == "" and body["runId"].startswith("run_")
 
         assert list(stream) == ["Order 42 ", "shipped."]
         assert stream.text == "Order 42 shipped."
@@ -2055,25 +2401,61 @@ class TestChatStream:
             ("lookup", "running"),
             ("lookup", "done"),
         ]
-        assert stream.reply.conversation_id == "conv-1"
-        assert (
-            stream.reply.trace_id == "abc" and stream.reply.text == "Order 42 shipped."
+        assert stream.tool_events[1].data == {
+            "args": '{"order": 42}',
+            "result": "shipped",
+        }
+        reply = stream.reply
+        assert reply.conversation_id == "conv-1"
+        assert reply.trace_id == "abc" and reply.text == "Order 42 shipped."
+        assert reply.metadata["subject"] == "alice"
+        assert reply.usage == {"input_tokens": 5, "output_tokens": 3}
+        assert reply.status == "completed"
+
+    def test_a_final_text_that_rewrites_the_draft_replaces_it(self):
+        _, agent7, _ = agent(
+            MANIFEST,
+            Reply(
+                lines=sse(
+                    started(),
+                    {
+                        "type": "TEXT_MESSAGE_START",
+                        "messageId": "m1",
+                        "role": "assistant",
+                    },
+                    text("draft answer"),
+                    {"type": "TEXT_MESSAGE_END", "messageId": "m1"},
+                    finished(text="corrected answer"),
+                )
+            ),
         )
+        stream = agent7.chat_stream("q")
+        assert list(stream) == ["draft answer"]
+        assert stream.text == stream.reply.text == "corrected answer"
+
+    def test_a_conversation_is_continued_by_its_thread(self):
+        _, agent7, session = agent(MANIFEST, Reply(lines=sse(started(), finished())))
+        reply = agent7.chat_stream(
+            "again", conversation_id="conv-1", context={"k": 1}
+        ).reply
+        assert reply.conversation_id == "conv-1"
+        body = session.sent[1][3]
+        assert body["threadId"] == "conv-1"
+        assert body["forwardedProps"] == {"hopsworks": {"context": {"k": 1}}}
 
     def test_events_give_every_frame_in_order(self):
         _, agent7, _ = agent(
             MANIFEST,
             Reply(
                 lines=sse(
-                    ("message.delta", {"delta": {"text": "a"}}),
-                    (
-                        "tool_event",
-                        {"name": "search", "status": "done", "data": {"n": 2}},
-                    ),
-                    (
-                        "message.completed",
-                        {"conversation_id": "c", "message": {"content": []}},
-                    ),
+                    started(thread="c"),
+                    text("a"),
+                    {
+                        "type": "STEP_FINISHED",
+                        "stepName": "search",
+                        "metadata": {"hopsworks": {"status": "done", "data": {"n": 2}}},
+                    },
+                    finished(thread="c"),
                 )
             ),
         )
@@ -2083,73 +2465,60 @@ class TestChatStream:
         assert frames[1].tool.name == "search" and frames[1].tool.data == {"n": 2}
         assert frames[2].reply.conversation_id == "c"
 
-    def test_a_stream_that_stops_without_completing_is_a_failed_reply(self):
-        # A dropped connection or a killed pod ends the stream after a few
-        # deltas. The text that arrived is kept -- it is the agent's own words
-        # -- but calling the turn completed hands an evaluator a truncated
-        # answer to grade, and the conversation id the next turn would
-        # continue from is not there to be had.
+    def test_media_rides_in_custom_events(self):
+        image = {"type": "image", "media_type": "image/png", "data": "aW1n"}
         _, agent7, _ = agent(
             MANIFEST,
             Reply(
                 lines=sse(
-                    ("message.delta", {"delta": {"text": "hel"}}),
-                    ("message.delta", {"delta": {"text": "lo"}}),
+                    started(),
+                    text("here"),
+                    {"type": "CUSTOM", "name": "hopsworks.media", "value": image},
+                    finished(),
                 )
             ),
+        )
+        assert agent7.chat_stream("x").reply.parts == [
+            {"type": "text", "text": "here"},
+            image,
+        ]
+
+    def test_a_stream_that_stops_without_completing_is_a_failed_reply(self):
+        # A dropped connection or a killed pod ends the stream after a few
+        # deltas. The text that arrived is kept -- it is the agent's own words
+        # -- but calling the turn completed hands an evaluator a truncated
+        # answer to grade.
+        _, agent7, _ = agent(
+            MANIFEST,
+            Reply(lines=sse(started(), text("hel"), text("lo"))),
         )
         stream = agent7.chat_stream("x")
         assert stream.reply.text == "hello"
         assert stream.reply.status == "failed"
         assert stream.reply.metadata["incomplete_stream"] is True
-        assert stream.reply.conversation_id == "" and stream.reply.trace_id is None
         assert list(stream) == []  # read once
 
-    def test_a_json_answer_to_the_stream_endpoint_is_read_as_the_reply(self):
-        # An agent with nothing to stream may answer the stream endpoint with a
-        # plain JSON ChatResponse; the contract allows it and the browser
-        # client handles it. Read as server-sent events those lines carry no
-        # event: or data: field, so every one was skipped and the caller got an
-        # empty failed reply with the answer, the conversation id and the trace
-        # id all dropped.
-        _, agent7, _ = agent(
-            MANIFEST,
-            Reply(
-                {
-                    "id": "response_ok",
-                    "conversation_id": "conv_ok",
-                    "status": "completed",
-                    "message": {
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": "hello"}],
-                    },
-                    "metadata": {"trace_id": "abc"},
-                },
-                headers={"content-type": "application/json"},
-            ),
-        )
-        reply = agent7.chat_stream("hi").reply
-        assert reply.text == "hello"
-        assert reply.conversation_id == "conv_ok"
-        assert reply.status == "completed"
-        assert reply.trace_id == "abc"
-
-    def test_an_error_frame_raises_with_the_agents_message(self):
+    def test_a_run_error_raises_with_the_agents_message_and_status(self):
         _, agent7, _ = agent(
             MANIFEST,
             Reply(
                 lines=sse(
-                    ("message.delta", {"delta": {"text": "so far"}}),
-                    (
-                        "error",
-                        {"code": "tool_failed", "message": "the database is down"},
-                    ),
+                    started(),
+                    text("so far"),
+                    {
+                        "type": "RUN_ERROR",
+                        "message": "the database is down",
+                        "code": "tool_failed",
+                        "metadata": {"hopsworks": {"status": 503, "retryable": True}},
+                    },
                 )
             ),
         )
         stream = agent7.chat_stream("x")
-        with pytest.raises(AgentServingError, match="the database is down"):
+        with pytest.raises(AgentServingError, match="the database is down") as err:
             list(stream)
+        assert err.value.status == 503
+        assert err.value.code == "tool_failed" and err.value.retryable is True
         assert stream.text == "so far"
 
     def test_multi_line_data_comments_and_crlf_are_parsed(self):
@@ -2158,25 +2527,23 @@ class TestChatStream:
             Reply(
                 lines=[
                     ": keep-alive\r",
-                    "event: message.delta\r",
-                    'data: {"delta":\r',
-                    'data: {"text": "ok"}}\r',
+                    'data: {"type": "TEXT_MESSAGE_CONTENT",\r',
+                    'data: "messageId": "m", "delta": "ok"}\r',
                     "\r",
-                    b"event: message.completed",
-                    b'data: {"conversation_id": "c", "message": {"content": []}}',
+                    b'data: {"type": "RUN_FINISHED", "threadId": "c", "runId": "r"}',
                 ]
             ),
         )
         stream = agent7.chat_stream("x")
         assert list(stream) == ["ok"] and stream.reply.conversation_id == "c"
 
-    def test_the_stream_route_falls_back_to_the_default_without_a_manifest(self):
+    def test_the_run_route_falls_back_to_the_default_without_a_manifest(self):
         _, agent7, session = agent(
             Reply({"errorMsg": "Not Found"}, status=404),
-            Reply(lines=sse(("message.delta", {"delta": {"text": "hi"}}))),
+            Reply(lines=sse(started(), text("hi"), finished())),
         )
         assert list(agent7.chat_stream("x")) == ["hi"]
-        assert session.sent[1][1] == "https://gw/v1/g1/support/v1/chat/stream"
+        assert session.sent[1][1] == "https://gw/v1/g1/support/v1/run"
 
     def test_a_completed_reply_carries_the_agents_tool_events(self):
         _, agent7, _ = agent(
@@ -2566,18 +2933,27 @@ class TestATraceReadStraightAfterTheReply:
         "totalInputTokens": 2784,
     }
 
-    def test_wait_holds_out_for_the_turn_to_close(self, monkeypatch):
+    @staticmethod
+    def _fake_clock(monkeypatch):
+        """Time moves only when the poll sleeps, so a slow runner cannot use up `wait`."""
         from hopsworks_agents.eval.sdk import agent as agent_module
 
-        monkeypatch.setattr(agent_module.time, "sleep", lambda _s: None)
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        monkeypatch.setattr(agent_module.time, "sleep", sleep)
+        monkeypatch.setattr(agent_module.time, "monotonic", lambda: now[0])
+
+    def test_wait_holds_out_for_the_turn_to_close(self, monkeypatch):
+        self._fake_clock(monkeypatch)
         _, agent7, _ = agent(Reply(self.HALF), Reply(self.WHOLE))
         trace = agent7.trace("t", wait=10)
         assert trace.total_input_tokens == 2784
 
     def test_wait_rides_out_not_found_too(self, monkeypatch):
-        from hopsworks_agents.eval.sdk import agent as agent_module
-
-        monkeypatch.setattr(agent_module.time, "sleep", lambda _s: None)
+        self._fake_clock(monkeypatch)
         _, agent7, _ = agent(
             Reply({"usrMsg": "Trace not found"}, status=404), Reply(self.WHOLE)
         )
@@ -2587,3 +2963,391 @@ class TestATraceReadStraightAfterTheReply:
         _, agent7, session = agent(Reply(self.HALF))
         agent7.trace("t")
         assert len(session.sent) == 1
+
+
+class TestAPausedTurn:
+    """An agent that pauses to ask a person, and the answer that resumes it."""
+
+    def test_a_streamed_run_that_pauses_says_what_it_asked(self):
+        question = {
+            "id": "refund-42",
+            "reason": "confirmation",
+            "message": "Refund?",
+            "responseSchema": {"type": "object"},
+        }
+        _, agent7, _ = agent(
+            MANIFEST,
+            Reply(
+                lines=sse(
+                    started(),
+                    {
+                        "type": "RUN_FINISHED",
+                        "threadId": "conv-1",
+                        "runId": "r1",
+                        "outcome": {"type": "interrupt", "interrupts": [question]},
+                    },
+                )
+            ),
+        )
+        reply = agent7.chat_stream("refund order 42").reply
+        assert reply.interrupted and reply.status == "interrupted"
+        assert reply.interrupts == [
+            {
+                "id": "refund-42",
+                "reason": "confirmation",
+                "message": "Refund?",
+                "response_schema": {"type": "object"},
+            }
+        ]
+
+    def test_resume_answers_by_id_without_resending_the_message(self):
+        _, agent7, session = agent(MANIFEST, Reply(lines=sse(started(), finished())))
+        reply = agent7.chat_stream(
+            None, conversation_id="conv-1", resume={"refund-42": {"approved": True}}
+        ).reply
+        assert reply.status == "completed"
+        body = session.sent[1][3]
+        assert body["threadId"] == "conv-1" and body["messages"] == []
+        assert body["resume"] == [
+            {
+                "interruptId": "refund-42",
+                "status": "resolved",
+                "payload": {"approved": True},
+            }
+        ]
+
+    def test_the_json_route_takes_the_same_answers(self):
+        _, agent7, session = agent(
+            MANIFEST,
+            Reply({"conversation_id": "conv-1", "message": {"content": []}}),
+        )
+        agent7.chat(
+            None,
+            conversation_id="conv-1",
+            resume=[{"interrupt_id": "refund-42", "status": "cancelled"}],
+        )
+        body = session.sent[1][3]
+        assert "message" not in body
+        assert body["resume"] == [{"interrupt_id": "refund-42", "status": "cancelled"}]
+
+
+class TestChatApp:
+    """The agent's chat app: created, read and deleted through the deployment, returned as the platform's App."""
+
+    @pytest.fixture(autouse=True)
+    def apps(self, monkeypatch):
+        from hopsworks_common.core import app_api
+
+        found = {}
+
+        class FakeAppApi:
+            def get_app(self, name):
+                found["name"] = name
+                return f"App({name})"
+
+        monkeypatch.setattr(app_api, "AppApi", FakeAppApi)
+        return found
+
+    def test_creating_one_asks_the_deployment_and_returns_the_app(self, apps):
+        _, support, session = agent(Reply({"name": "support_chat", "id": 3}))
+        assert support.create_chat_app() == "App(support_chat)"
+        assert session.sent == [("POST", "/serving/7/chatapp", None, {})]
+
+    def test_a_name_can_be_chosen(self):
+        _, support, session = agent(Reply({"name": "helpdesk"}))
+        support.create_chat_app("helpdesk")
+        assert session.sent[0][3] == {"name": "helpdesk"}
+
+    def test_an_agent_without_one_has_none(self):
+        _, support, _ = agent(Reply({"message": "no chat app"}, status=404))
+        assert support.chat_app() is None
+
+    def test_reading_it_returns_the_app(self):
+        _, support, session = agent(Reply({"name": "support_chat"}))
+        assert support.chat_app() == "App(support_chat)"
+        assert session.sent == [("GET", "/serving/7/chatapp", None, None)]
+
+    def test_customizing_it_asks_the_deployment_and_returns_the_app(self):
+        _, support, session = agent(
+            Reply(
+                {
+                    "name": "support_chat",
+                    "customDir": "Resources/chat-apps/support_chat",
+                }
+            )
+        )
+        assert support.customize_chat_app() == "App(support_chat)"
+        assert session.sent == [("POST", "/serving/7/chatapp/customize", None, {})]
+
+    def test_deleting_it(self):
+        _, support, session = agent(Reply(status=204))
+        support.delete_chat_app()
+        assert session.sent == [("DELETE", "/serving/7/chatapp", None, None)]
+
+
+class TestWhereFeedbackWasGiven:
+    def test_a_verdict_from_the_chat_app_says_so(self):
+        from hopsworks_agents.eval.sdk.models import Feedback
+
+        given = Feedback.from_api(
+            {"feedbackId": "f", "reviewer": "user:meb10000", "source": "chat-app"}
+        )
+        assert given.given_via == "chat-app"
+        # who gave it is a separate question
+        assert given.source != "chat-app"
+
+    def test_a_verdict_that_does_not_say_has_none(self):
+        from hopsworks_agents.eval.sdk.models import Feedback
+
+        assert Feedback.from_api({"feedbackId": "f"}).given_via is None
+
+
+class TestChecks:
+    """Uploading and registering a project's own checks, and reading a run back through one."""
+
+    FILE = (
+        "from hopsworks_agents.eval.checks import check\n"
+        "@check(needs_trace=False, description='Says the')\n"
+        "def answers_in_english(ctx, prefix: str = 'the'):\n"
+        "    return ctx.answer.lower().startswith(prefix)\n"
+    )
+
+    @staticmethod
+    def _fake_dataset_api(monkeypatch):
+        from hopsworks_common.core import dataset_api
+
+        calls: list[tuple] = []
+
+        class FakeDatasetApi:
+            def mkdir(self, path):
+                calls.append(("mkdir", path))
+
+            def upload(self, local, target, overwrite=True):
+                calls.append(("upload", os.path.basename(local), target, overwrite))
+
+        monkeypatch.setattr(dataset_api, "DatasetApi", FakeDatasetApi)
+        return calls
+
+    def test_upload_puts_the_file_in_the_project_and_registers_one_entry(
+        self, tmp_path, monkeypatch
+    ):
+        calls = self._fake_dataset_api(monkeypatch)
+        (tmp_path / "english.py").write_text(self.FILE)
+        evals, session = client(
+            Reply([]),  # find: no entry of that name yet
+            Reply({"templateId": "e", "name": "english", "spec": "[]"}),
+        )
+        saved = evals.checks.upload(str(tmp_path / "english.py"), tags=["support"])
+        assert saved.template_id == "e"
+        assert calls == [
+            ("mkdir", "Resources/agent_evals/checks"),
+            ("upload", "english.py", "Resources/agent_evals/checks", True),
+        ]
+        method, url, _params, body = session.sent[-1]
+        assert (method, url) == ("POST", "/agent-evals/evaluators")
+        assert json.loads(body["spec"]) == [
+            {
+                "type": "python",
+                "name": "english",
+                "file": "Resources/agent_evals/checks/english.py",
+                "params": {"answers_in_english": {"prefix": "the"}},
+            }
+        ]
+        assert body["description"] == "answers_in_english: Says the"
+        assert json.loads(body["tags"]) == ["support", "custom-code"]
+
+    def test_upload_without_registering_saves_no_entry(self, tmp_path, monkeypatch):
+        calls = self._fake_dataset_api(monkeypatch)
+        (tmp_path / "english.py").write_text(self.FILE)
+        evals, session = client()
+        assert evals.checks.upload(str(tmp_path / "english.py"), register=False) is None
+        assert [c[0] for c in calls] == ["mkdir", "upload"]
+        assert session.sent == []
+
+    def test_register_names_the_deployments_repository_without_uploading(
+        self, tmp_path, monkeypatch
+    ):
+        calls = self._fake_dataset_api(monkeypatch)
+        (tmp_path / "english.py").write_text(self.FILE)
+        evals, session = client(
+            Reply([]),
+            Reply({"templateId": "e", "name": "english", "spec": "[]"}),
+        )
+        evals.checks.register(
+            str(tmp_path / "english.py"), git="deployment", path="evaluation/english.py"
+        )
+        assert calls == []
+        _method, _url, _params, body = session.sent[-1]
+        assert json.loads(body["spec"]) == [
+            {
+                "type": "python",
+                "name": "english",
+                "git": "deployment",
+                "path": "evaluation/english.py",
+                "params": {"answers_in_english": {"prefix": "the"}},
+            }
+        ]
+
+    def test_register_updates_this_sources_entry_and_refuses_another(
+        self, tmp_path, monkeypatch
+    ):
+        self._fake_dataset_api(monkeypatch)
+        (tmp_path / "pricing.py").write_text(self.FILE)
+        own = {
+            "templateId": "e",
+            "name": "pricing",
+            "spec": json.dumps([{"type": "python", "name": "pricing", "file": "Resources/x/pricing.py"}]),
+            "tags": json.dumps(["custom-code", "support"]),
+        }  # fmt: skip
+        evals, session = client(Reply([own]), Reply(own))
+        evals.checks.register(
+            str(tmp_path / "pricing.py"), file="Resources/x/pricing.py"
+        )
+        _method, _url, _params, body = session.sent[-1]
+        assert body["templateId"] == "e"
+        assert json.loads(body["tags"]) == ["support", "custom-code"]
+
+        # An LLM judge that happens to be named "pricing" is not replaced.
+        judge = {
+            "templateId": "j",
+            "name": "pricing",
+            "spec": json.dumps([{"type": "llm_judge"}]),
+        }
+        evals, session = client(Reply([judge]))
+        with pytest.raises(AgentServingError, match="is not this source's"):
+            evals.checks.register(
+                str(tmp_path / "pricing.py"), file="Resources/x/pricing.py"
+            )
+        assert [m for m, *_ in session.sent] == ["GET"]
+
+        # Nor is this file's entry pointing somewhere else.
+        other = {"templateId": "o", "name": "pricing", "spec": json.dumps([{"type": "python", "name": "pricing", "file": "Resources/y/pricing.py"}])}  # fmt: skip
+        evals, _session = client(Reply([other]))
+        with pytest.raises(AgentServingError, match="is not this source's"):
+            evals.checks.register(
+                str(tmp_path / "pricing.py"), file="Resources/x/pricing.py"
+            )
+
+    def test_declared_in_asks_the_backend_and_reads_as_declared_does(self):
+        evals, session = client(
+            Reply(
+                [
+                    {
+                        "name": "answers_in_english",
+                        "readsExpectation": False,
+                        "needsTrace": False,
+                        "description": "Says the",
+                        "defaults": {"prefix": "the"},
+                    }
+                ]
+            )
+        )
+        declared = evals.checks.declared_in("Resources/agent_evals/checks/english.py")
+        assert session.sent == [
+            (
+                "GET",
+                "/agent-evals/checks/declared",
+                {"path": "Resources/agent_evals/checks/english.py"},
+                None,
+            )
+        ]
+        assert declared == [
+            {
+                "name": "answers_in_english",
+                "reads_expectation": False,
+                "needs_trace": False,
+                "description": "Says the",
+                "defaults": {"prefix": "the"},
+            }
+        ]
+
+    def test_checks_manifest_reads_what_a_version_froze(self):
+        frozen = {"ab12-pricing.py": {"url": "https://x/r.git", "commit": "abc"}}
+        evals, session = client(Reply(frozen))
+        assert evals.suites.checks_manifest("s1", version=2) == frozen
+        assert session.sent == [
+            ("GET", "/agent-evals/suites/s1/checks-manifest", {"version": 2}, None)
+        ]
+
+    def test_replay_grades_every_trial_and_writes_nothing(self):
+        evals, session = client(
+            Reply({"runId": "r1", "suiteId": "s1", "suiteVersion": 1, "status": "SUCCEEDED"}),
+            Reply(
+                [
+                    {
+                        "taskId": "t1",
+                        "version": 1,
+                        "inputMessages": json.dumps([{"role": "user", "content": "hi"}]),
+                        "expectations": {"agrees": "yes"},
+                        "subject": "alice",
+                        "context": json.dumps({"tier": "gold"}),
+                    }
+                ]
+            ),
+            Reply(
+                [
+                    {"trialId": "a", "runId": "r1", "taskId": "t1", "status": "PASSED", "finalOutput": "yes indeed", "inputTokens": 13},
+                    {"trialId": "b", "runId": "r1", "taskId": "t1", "status": "FAILED", "finalOutput": "no"},
+                ]
+            ),
+        )  # fmt: skip
+
+        @declare_check(needs_trace=False, reads_expectation=True)
+        def agrees(ctx):
+            return CheckResult(
+                passed=ctx.expectation in ctx.answer,
+                assertions={
+                    "subject": ctx.task.subject,
+                    "tier": ctx.task.context.get("tier"),
+                    "status": ctx.trial.status,
+                    "tokens": ctx.trial.input_tokens,
+                },
+            )
+
+        graded = evals.runs.replay("r1", agrees)
+        assert [(t.trial_id, r.passed) for t, r in graded] == [
+            ("a", True),
+            ("b", False),
+        ]
+        assert graded[0][1].assertions == {
+            "subject": "alice",
+            "tier": "gold",
+            "status": "PASSED",
+            "tokens": 13,
+        }
+        assert [m for m, *_ in session.sent] == ["GET", "GET", "GET"]
+
+
+class TestCaseIdentity:
+    def test_the_same_question_about_two_pictures_is_two_cases(self):
+        from hopsworks_agents.eval.sdk.evals import _case_key
+        from hopsworks_agents.eval.sdk.models import Task
+
+        def asked(**fields):
+            return _case_key(Task(task_id="t", **fields), ["Describe this image"])
+
+        cat = asked(attachments=[{"name": "image.png", "sha256": "aa", "size": 10}])
+        # how a file is sent is part of the case: a picture stored as a plain
+        # file reaches the agent as a file part, which is another request
+        as_file = asked(
+            attachments=[{"name": "image.png", "sha256": "aa", "mimeType": "image/png"}]
+        )
+        assert as_file != cat
+        dog = asked(attachments=[{"name": "image.png", "sha256": "bb", "size": 10}])
+        assert cat != dog
+        # stored before digests were kept: told apart by size
+        assert asked(attachments=[{"name": "a.png", "size": 1}]) != asked(
+            attachments=[{"name": "a.png", "size": 2}]
+        )
+        # the order is part of the case: "which picture is first?" about the
+        # same two pictures swapped is sent as a different request
+        both = [{"name": "a.png", "sha256": "aa"}, {"name": "b.png", "sha256": "bb"}]
+        assert asked(attachments=both) != asked(attachments=both[::-1])
+
+    def test_a_task_that_attaches_nothing_keeps_the_key_it_had(self):
+        from hopsworks_agents.eval.sdk.evals import _case_key
+        from hopsworks_agents.eval.sdk.models import Task
+
+        assert _case_key(Task(task_id="t"), ["Where is order 4182?"]) == (
+            "Where is order 4182?"
+        )

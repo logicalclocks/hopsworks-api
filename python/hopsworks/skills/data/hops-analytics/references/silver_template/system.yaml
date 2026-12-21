@@ -18,11 +18,11 @@ schedule:
   cadence: daily      # the default for a source that names none
   catchup: true       # replay the windows missed while the scheduler was down
   cadences: {}        # one job per cadence the sources use: {hourly: {cron, max_catchup_runs}, ...}
-history: latest       # latest: one row per business key | full: every version, by event_time
+history: full         # full: every version, by event_time | latest: one row per business key
 deletes: ignore       # ignore | propagate: rows deleted or soft-deleted in bronze leave silver
 schema_changes: fail  # fail: stop the run on a bronze schema change | evolve: add new columns
 late_data:
-  lookback: "0"       # also re-read this much before each window: 0, 1d, 7d
+  lookback: interval  # also re-read this much before each window: interval (one refresh of the job), 0, 1d, 7d
 quality:
   max_reject_pct: 5   # a run with more rejected rows than this fails
   alert_on_failure: true
@@ -40,6 +40,7 @@ outputs:
   tables: []          # silver feature groups: {name, version, cadence, sources, primary_key, event_time, tasks}
   rejects: []         # rejects feature groups, if validate is a task
   jobs: []            # one per cadence: {name, cadence, cron, environment, tables}
+  semantic_project: {}  # {name, id, path, build, tested, created}: dbt/ registered in the semantic layer, when it has semantic_models
   applied_spec: {}    # the spec the tables were last built from: sources, tasks,
                       # extra_tasks, engine, schedule, lifecycle; a difference is a pending change
 additions: []         # tables asked for after the build, by an Add tables change request:

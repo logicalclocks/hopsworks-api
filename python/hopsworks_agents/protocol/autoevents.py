@@ -2,7 +2,7 @@
 
 When ``tool_events`` is on and tracing is active, this bridges the framework
 instrumentation the SDK already runs (LangChain/LangGraph, LlamaIndex, OpenAI
-Agents, Claude Agent SDK) to ``tool_event`` SSE frames — so tool calls show up
+Agents, Claude Agent SDK) to AG-UI tool-call events — so tool calls show up
 in the chat panel with zero code in the agent, the same way they do in
 framework tracing.
 
@@ -135,6 +135,21 @@ def install_llm_span_detection(tracer_provider: Any) -> bool:
         return False
 
 
+# Where OpenInference and the GenAI conventions put a tool call's arguments and
+# its result.
+_ARG_KEYS = ("input.value", "tool.parameters", "gen_ai.tool.call.arguments")
+_RESULT_KEYS = ("output.value", "gen_ai.tool.call.result")
+
+
+def _attribute(span: Any, keys: tuple[str, ...]) -> Any:
+    attributes = getattr(span, "attributes", None) or {}
+    for key in keys:
+        value = attributes.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
 @public
 def install_auto_tool_events(tracer_provider: Any) -> bool:
     """Register the span processor on the given provider. Returns True when.
@@ -154,6 +169,8 @@ def install_auto_tool_events(tracer_provider: Any) -> bool:
                 return
             kind = _span_kind(span)
             if kind not in _TOOL_KINDS:
+                # Not a tool, or an instrumentation that says so only when the span
+                # closes (OpenInference's LangChain tracer): on_end decides then.
                 return
             span_id = format(span.get_span_context().span_id, "016x")
             name = _tool_name(span, kind)
@@ -164,8 +181,21 @@ def install_auto_tool_events(tracer_provider: Any) -> bool:
                 # rather than the tool's.
                 ctx._auto_suppressed.add(span_id)
                 return
+            if kind == "TOOL" and ctx._helper_calls._active:
+                # A framework stream helper is reading, and may report this call
+                # itself: held until the span closes, when the two can be paired.
+                return
+            ctx._auto_opened.add(span_id)
             try:
-                ctx._emit_sync(name, "running", None, None, span_id)
+                ctx._emit_sync(
+                    name,
+                    "running",
+                    None,
+                    None,
+                    span_id,
+                    kind="tool",
+                    args=_attribute(span, _ARG_KEYS),
+                )
             except Exception:  # noqa: BLE001 — never disturb the span
                 log.debug("auto tool-event on_start failed", exc_info=True)
 
@@ -187,13 +217,51 @@ def install_auto_tool_events(tracer_provider: Any) -> bool:
                 return
             status = getattr(getattr(span, "status", None), "status_code", None)
             failed = status is not None and getattr(status, "name", "") == "ERROR"
+            closing = {
+                "id": span_id,
+                "name": name,
+                "status": "failed" if failed else "done",
+                "message": getattr(span.status, "description", None)
+                if failed
+                else None,
+                # Instrumentations set the arguments once the call is made, after
+                # the span opened, so the close is usually the first to see them.
+                "args": _attribute(span, _ARG_KEYS),
+                "result": None if failed else _attribute(span, _RESULT_KEYS),
+            }
+            if span_id in ctx._auto_opened:
+                ctx._auto_opened.discard(span_id)
+            else:
+                # Nothing was sent when this span opened: it was held for a stream
+                # helper, or it was not yet known to be a tool.
+                if name in ctx._handler_emitted:
+                    return
+                if kind == "TOOL" and ctx._helper_calls._closed(closing):
+                    # The helper's to report, or reported when it stops reading.
+                    return
+                # Nobody's but this span's: its start was never sent, so send it now.
+                try:
+                    ctx._emit_sync(
+                        name,
+                        "running",
+                        None,
+                        None,
+                        span_id,
+                        kind="tool",
+                        args=closing["args"],
+                    )
+                except Exception:  # noqa: BLE001
+                    log.debug("auto tool-event late start failed", exc_info=True)
             try:
                 ctx._emit_sync(
                     name,
-                    "failed" if failed else "done",
-                    None,
+                    closing["status"],
+                    closing["message"],
                     None,
                     span_id,
+                    kind="tool",
+                    args=closing["args"],
+                    result=closing["result"],
                 )
             except Exception:  # noqa: BLE001
                 log.debug("auto tool-event on_end failed", exc_info=True)

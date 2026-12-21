@@ -30,14 +30,19 @@ from hopsworks.cli import output, session, versions
 _SEVERITY = ["warning", "critical", "info"]
 _SERVICES = ["Featurestore", "Jobs"]
 _JOB_STATUS = ["finished", "failed", "killed", "long_running"]
+_FV_STATUS = [
+    "feature_monitor_shift_undetected",
+    "feature_monitor_shift_detected",
+    "monitoring_shift_undetected",
+    "monitoring_shift_detected",
+    "monitoring_empty_detection_window",
+]
 _FG_STATUS = [
     "feature_validation_success",
     "feature_validation_warning",
     "feature_validation_failure",
-    "feature_monitor_shift_undetected",
-    "feature_monitor_shift_detected",
+    *_FV_STATUS,
 ]
-_FV_STATUS = ["feature_monitor_shift_undetected", "feature_monitor_shift_detected"]
 # Union of the per-service project alert statuses; the SDK enforces the
 # service↔status pairing, so we accept any and let it validate.
 _PROJECT_STATUS = [
@@ -45,11 +50,7 @@ _PROJECT_STATUS = [
     "job_failed",
     "job_killed",
     "job_long_running",
-    "feature_validation_success",
-    "feature_validation_warning",
-    "feature_validation_failure",
-    "feature_monitor_shift_undetected",
-    "feature_monitor_shift_detected",
+    *_FG_STATUS,
 ]
 
 
@@ -83,6 +84,17 @@ def _render_alerts(alerts: list[Any]) -> None:
         [d.get(k, "") if d.get(k) is not None else "" for k in ordered] for d in dicts
     ]
     output.print_table([k.upper() for k in ordered], rows)
+
+
+def _render_alert(alert: Any) -> None:
+    """Print one alert object as a field table (or JSON in ``--json`` mode)."""
+    if output.JSON_MODE:
+        output.print_json(alert.to_dict())
+        return
+    rows = [
+        [k.upper(), v if v is not None else "-"] for k, v in alert.to_dict().items()
+    ]
+    output.print_table(["FIELD", "VALUE"], rows)
 
 
 @click.group("alert")
@@ -126,13 +138,7 @@ def alert_get(ctx: click.Context, alert_id: int) -> None:
         raise click.ClickException(f"Could not get alert {alert_id}: {exc}") from exc
     if alert is None:
         raise click.ClickException(f"Alert {alert_id} not found.")
-    if output.JSON_MODE:
-        output.print_json(alert.to_dict())
-        return
-    rows = [
-        [k.upper(), v if v is not None else "-"] for k, v in alert.to_dict().items()
-    ]
-    output.print_table(["FIELD", "VALUE"], rows)
+    _render_alert(alert)
 
 
 @alert_group.command("create")
@@ -195,6 +201,13 @@ def alert_delete(ctx: click.Context, alert_id: int, yes: bool) -> None:
         yes: Skip confirmation when True.
     """
     aa = _alerts_api(ctx)
+    # The backend answers the delete of an unknown id as a success.
+    try:
+        alert = aa.get_alert(alert_id)
+    except Exception as exc:  # noqa: BLE001
+        raise click.ClickException(f"Could not get alert {alert_id}: {exc}") from exc
+    if alert is None:
+        raise click.ClickException(f"Alert {alert_id} not found.")
     if not yes and not output.JSON_MODE:
         click.confirm(f"Delete alert {alert_id}?", abort=True)
     try:
@@ -506,7 +519,7 @@ def job_alert_get(ctx: click.Context, job_name: str, alert_id: int) -> None:
         raise click.ClickException(f"Could not get alert {alert_id}: {exc}") from exc
     if alert is None:
         raise click.ClickException(f"Alert {alert_id} not found for job '{job_name}'.")
-    _render_alerts([alert])
+    _render_alert(alert)
 
 
 @job_group.command("create")

@@ -47,6 +47,9 @@ _FAILED_STATES = frozenset(
     }
 )
 
+# Every state an app's execution ends in (JobState.isFinalState()), and the app's own STOPPED.
+_FINAL_STATES = _FAILED_STATES | {"FINISHED", "COMPLETED", "SUCCEEDED", "STOPPED"}
+
 
 @public("hopsworks.app.App")
 class App:
@@ -94,6 +97,10 @@ class App:
         idle_scale_to_zero=None,
         idle_cooldown_seconds=None,
         cold_start_timeout_seconds=None,
+        agent_deployment_id=None,
+        agent_chat_app=None,
+        llm: dict[str, str] | None = None,
+        sign_identity=None,
         **kwargs,
     ):
         self._job_id = job_id
@@ -137,6 +144,13 @@ class App:
         self._idle_scale_to_zero = bool(idle_scale_to_zero)
         self._idle_cooldown_seconds = idle_cooldown_seconds
         self._cold_start_timeout_seconds = cold_start_timeout_seconds
+        self._agent_deployment_id = agent_deployment_id
+        self._agent_chat_app = bool(agent_chat_app)
+        self._llm = llm
+        # Envoy traffic monitoring, {"enabled": ..., "routes": [{"path": ..., "match_type": ...}]}; None from older servers.
+        # The backend's field arrives through kwargs, which keeps the constructor's signature unchanged.
+        self._monitoring_config = kwargs.get("monitoring_config")
+        self._sign_identity = bool(sign_identity)
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
         self._env_vars: dict[str, str] | None = None
@@ -196,14 +210,7 @@ class App:
             ```
         """
         if (self._serving or self._state == "IDLE") and self._app_url:
-            _client = client._get_instance()
-            base_url = _client._base_url.rstrip("/")
-            app_url = self._app_url.lstrip("/")
-            if app_url.startswith(("http://", "https://")):
-                return app_url
-            if app_url.startswith("hopsworks-api/"):
-                return base_url + "/" + app_url
-            return base_url + "/hopsworks-api/" + app_url
+            return util._get_app_proxy_url(self._app_url)
         return None
 
     @public
@@ -443,6 +450,33 @@ class App:
 
     @public
     @property
+    def agent_deployment_id(self) -> int | None:
+        """The id of the agent deployment the app reaches, if it was created with `agent=` or is an agent's chat app; None otherwise."""
+        return self._agent_deployment_id
+
+    @public
+    @property
+    def llm(self) -> dict[str, str] | None:
+        """The model of the project's LLM gateway that code in the app gets by default, as `{"source": ..., "id": ...}`; `None` when the app follows the project default model."""
+        return self._llm
+
+    @public
+    @property
+    def agent_chat_app(self) -> bool:
+        """Whether the app is an agent's own chat app (`Agent.create_chat_app()`), as opposed to an app of your own that reaches an agent."""
+        return self._agent_chat_app
+
+    @public
+    @property
+    def sign_identity(self) -> bool:
+        """Whether the proxy signs the name of the project member behind each request it forwards to the app (`AppApi.create_app(sign_identity=True)`).
+
+        An app that reaches an agent is signed whatever this says.
+        """
+        return self._sign_identity
+
+    @public
+    @property
     def public_url(self) -> str | None:
         """Public share URL.
 
@@ -457,9 +491,9 @@ class App:
         _client = client._get_instance()
         project = urllib.parse.quote(_client._project_name, safe="")
         name = urllib.parse.quote(self._name, safe="")
-        return (
-            _client._base_url.rstrip("/")
-            + "/hopsworks-api/pythonapp/"
+        # On the public host, as `app_url` is: this is the link given to people outside Hopsworks.
+        return util._get_app_proxy_url(
+            "pythonapp/"
             + project
             + "/"
             + name
@@ -497,35 +531,48 @@ class App:
 
     @public
     @usage._method_logger
-    def create_table(self, name: str, definition: str) -> str:
-        """Create a table of the app in the project's online database, stored on disk in RonDB.
+    def create_table(self, name: str, definition: str, in_memory: bool = False) -> str:
+        """Create a table of the app in the project's online database, stored on disk in RonDB or, with `in_memory`, in memory.
 
         The app's database user cannot create or alter tables, so Hopsworks runs the `CREATE TABLE`, registering the table first.
-        Hopsworks sets the engine, tablespace and `STORAGE DISK`; RonDB keeps primary-key and other indexed columns in memory.
+        Hopsworks sets the engine and the storage of the table, and `in_memory` is the only way to choose between the two storages.
+        An on-disk table keeps its primary-key and other indexed columns in memory and its other columns in the RonDB tablespace, of which it holds a whole extent (16 MiB in a default installation) for every partition that has a row, so it fits a table that grows.
+        An in-memory table keeps every column in RonDB memory, which all projects share and the project's RonDB quota bounds, so it fits a small operational table.
         Creating a table that exists does nothing, so it is safe on every start.
+        Such a table keeps the storage it was created with, whatever `in_memory` says.
 
         ```python
         notes = app.create_table("notes", "id BIGINT AUTO_INCREMENT PRIMARY KEY, note TEXT")
+        settings = app.create_table(
+            "settings", "name VARCHAR(100) PRIMARY KEY, value TEXT", in_memory=True
+        )
         ```
+
+        Note: Hopsworks versions without in-memory app tables
+            A Hopsworks version before 5.3 ignores `in_memory` and creates the table on disk.
+            Read where a table is stored from `in_memory` of [`get_table`][hopsworks_common.app.App.get_table], which such a version leaves out.
 
         Parameters:
             name: The table name, with or without the app's `table_prefix`; the prefix is added when missing.
             definition: The columns and indexes, as written inside the parentheses of `CREATE TABLE`.
+            in_memory: Whether to keep every column of the table in RonDB memory instead of the non-indexed ones on disk.
 
         Returns:
             The full table name to use in SQL.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the name is refused as by [`register_table`][hopsworks_common.app.App.register_table], if the definition sets an engine, tablespace or storage, or if the database refuses the definition.
+            hopsworks.client.exceptions.RestAPIError: If the name is refused as by [`register_table`][hopsworks_common.app.App.register_table], if the definition sets an engine, tablespace or storage, if the database refuses the definition, or if an on-disk table is asked for and RonDB has no tablespace.
         """
         table_name = self._full_table_name(name)
-        created = self._app_api._register_table(self._name, table_name, definition)
+        created = self._app_api._register_table(
+            self._name, table_name, definition, in_memory=in_memory
+        )
         return created["name"]
 
     @public
     @usage._method_logger
     def alter_table(self, name: str, alteration: str) -> None:
-        """Change a table of the app, for example to add a column; the table stays on disk.
+        """Change a table of the app, for example to add a column; the table keeps its storage, on disk or in memory.
 
         ```python
         app.alter_table("notes", "ADD COLUMN score DOUBLE")
@@ -546,9 +593,14 @@ class App:
         """List the tables the app registered.
 
         Returns:
-            One dict per table with `name`, `registered`, `created` (False until the app runs its `CREATE TABLE`) and `rows` (an estimate).
+            One dict per table with `name`, `registered`, `created` (False until the table is created), `rows` (an estimate) and, for a created table, where it is stored: `on_disk` is True for a table with its non-indexed columns on disk, `in_memory` for one with every column in RonDB memory.
+            `onDisk` repeats `on_disk` under the name earlier versions of this method returned it.
         """
-        return self._app_api._get_tables(self._name)
+        tables = humps.decamelize(self._app_api._get_tables(self._name))
+        for table in tables:
+            if "on_disk" in table:
+                table["onDisk"] = table["on_disk"]
+        return tables
 
     @public
     @usage._method_logger
@@ -559,7 +611,7 @@ class App:
             name: The full table name.
 
         Returns:
-            The table dict of `get_tables` plus `columns`, each with `name`, `type`, `nullable`, `primary` and `default_value`.
+            The table dict of `get_tables` plus `columns`, each with `name`, `type`, `nullable`, `primary`, `default_value` and `on_disk`, which is False for the indexed columns of an on-disk table and for every column of an in-memory one.
         """
         return humps.decamelize(self._app_api._get_table(self._name, name))
 
@@ -639,30 +691,73 @@ class App:
         """Delete the app entirely.
 
         This stops the app if running and removes the job configuration.
+        Another app created under the same name since this one was read is kept, and the delete fails as not found.
         """
         _logger.info("Deleting app: %s", self._name)
-        self._app_api._delete(self._name)
+        self._app_api._delete(self._name, self._job_id)
 
     @public
     @usage._method_logger
     def get_logs(self) -> dict[str, str]:
-        """Get stdout and stderr logs for the latest app execution.
+        """Get the logs of the latest app execution.
+
+        While the app is running, this reads the log of its pod, as the live log view of the Hopsworks UI does: the last 1000 lines, with stdout and stderr interleaved as the container wrote them, returned under `stdout`.
+        Once the app has stopped, it returns the stdout and stderr files archived for the execution.
+        The app is read again from Hopsworks first, so the logs are those of its latest execution in its current state, whenever this object was fetched.
+
+        Example:
+            ```python
+            app = project.get_app_api().get_app("my_dashboard")
+            app.redeploy()
+            print(app.get_logs()["stdout"])
+            ```
 
         Returns:
-            Dictionary with ``stdout`` and ``stderr`` log content.
+            Dictionary with `stdout` and `stderr` log content.
+            Both are empty while the app has no pod yet, as when it is starting or scaled to zero.
 
         Raises:
-            hopsworks.client.exceptions.JobExecutionException: If the app has no execution.
+            hopsworks.client.exceptions.JobExecutionException: If the app no longer exists or has no execution, or it is running and the log of its pod cannot be read.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when retrieving logs.
         """
-        if not self._execution_id:
+        # Whatever this object last saw: the app may have been started, stopped or restarted since.
+        # One reading of it serves the whole call, also when another call refreshes this object meanwhile.
+        current = self._read_again()
+        self._update_from(current)
+        state, execution_id = current._state, current._execution_id
+        if not execution_id:
             raise JobExecutionException(
                 f"Cannot get logs for app {self._name!r}: no execution is available."
             )
+        if state in _FINAL_STATES:
+            # Not the pod: it outlives the execution while it terminates, and holds one stream.
+            return self._get_archived_logs(execution_id)
 
-        stdout = self._app_api._get_log(self._name, self._execution_id, "out") or {}
-        stderr = self._app_api._get_log(self._name, self._execution_id, "err") or {}
+        pod_log = self._app_api._get_pod_log(self._name, execution_id)
+        if pod_log.available:
+            return {"stdout": pod_log.log or "", "stderr": ""}
+        if pod_log.status == "WAITING_FOR_POD":
+            _logger.info(
+                "No logs to read for app %s yet: %s",
+                self._name,
+                pod_log.message or "waiting for its pod to start.",
+            )
+            return {"stdout": "", "stderr": ""}
 
+        # The pod cannot be read: the execution may have ended since its state was read.
+        current = self._read_again()
+        self._update_from(current)
+        if current._state in _FINAL_STATES and current._execution_id:
+            return self._get_archived_logs(current._execution_id)
+        raise JobExecutionException(
+            f"Cannot read the logs of running app {self._name!r} from its pod: "
+            f"{pod_log.message or pod_log.status}"
+        )
+
+    def _get_archived_logs(self, execution_id: int) -> dict[str, str]:
+        """The stdout and stderr files archived for one execution of the app, which exist once it has stopped."""
+        stdout = self._app_api._get_log(self._name, execution_id, "out") or {}
+        stderr = self._app_api._get_log(self._name, execution_id, "err") or {}
         return {
             "stdout": stdout.get("log") or "",
             "stderr": stderr.get("log") or "",
@@ -682,7 +777,19 @@ class App:
 
     def _refresh(self) -> App:
         """Re-fetch app state from the backend."""
+        return self._update_from(self._read_again())
+
+    def _read_again(self) -> App:
+        """The app as the backend has it now, read into a new object."""
         updated = self._app_api.get_app(self._name)
+        if updated is None:
+            raise JobExecutionException(
+                f"App {self._name!r} does not exist anymore; it was deleted."
+            )
+        return updated
+
+    def _update_from(self, updated: App) -> App:
+        """Take the state of `updated`, another reading of this app."""
         self._state = updated._state
         self._final_status = updated._final_status
         self._serving = updated._serving
@@ -718,6 +825,10 @@ class App:
         self._idle_scale_to_zero = updated._idle_scale_to_zero
         self._idle_cooldown_seconds = updated._idle_cooldown_seconds
         self._cold_start_timeout_seconds = updated._cold_start_timeout_seconds
+        self._llm = updated._llm
+        self._agent_deployment_id = updated._agent_deployment_id
+        self._agent_chat_app = updated._agent_chat_app
+        self._sign_identity = updated._sign_identity
         return self
 
     def _wait_for_serving(self) -> App:

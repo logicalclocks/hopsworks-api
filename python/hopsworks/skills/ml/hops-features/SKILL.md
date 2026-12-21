@@ -24,7 +24,7 @@ A feature pipeline reads from data sources, applies model-independent transforma
 
 ## Ask the user
 
-Use AskUserQuestion (step 3) about every aspect of the plan until you reach a shared understanding. Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. Confirm the proposed deep modules and which modules they want tests for (step 4).
+Use AskUserQuestion (`ask_user` in GitHub Copilot) (step 3) about every aspect of the plan until you reach a shared understanding. Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. Confirm the proposed deep modules and which modules they want tests for (step 4).
 
 ## Steps
 
@@ -32,7 +32,7 @@ Use AskUserQuestion (step 3) about every aspect of the plan until you reach a sh
 
 2. Understand any existing source code in the repo and the available data sources and feature groups.
 
-3. AskUserQuestion about every aspect of this plan until you reach a shared understanding. Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. 
+3. AskUserQuestion (`ask_user` in GitHub Copilot) about every aspect of this plan until you reach a shared understanding. Walk down each branch of the design tree, resolving dependencies between decisions one-by-one. 
 
 4. Sketch out the data sources, frameworks that will be used, and transformations that will be performed to build or modify to complete the implementation. Actively look for opportunities to extract deep modules that can be tested in isolation. A deep module (as opposed to a shallow module) is one which encapsulates a lot of functionality in a simple, testable interface which rarely changes. Check with the user that these modules match their expectations. Check with the user which modules they want tests written for.
 

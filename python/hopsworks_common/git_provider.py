@@ -40,6 +40,8 @@ class GitProvider:
         **kwargs,
     ):
         self._username = username
+        # Kept to tell whether a credential held elsewhere is this one; never shown.
+        self._token = token
         self._git_provider = git_provider
         self._host = host
         self._git_provider_api = git_provider_api.GitProviderApi()

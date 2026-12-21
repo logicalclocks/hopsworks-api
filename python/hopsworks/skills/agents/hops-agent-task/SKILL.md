@@ -34,7 +34,7 @@ hops job logs <name> --stdout --tail 200    # the last execution's result (stdou
 
 ## Ask the user (only when state is ambiguous)
 - **The deliverable.** A report in `result.md`, rows written to a feature group, a Slack post? The prompt has to say where the result goes.
-- **Provider and model.** `claude` (default; model from the cluster's `agent_default_model`), `codex` (`gpt-*` models) or `copilot` (copilot's own ids such as `claude-sonnet-4.5`, or `auto`). Leave `model` empty for codex and copilot to take their own default.
+- **Provider and model.** `claude` (default; model from the cluster's `agent_default_model`), `codex` (`gpt-*` models) or `copilot` (copilot's own ids, or `auto`). Leave `model` empty for codex and copilot to take their own default.
 - **Permissions.** Start narrow: `READ_ONLY` for reporting, `OPERATOR` when it must run `hops`/`python` and write under `/hopsfs`. Custom lists only when a preset does not fit.
 - **Once or scheduled**, and the cron.
 - **Context.** Which feature groups, feature views, models, deployments or jobs it should know about (`refs`).
@@ -50,8 +50,9 @@ lists them), and every stored key is injected regardless of provider. Copilot
 takes an OAuth token or a **fine-grained** personal access token and refuses a
 classic `ghp_` PAT outright. A copilot task with no `GITHUB` key falls back to the token
 of the user's github.com git provider (`project.get_git_api().set_provider("GitHub",
-user, token, host="github.com")`), so a PAT stored for git also signs copilot in, unless it is a classic
-`ghp_` token, which is skipped so it cannot shadow a terminal login. A login made in the terminal (`claude`, `codex`, or
+user, token, host="github.com")`) only when the task has `gitCredentials: true` and
+the run is one its grant owner starts without arguments; then a PAT stored for git also signs copilot in, unless it is a classic
+`ghp_` token, which is skipped so it cannot shadow a terminal login. Any other copilot run needs a `GITHUB` key or a terminal login. A login made in the terminal (`claude`, `codex`, or
 `copilot` then `/login`) is reused by the pod too, so a user who has signed in
 there needs no stored key. A per-job
 `envVars: ["ANTHROPIC_API_KEY=..."]` overrides the account value (env precedence:
@@ -109,16 +110,17 @@ The UI form (**Agents → Agent Tasks → Create Agent Task**) has the same fiel
 |---|---|
 | `appName`, `prompt` | required; the prompt is the whole task specification |
 | `provider` | `claude` (default), `codex` or `copilot` |
-| `model` | `claude-*` for claude, `gpt-*` for codex, copilot's own ids (`claude-sonnet-4.5`, `auto`); the `agent_default_model` default applies to claude only |
+| `model` | `claude-*` for claude, `gpt-*` for codex, copilot's own ids or `auto`; the `agent_default_model` default applies to claude only |
 | `maxTurns` | claude only; default from `agent_default_max_turns` (50) |
 | `maxBudgetUsd` | claude only; max 100; the agent stops when spent |
 | `permissionPreset` / `permissions` | a preset name, or a custom list of `Bash(...)`, `Read(...)`, `Write(...)` patterns; a custom list overrides the preset |
 | `refs` | `[{"type": feature_group\|feature_view\|model\|deployment\|job, "name", "version"}]`; version required for FG/FV/model. Each becomes a JSON file under `/context/` (e.g. `/context/fg_transactions_v1.json`) and is listed in the agent's instructions |
 | `skillsRef` | project-relative `.md` (e.g. `Resources/agent-skills.md`) appended to the agent's instructions |
 | `hooks` | claude only: `[{"event": PreToolUse\|PostToolUse\|Stop, "matcher": "Bash(hops *)", "command": "..."}]` |
-| `cliArgs` | codex and copilot: extra flags appended after the provider's defaults (codex: `--search --model gpt-5`; copilot: `--deny-tool=shell(rm:*)`, and a copilot `--deny-tool` beats every allow) |
+| `cliArgs` | codex and copilot: extra flags appended after the provider's defaults (codex: `-c web_search=live --model gpt-6.2-sol`; copilot: `--deny-tool=shell(rm:*)`, and a copilot `--deny-tool` beats every allow) |
 | `environmentName` | `agent-job` (default) or a clone of it; anything else is rejected with 400 |
 | `envVars` | `["KEY=VALUE", ...]`; names with the `HOPS_`, `HOPSWORKS_`, `HOPSFS_`, `AGENT_` prefixes are reserved (400) |
+| `gitCredentials` | `true` gives the agent your saved git provider credentials (Account Settings > Git providers), as a terminal has them, so it can clone and push over HTTPS. Off by default. The grant is yours: only runs you start without arguments get them (scheduled runs of a job you created too). Another member's runs, runs an Airflow DAG starts and runs with arguments get none; it turns off when another member or a DAG saves the job, and a copy starts without it. A run gets none after the job's environment is rebuilt or its `skillsRef` file changes, until you save the job again. Only you can create or change the job's schedule (403 for anyone else). A granted run gets only your own account environment variables, not other members' project ones. A copilot job uses the saved GitHub token as its login only in runs that get these credentials. To limit what the agent reaches, save a narrower token in Git providers; keep tokens out of `envVars` and account environment variables, which project members can read |
 | `resourceConfig` | `{"cores", "memory" (MB), "gpus"}` |
 | `outputPath` | overrides the result directory (default `Resources/jobs/<job>/<execution id>`) |
 
@@ -144,7 +146,8 @@ write the list in the claude form whatever the provider.
 hops job run <name>                                   # the configured prompt
 hops job run <name> --args "Only check the transactions feature group today"   # prompt override for this run only
 hops job schedule <name> "0 0 6 * * ?"                # 6-field Quartz cron (@daily also accepted)
-hops job schedule-info <name> / hops job unschedule <name>
+hops job schedule-info <name>                        # check the schedule
+hops job unschedule <name>                           # remove the schedule
 hops job stop <name>                                  # stop the running execution
 hops job logs <name> --stdout --tail 200
 hops job delete <name> --yes

@@ -9,8 +9,8 @@ Already known, no need to look again before the first question:
 - ML systems here (`system.yaml` alone: this directory is the system): !`ls -d system.yaml */system.yaml 2>/dev/null | head -5 || true`
 - Repository: !`git remote get-url origin 2>/dev/null || echo "not a git repository with an origin"`
 - GitHub CLI: !`gh auth status 2>&1 | grep -m1 -E "Logged in|not logged" || echo "gh is not installed"`
-- GitHub token from Hopsworks Account Settings: !`grep -q "@github.com" ~/.git-credentials 2>/dev/null && echo "present in ~/.git-credentials" || echo "none"`
-- GitHub SSH key: !`timeout 10 ssh -o BatchMode=yes -T git@github.com 2>&1 | grep -oE "Hi [A-Za-z0-9-]+" || echo "none GitHub accepts"`
+- GitHub token from Hopsworks Account Settings: !`held=$(hops factory github-token 2>&1 >/dev/null) && echo "present for ${GH_HOST:-github.com}; git pushes with it" || echo "${held:-none}"`
+- GitHub SSH key: !`timeout 10 ssh -o BatchMode=yes -T "git@${GH_HOST:-github.com}" 2>&1 | grep -oE "Hi [A-Za-z0-9-]+" || echo "none GitHub accepts"`
 - UTC now: !`date -u +%FT%H:%MZ`
 - Feature groups: !`hops fg list 2>&1 | head -40`
 - Data sources: !`hops datasource list 2>&1 | head -20`
@@ -20,7 +20,7 @@ Already known, no need to look again before the first question:
 | First word | Do |
 | --- | --- |
 | the slug of a system above | work on that system only, and dispatch the rest of the arguments by this table (`hops factory run` starts the build this way); text after the slug that is no phase or command here is the user's instruction for the build, such as the Factory's confirmation that it may create the system's new GitHub repository |
-| none | with a `system.yaml` above: resume it (with several, ask which), starting with `reqs` while `requirements.status` is `pending`; without one: reply that the Factory (describe it, or **From Template > ML System**), `hops factory run ml-batch|ml-realtime|ml-streaming|ml-agent` in a shell, or `/hops-ml` here records one first, and stop |
+| none | with a `system.yaml` above: resume it (with several, ask which), starting with `reqs` while `requirements.status` is `pending`; without one: reply that the Factory (describe it, or **From Template > AI System**), `hops factory run ml-batch|ml-realtime|ml-streaming|ml-agent` in a shell, or `/hops-ml` here records one first, and stop |
 | `reqs`, `data`, `features`, `train`, `infer`, `app` (and the old `f`, `t`, `i`) | that phase, then every later phase that is not met (below) |
 | `verify` | `verify`; `verify integration` or `verify benchmark` also runs those |
 | `release` | release the system as **Releases** in `hops-reqs/references/repo.md` says: the pending release once its pull request has merged, else the next version after asking its kind |
@@ -44,7 +44,7 @@ a question you are about to ask depends on.
 
 ## Rules
 
-- **Change requests.** The Factory and `hops factory run <factory> <slug> --change <id>` record a change to the system as a `changes` entry with `status: pending`, holding its `label`, `answers` and `instructions`. Before anything else, carry out each pending one, oldest first: follow its `instructions` with its `answers`, then set its `status: done` and `finished` (UTC), or `status: failed` with a `reason` you also report, and commit `[<slug>] <label>`. Delete a job or a feature group only with `hops factory system delete-assets <slug> --job <name> --table <name>:<version>`, before removing it from `system.yaml`: it refuses what the system reads, what another system names, and anything neither in this `system.yaml` nor carrying the slug.
+- **Change requests.** The Factory and `hops factory run <factory> <slug> --change <id>` record a change to the system as a `changes` entry with `status: pending`, holding its `label`, `answers` and `instructions`. Before anything else, carry out each pending one, oldest first: follow its `instructions` with its `answers`, then set its `status: done` and `finished` (UTC), or `status: failed` with a `reason` you also report, and commit `[<slug>] <label>`. Delete a job or a feature group only with `hops factory system delete-assets <slug> --job <name> --table <name>:<version>`, before removing it from `system.yaml`: it refuses what the system reads, what another system names, a version of a table this `system.yaml` records that it does not list, and anything neither in this `system.yaml` nor carrying the slug.
 - **A cloned factory's additions.** `system.yaml`'s `factory` block names the factory that created the system. When it has `instructions`, a project factory cloned from a built-in one added them: follow them as well as this command, and treat `requirements.extra` as further requirements the user gave.
 - **Ask, never guess, never stall.** When something the work depends on is unclear, ask with
   `AskUserQuestion`: one call, up to four questions, two to four concrete options each with the
@@ -58,8 +58,25 @@ a question you are about to ask depends on.
   when a job is submitted, on every poll of a running job (elapsed against the budget), when a run
   or attempt completes (its row), and when a phase ends (what it did, the new remaining estimate).
   Nothing else. Update `system.progress` at each of these events.
-- **Nothing runs on the laptop.** Pipelines, tests and benchmarks run as Hopsworks jobs or
-  deployments, apps as Hopsworks apps. Unit tests are the exception.
+- **Start slow work first and go on.** What takes minutes and needs nothing you are about to write (an environment cloned and installed, a backfill, a model download) starts as soon as its inputs exist, and the build goes on with what does not need it.
+  A job is submitted with `--run` and no `--wait`, and `hops job history <job>` is its state.
+  Any other command runs in the background: as a shell call your harness runs in the background and reports the exit of, where it has one, or with `nohup sh -c '<command>; echo $? > <log>.exit' > <log> 2>&1 &` and its exit file.
+  A background `hops` command gets its own certificate folder (`export HOPSWORKS_CERT_FOLDER=$(mktemp -d)` before it): every `hops` login rewrites the client's certificate files, so two at once in the same folder can read a half-written one.
+- **Wait on an exit, never on a process search.** `pgrep -f`, `pkill -f` and `ps | grep` find the shell that runs them, whose command line holds the pattern, so a loop on one never ends.
+  The harness's report, the exit file (`0` is success) or the job's state says that background work is done.
+  To wait for a job with nothing else to do, follow the execution the run command printed (`execution #<id>`), since the history's first row is another run's once the job is started again: `timeout 540 sh -c 'until hops job history "$0" | awk -v id="$1" "\$1 == id" | grep -qE "FINISHED|FAIL|KILLED"; do sleep 10; done' <job> <id>`, then `hops job history <job>` for its state.
+  Wait only when nothing else is left to do, on one of those three, and never end a turn on a wait that cannot report back.
+- **The system runs as jobs; one-off programs run where they finish first.** Every program the
+  system runs again (the data, feature, training and inference pipelines, the benchmark of a
+  realtime deployment, the app) is a Hopsworks job, deployment or app, and runs as one at least
+  once during the build. A program run once for a decision or a check (EDA, a research run,
+  integration tests, a shake-out of a pipeline into a test group) runs in the Terminal when it
+  fits: no GPU, the data it holds under a third of the Terminal's memory, and
+  `hops env libraries <env> --diff` empty for the libraries it imports, `<env>` being the job's
+  environment. The Terminal's limits are its cgroup's (`cat /sys/fs/cgroup/memory.max
+  /sys/fs/cgroup/cpu.max`); `free` and `nproc` show the node's. Install a missing test tool such
+  as pytest with `uv pip install`, never a library the pipelines import, and run it with `TZ=UTC`
+  as jobs run (the Terminal's own zone is the user's). Otherwise it runs as a job.
 - **Lint before a phase is validated.** Before a phase's tests run, and before it is recorded
   `met`, run in the system directory `ruff format .` then `ruff check --fix .` (with
   `uv tool run ruff@0.15.6` when `ruff` is not installed; the rules are in `pyproject.toml`), fix by hand
@@ -116,7 +133,12 @@ a question you are about to ask depends on.
   every other line.
 - **Every asset you create names `<slug>` in its description** (feature groups, feature views,
   models, deployments, jobs, apps): `hops factory system delete --assets` deletes an asset whose
-  name does not carry the slug only when its description names the system.
+  name does not carry the slug only when its description names the system. A job gets it as it is
+  deployed, `hops job deploy ... --description '<slug>: <what it does>'`, with no second call.
+- **Record every feature group you create where the delete looks**: as `{feature_group: <name>, version: <n>}`
+  under `data.<source>.writes` or a `features.pipelines` entry's `writes`, as **hops-reqs** `system-yaml.md`
+  shows, a stream feature group a job writes included. `hops factory system delete --assets` finds the system's
+  feature groups there and nowhere else: one recorded in another shape, such as a list of names, is left behind.
 - **Run onwards.** `/hops-build <phase>` runs that phase and then every later phase that is not
   `met` or that the rerun invalidated (a new model invalidates `inference` onwards; a new feature
   pipeline invalidates `training` onwards; see the transition table), through `verify`, without
@@ -157,7 +179,12 @@ versions. End the apply with one commit of `system.yaml` and the code,
 as `<name>: v<old> -> v<new>`, pushed. To go back, `git revert --no-edit <that commit>` restores
 the previous `system.yaml` and code; then apply it like any edit, which re-points the jobs,
 schedules, deployment and app at the previous versions without rebuilding them, and commits that
-as its own apply. Delete removes every version a system made, the superseded ones included.
+as its own apply. In the same commit, record each superseded feature view and model in
+`system.yaml` under `training.history`, one entry per apply as
+`{feature_view: <name> v<old>, model: <name> v<old>}`, leaving out the one the apply did not
+replace: a delete removes every version of the
+feature groups a system writes, and of its feature views and models the versions `system.yaml`
+records, these included.
 An apply ends like any build, with `verify` and a release: `minor` for a changed specification,
 `patch` for a revert to a released version's specification (repo.md, **Releases**). The first
 change after a release sets `system.version` to that next version in the same commit.
@@ -175,7 +202,8 @@ of the `gh` login, a GitHub token from Hopsworks Account Settings (as `GH_TOKEN`
 key GitHub accepts. With only the SSH key there is no GitHub API: the user picks between adding
 a login or token and pushing to an existing repository they name (push-only: no pull request, a
 compare link instead); stop and say how to fix it only when none works. For `new`, create the
-repository with `gh repo create` (owner from `gh api user`, name `hops-<slug>`, or
+repository with `gh repo create` (owner from `gh api user`, which must be the account in
+`system.repo.account` when one is recorded: **The account the Factory showed** in that file; name `hops-<slug>`, or
 `hops-<slug>-<project>` when the owner already has a repository of that name, private) and record
 its URL; cut `hops/<slug>` from the default branch, or `hops/<slug>-<project>` when `hops/<slug>`
 holds another project's build, and record `system.repo`. An example in a repository of its own
@@ -233,6 +261,26 @@ writing any. A path is read where it is (the examples' reference code is under
 cloned or downloaded into a scratch directory outside the system's repository. Take what fits the
 requirements, adapt the names, and record in `decisions` what came from it and what was changed.
 
+Every agent a build writes, whatever the system, is an `AgentApp` on the Hopsworks agent SDK
+(**hops-agent-deployment**) with every tier of the SDK's memory: working memory (the conversation
+in the messages), short-term memory (the rolling summary in the system prompt, with a summarizer
+named in the deployment's memory policy, the agent's own LLM unless the requirements name
+another), and long-term memory, semantic and episodic (`memory_tools(<framework>)` in the model's
+tool list, long-term memory and search on in the policy). Deploy it with
+`deploy_agent(..., memory=DeploymentMemoryConfig(summarize=..., long_term=True, search=True))`,
+since `hops agent create` cannot name a summarizer; `rag_agent/deploy_agent.py` is the script to
+copy. The summarizer is the project's LLM gateway (`summarize={"provider": "gateway"}`, as `summarizer` and
+`memory_policy` in `rag_agent/deploy_agent.py` set it), which names no address, model or key since the pod is
+given all three, and search names an embedding model registered in the project
+(`search={"model": ...}`), since a pod downloads none. The handler returns the agent's final answer
+in its `AgentResponse`, not only the streamed text, which includes what a model says before it
+calls a tool. Check the tiers on the running agent's manifest (`capabilities.custom.hopsworks.memory`) and
+record them in `inference.agent.memory`. A tier is left out only when the requirements say so, and
+that is recorded in `decisions`. Long-term memory keeps what users say, so the interview confirms
+what personal data the agent may keep and for how long, and records it in `decisions`; the agent's
+system prompt says what must never be stored, and the model is not given the `forget` tool when
+text it reads (documents, events, web pages) could drive it.
+
 For a new connector the interview recorded as `connected`, the data phase mounts or ingests it. A
 RAG agent system (`system_type: agent`, `task: rag`, the help desk example) is built by
 `hops-reqs/references/rag-agent.md`, which says what every phase below builds for it, from the
@@ -256,7 +304,12 @@ pretrained detector, and the model is embedded in the app, so `infer` measures t
 latency instead of deploying. Hops Run with Kumo
 Tabular (the `run-example`) is built by `hops-reqs/references/kumo-run.md` from `kumo_run/`: `data`
 and `features` are `skipped`, `train` registers NVIDIA's pretrained in-context classifier, and
-`infer` deploys it and measures the game's decisions. Any other task outside classification, regression and forecasting,
+`infer` deploys it and measures the game's decisions. Gardening machine leasing (the
+`leasing-example`) is built by `hops-reqs/references/leasing.md` from `leasing/`: its `data` runs
+that generator, `features` is `skipped` because every feature is a model-dependent transformation
+attached to the feature view, `train` creates the feature view, trains XGBoost and registers Kumo
+Tabular (medium), and both models run in the app, so `infer` measures the app's decisions instead
+of deploying. Any other task outside classification, regression and forecasting,
 or another agent system, is captured in full and the command stops after `reqs` saying v1 builds
 none of it. Print the requirements back and ask to proceed; write `requirements.status: met` and
 `system.status: building` on yes.
@@ -347,8 +400,11 @@ instruction: <the phase instruction, or "none">
 ```
 
 On `unmet`, ask with the measured table: change the SLA, change the design (realtime to batch),
-or accept as is (`inference.status: accepted` and a `decisions` line).
+or accept as is (`inference.status: accepted` and a `decisions` line). An example system asks
+neither this nor for a larger budget mid-round: it records `accepted` with the table, and the
+summary names the gap, which is a defect of the example's reference code to fix.
 When the agent's `recommendation.detail` reports monitoring it could not build (no alert receiver, feature monitoring off on the cluster), print it with what `inference.monitoring.unavailable` records and ask once whether to create the receiver (`hops alert receiver create`) and finish it.
+An example system never asks: it leaves the gap in `unavailable` and names it in the final summary.
 
 ### app
 
@@ -363,6 +419,14 @@ the deployment for realtime; the entity, the consumers), and spawn **hops-dashbo
 `<slug>/app/`) with the prompt `/hops` gives them, so the program or source is committed with the
 system. Record `app`. On no, `app: {wanted: false, status: skipped}`.
 
+When `app.wanted` is recorded and `training` is satisfied, spawn the builder in the same turn as the
+**hops-infer-agent**, not after it: the app takes as long as an inference round's jobs, and the
+two only meet at the prediction feature group or deployment the inference design names. Add to the
+builder's prompt: smoke-test the reads only once that feature group or deployment exists, polling
+`hops fg info` or `hops deployment status` meanwhile; commit only paths under `<slug>/app/` (or
+the dashboard program), never `git add -A`, since the infer agent commits in the same tree. Record
+`app` after both return. When inference ends `unmet`, the app waits with it for the user's answer.
+
 ### verify
 
 Read-only everywhere except the `verify` block. Follow "Verification" in `hops-reqs/SKILL.md`:
@@ -370,7 +434,9 @@ the pushed head (a dirty tree or unpushed commits fail; with `system.repo.url: l
 bounded reads only. Run `pytest` in the system directory; `verify integration` also runs the
 `<slug>-tests` job per environment, `verify benchmark` reruns the benchmark at full length.
 Print a table, one row per claim, observed beside declared. Mark owning phases `stale` per the
-transition table. Write the `verify` block and commit it as `[<slug>] verify: <claims> claims,
+transition table. Write the `verify` block in one `set.py` call,
+`verify={last_run, commit, claims, failed, stale: [], expired: [], failures: [], tests: {unit, integration}, status: pass | fail}`
+(a block without `status` is refused), and commit it as `[<slug>] verify: <claims> claims,
 <failed> failed`. Never repair a failed claim here.
 
 ### stop

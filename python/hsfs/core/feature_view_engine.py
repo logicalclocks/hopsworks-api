@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from hopsworks_common import client, constants
 from hopsworks_common.client import exceptions
 from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.core import project_members_api
 from hopsworks_common.core.constants import HAS_NUMPY
 from hsfs import (
     engine,
@@ -44,6 +45,7 @@ from hsfs.core import (
     statistics_engine,
     tags_api,
     training_dataset_engine,
+    training_snapshot,
     transformation_execution_dag,
     transformation_function_engine,
 )
@@ -53,6 +55,7 @@ from hsfs.core.feature_logging import (
     _materialization_cron,
     _transport,
 )
+from hsfs.engine import _pandas_export
 from hsfs.training_dataset_split import TrainingDatasetSplit
 
 
@@ -290,9 +293,17 @@ class FeatureViewEngine:
         Returns:
             List of training dataset features objects.
         """
-        # This is used to verify that the training dataset version actually exists, otherwise it raises an exception
         if training_dataset_version:
             self._get_training_dataset_metadata(feature_view, training_dataset_version)
+        return self._training_schema_for_version(feature_view, training_dataset_version)
+
+    def _training_schema_for_version(
+        self, feature_view, training_dataset_version, fitted=False
+    ):
+        """Compute the output schema after the caller has resolved the training dataset.
+
+        With `fitted`, the feature view's transformation functions already hold the statistics the data was transformed with, and the stored ones are not read.
+        """
         if not feature_view.transformation_functions:
             # Return the features in the feature view if the no transformation functions in the feature view.
             return feature_view.features
@@ -303,7 +314,7 @@ class FeatureViewEngine:
         # Statistics only required for computing schema if one-hot-encoder in the transformation functions
         statistics_required = feature_view._schema_requires_training_statistics()
 
-        if statistics_required:
+        if statistics_required and not fitted:
             if not training_dataset_version:
                 raise FeatureStoreException(
                     "The feature view includes the one_hot_encoder transformation function. As a result, the schema of the generated training dataset depends on its statistics. Please specify the version of the training dataset for which the schema should be generated."
@@ -390,6 +401,7 @@ class FeatureViewEngine:
         extra_filter=None,
         lookback=None,
         inference_spine=None,
+        training_data=False,
     ):
         extra_filter = self._normalize_extra_filter(extra_filter)
 
@@ -417,6 +429,7 @@ class FeatureViewEngine:
                 inference_helper_columns=inference_helper_columns,
                 training_helper_columns=training_helper_columns,
                 extra_filter=extra_filter,
+                training_data=training_data,
             )
             # Attach the lookback config to the Query so it rides on the wire as
             # `QueryDTO.lookback` (top-level). The backend resolves it against the
@@ -534,6 +547,7 @@ class FeatureViewEngine:
             training_helper_columns=training_helper_columns,
             transformation_context=transformation_context,
             spine_df=spine_df,
+            new_version=True,
         )
         return updated_instance, td_job
 
@@ -594,6 +608,7 @@ class FeatureViewEngine:
         transformation_context: dict[str, Any] = None,
         n_processes: int | None = None,
         spine_df=None,
+        selected_split=None,
     ):
         # check if provided td version has already existed.
         if training_dataset_version:
@@ -613,7 +628,17 @@ class FeatureViewEngine:
         # check splits
         if splits is None:
             splits = []
-        if len(splits) != len(td_updated.splits):
+        stored_splits = td_updated.splits
+        if selected_split is not None:
+            stored_splits = [
+                part for part in stored_splits if part.name == selected_split
+            ]
+            if not stored_splits:
+                raise ValueError(
+                    f"Training dataset version {td_updated.version} has no {selected_split!r} split."
+                )
+            splits = [selected_split]
+        elif len(splits) != len(stored_splits):
             if len(td_updated.splits) == 0:
                 method_name = "get_training_data"
             elif len(td_updated.splits) == 2:
@@ -631,7 +656,7 @@ class FeatureViewEngine:
         if td_updated.training_dataset_type != td_updated.IN_MEMORY:
             split_df = self._read_from_storage_connector(
                 td_updated,
-                td_updated.splits,
+                stored_splits,
                 read_options,
                 with_primary_keys=primary_keys,
                 # at this stage training dataset was already written and if there was any name clash it should have
@@ -678,8 +703,16 @@ class FeatureViewEngine:
                 spine=spine,
                 lookback=td_updated._lookback,
                 inference_spine=query_spine,
+                training_data=True,
             )
-            with contextlib.ExitStack() as stack:
+            with (
+                contextlib.ExitStack() as stack,
+                self._recreating(
+                    feature_view_obj,
+                    td_updated.version,
+                    new_version=not training_dataset_version,
+                ),
+            ):
                 if query_spine is not None:
                     stack.enter_context(self._staged_spine(query_spine))
                 split_df = engine._get_instance()._get_training_data(
@@ -692,39 +725,40 @@ class FeatureViewEngine:
                     transformation_context=transformation_context,
                     n_processes=n_processes,
                 )
-            self._compute_training_dataset_statistics(
-                feature_view_obj, td_updated, split_df
-            )
+            if training_dataset_version:
+                self._compute_read_statistics(feature_view_obj, td_updated, split_df)
+            else:
+                self._compute_training_dataset_statistics(
+                    feature_view_obj, td_updated, split_df
+                )
 
-        # Getting transformed label names
-        transformed_labels = [
-            feature.name
-            for feature in self._get_training_dataset_schema(
-                feature_view=feature_view_obj,
-                training_dataset_version=td_updated.version,
-            )
-            if feature.label
-        ]
+        # Set training dataset schema after training dataset has been generated
+        # The stored statistics can differ from the ones an in-memory read just fitted, when the
+        # caller's role may not save them.
+        td_updated.schema = self._training_schema_for_version(
+            feature_view_obj,
+            td_updated.version,
+            fitted=td_updated.training_dataset_type == td_updated.IN_MEMORY,
+        )
+        parquet_read = _pandas_export._enabled.get()
+        if parquet_read is not None:
+            parquet_read.training_schema = td_updated.schema
 
         # Updating labels based if transformation functions are attached to the feature view.
         labels = (
-            transformed_labels
+            [feature.name for feature in td_updated.schema if feature.label]
             if feature_view_obj.transformation_functions
             else feature_view_obj.labels
         )
 
-        # Set training dataset schema after training dataset has been generated
-        td_updated.schema = self._get_training_dataset_schema(
-            feature_view=feature_view_obj, training_dataset_version=td_updated.version
-        )
-
         # split df into features and labels df
         if td_updated.splits:
-            for split in td_updated.splits:
-                split_name = split.name
+            for split_name in splits:
                 split_df[split_name] = engine._get_instance()._split_labels(
                     split_df[split_name], labels, dataframe_type
                 )
+            if selected_split is not None:
+                return td_updated, split_df[selected_split]
             feature_dfs = []
             label_dfs = []
             for split in splits:
@@ -956,6 +990,7 @@ class FeatureViewEngine:
         training_helper_columns=False,
         transformation_context: dict[str, Any] = None,
         spine_df=None,
+        new_version=False,
     ):
         if training_dataset_obj:
             pass
@@ -993,6 +1028,7 @@ class FeatureViewEngine:
             spine=spine,
             lookback=getattr(training_dataset_obj, "_lookback", None),
             inference_spine=materialisation_spine,
+            training_data=True,
         )
 
         # for spark job
@@ -1000,7 +1036,12 @@ class FeatureViewEngine:
         user_write_options["primary_keys"] = primary_keys
         user_write_options["event_time"] = event_time
 
-        with contextlib.ExitStack() as stack:
+        with (
+            contextlib.ExitStack() as stack,
+            self._recreating(
+                feature_view_obj, training_dataset_obj.version, new_version
+            ),
+        ):
             if materialisation_spine is not None:
                 # The job reads the spine after this call returns, so the file outlives the
                 # request and the backend sweeper reclaims it rather than this finally block.
@@ -1072,6 +1113,24 @@ class FeatureViewEngine:
             )
         return None
 
+    def _compute_read_statistics(self, feature_view_obj, training_dataset_obj, td_df):
+        """Compute and save the statistics of an existing in-memory training dataset version after reading it.
+
+        When the caller's project role may not save statistics, warns and returns instead of raising, so the read still returns its data.
+        An Observer, whose role never may, gets the warning without the statistics being computed.
+        Every other error is raised.
+        """
+        if not training_dataset_obj.statistics_config.enabled:
+            return
+        message = statistics_engine._statistics_not_saved(training_dataset_obj.version)
+        if project_members_api._my_team_role() == "Observer":
+            statistics_engine._warn_role_may_not_save(message)
+            return
+        with statistics_engine._warn_if_role_may_not_save(message):
+            self._compute_training_dataset_statistics(
+                feature_view_obj, training_dataset_obj, td_df
+            )
+
     def _get_training_dataset_metadata(
         self, feature_view_obj: feature_view.FeatureView, training_dataset_version
     ):
@@ -1097,9 +1156,27 @@ class FeatureViewEngine:
         return [super(td.__class__, td) for td in tds]
 
     def _create_training_data_metadata(self, feature_view_obj, training_dataset_obj):
-        return self._feature_view_api._create_training_dataset(
+        created = self._feature_view_api._create_training_dataset(
             feature_view_obj.name, feature_view_obj.version, training_dataset_obj
         )
+        if created.reproducible is False:
+            warnings.warn(
+                f"Training dataset version {created.version} cannot be re-created exactly: "
+                + " ".join(created.not_reproducible_reasons or []),
+                stacklevel=3,
+            )
+        return created
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _recreating(feature_view_obj, training_dataset_version, new_version=False):
+        """Report a removed snapshot as the training dataset version it stops from being re-created, or created when `new_version`."""
+        try:
+            yield
+        except training_snapshot.MissingSnapshotError as e:
+            raise training_snapshot._for_training_dataset(
+                e, feature_view_obj, training_dataset_version, new_version
+            ) from e
 
     def _delete_training_data(self, feature_view_obj, training_data_version=None):
         if training_data_version:

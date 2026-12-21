@@ -1,6 +1,9 @@
 import asyncio
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
+import hopsworks_agents.protocol.app as app_module
 import pytest
 from fastapi.testclient import TestClient
 from hopsworks_agents.protocol import AgentApp, AgentError, AgentResponse
@@ -13,17 +16,40 @@ def make_request(text, conversation_id=None):
     }
 
 
+def make_run(text, thread_id="", run_id="run-1", **hopsworks):
+    """An AG-UI RunAgentInput carrying one user message."""
+    return {
+        "threadId": thread_id,
+        "runId": run_id,
+        "messages": [{"id": "msg-1", "role": "user", "content": text}],
+        "tools": [],
+        "context": [],
+        "forwardedProps": {"hopsworks": hopsworks} if hopsworks else {},
+    }
+
+
 def parse_sse(body: str):
-    events = []
-    for frame in body.strip().split("\n\n"):
-        event, data = None, None
-        for line in frame.split("\n"):
-            if line.startswith("event: "):
-                event = line[len("event: ") :]
-            elif line.startswith("data: "):
-                data = json.loads(line[len("data: ") :])
-        events.append((event, data))
-    return events
+    """The AG-UI events of a run, in order."""
+    return [
+        json.loads(line[len("data: ") :])
+        for frame in body.strip().split("\n\n")
+        for line in frame.split("\n")
+        if line.startswith("data: ")
+    ]
+
+
+def kinds(events):
+    return [e["type"] for e in events]
+
+
+def streamed_text(events):
+    return "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+
+
+def hopsworks_result(events):
+    finished = [e for e in events if e["type"] == "RUN_FINISHED"]
+    assert finished, kinds(events)
+    return finished[-1].get("result", {}).get("hopsworks", {})
 
 
 def build_basic_app():
@@ -51,11 +77,25 @@ class TestManifestAndHealth:
     def test_manifest(self):
         client = TestClient(build_basic_app())
         manifest = client.get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["protocol"] == "hopsworks-agent"
-        assert manifest["protocol_version"] == "1.4"
+        assert manifest["protocol"] == "ag-ui"
+        assert manifest["protocol_version"] == "1.0"
+        assert manifest["hopsworks_version"] == "2.0"
         assert manifest["agent"]["name"] == "Test agent"
-        assert manifest["endpoints"] == {"chat": "/v1/chat", "feedback": "/v1/feedback"}
-        assert manifest["capabilities"]["streaming"] is False
+        assert manifest["endpoints"] == {
+            "run": "/v1/run",
+            "chat": "/v1/chat",
+            "feedback": "/v1/feedback",
+            "agent_card": "/.well-known/agent-card.json",
+            "a2a": "/a2a",
+            "a2a_rest": "/a2a/rest",
+            "a2a_notifications": "/a2a/notifications",
+        }
+        capabilities = manifest["capabilities"]
+        # AG-UI's AgentCapabilities, so an AG-UI client can read it as it is
+        assert capabilities["identity"]["name"] == "Test agent"
+        assert capabilities["transport"]["streaming"] is True
+        assert capabilities["humanInTheLoop"]["feedback"] is True
+        assert capabilities["custom"]["hopsworks"]["streaming"] is False
         assert manifest["ui"]["welcome_message"] == "Hi!"
         assert manifest["ui"]["suggested_prompts"] == ["What is attention?"]
 
@@ -143,21 +183,28 @@ class TestStreaming:
     def test_manifest_advertises_streaming(self):
         client = TestClient(self.build_streaming_app())
         manifest = client.get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["capabilities"]["streaming"] is True
-        assert manifest["endpoints"]["stream"] == "/v1/chat/stream"
+        assert manifest["capabilities"]["custom"]["hopsworks"]["streaming"] is True
+        assert manifest["endpoints"]["run"] == "/v1/run"
 
     def test_stream_events(self):
         client = TestClient(self.build_streaming_app())
-        result = client.post("/v1/chat/stream", json=make_request("q"))
+        result = client.post("/v1/run", json=make_run("q"))
         assert result.headers["content-type"].startswith("text/event-stream")
         events = parse_sse(result.text)
-        assert events[0] == ("message.delta", {"delta": {"text": "Atten"}})
-        assert events[1] == ("message.delta", {"delta": {"text": "tion"}})
-        event, completed = events[-1]
-        assert event == "message.completed"
-        assert completed["message"]["content"][0]["text"] == "Attention"
-        assert completed["usage"] == {"output_tokens": 2}
-        assert completed["conversation_id"].startswith("conv_")
+        assert kinds(events) == [
+            "RUN_STARTED",
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+            "RUN_FINISHED",
+        ]
+        assert events[0]["threadId"].startswith("conv_")
+        assert events[0]["runId"] == "run-1"
+        assert [e["delta"] for e in events[2:4]] == ["Atten", "tion"]
+        assert events[1]["role"] == "assistant"
+        assert events[-1]["threadId"] == events[0]["threadId"]
+        assert events[-1]["usage"] == [{"outputTokens": 2}]
 
     def test_chat_collects_stream_when_no_chat_handler(self):
         client = TestClient(self.build_streaming_app())
@@ -166,9 +213,10 @@ class TestStreaming:
 
     def test_stream_falls_back_to_chat_handler(self):
         client = TestClient(build_basic_app())
-        events = parse_sse(client.post("/v1/chat/stream", json=make_request("hi")).text)
-        assert events[-1][0] == "message.completed"
-        assert events[-1][1]["message"]["content"][0]["text"] == "echo: hi"
+        events = parse_sse(client.post("/v1/run", json=make_run("hi")).text)
+        assert kinds(events)[-1] == "RUN_FINISHED"
+        assert streamed_text(events) == "echo: hi"
+        assert hopsworks_result(events)["citations"] == [{"title": "doc", "score": 0.9}]
 
     def test_stream_error_event(self):
         app = AgentApp()
@@ -179,11 +227,39 @@ class TestStreaming:
             raise AgentError("upstream died", code="upstream", retryable=True)
 
         client = TestClient(app)
-        events = parse_sse(client.post("/v1/chat/stream", json=make_request("x")).text)
-        assert events[-1] == (
-            "error",
-            {"code": "upstream", "message": "upstream died", "retryable": True},
+        events = parse_sse(client.post("/v1/run", json=make_run("x")).text)
+        assert kinds(events)[-2:] == ["TEXT_MESSAGE_END", "RUN_ERROR"]
+        error = events[-1]
+        assert error["code"] == "upstream"
+        assert error["message"] == "upstream died"
+        # the status it would have had over plain HTTP: the agent broke, not declined
+        assert error["metadata"]["hopsworks"] == {"status": 500, "retryable": True}
+
+    def test_a_refusal_keeps_its_status(self):
+        events = parse_sse(
+            TestClient(build_basic_app()).post("/v1/run", json=make_run("boom")).text
         )
+        assert kinds(events) == ["RUN_STARTED", "RUN_ERROR"]
+        assert events[-1]["metadata"]["hopsworks"]["status"] == 400
+
+    def test_a_handler_crash_ends_the_run(self):
+        app = AgentApp(tracing=False)
+
+        @app.chat
+        async def chat(request):
+            raise ValueError("no such model")
+
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        assert kinds(events) == ["RUN_STARTED", "RUN_ERROR"]
+        assert "no such model" in events[-1]["message"]
+        assert events[-1]["code"] == "agent_error"
+
+    def test_a_run_without_a_user_message_is_refused(self):
+        body = make_run("q")
+        body["messages"] = [{"id": "a1", "role": "assistant", "content": "hello"}]
+        result = TestClient(build_basic_app()).post("/v1/run", json=body)
+        assert result.status_code == 400
+        assert result.json()["detail"]["code"] == "no_user_message"
 
 
 class TestStreamFinalStatus:
@@ -216,11 +292,10 @@ class TestStreamFinalStatus:
 
     def test_stream_reports_the_failure(self):
         client = TestClient(self.build_failing_app())
-        events = parse_sse(client.post("/v1/chat/stream", json=make_request("q")).text)
-        event, completed = events[-1]
-        assert event == "message.completed"
-        assert completed["status"] == "failed"
-        assert completed["message"]["content"][0]["text"] == "partial answer"
+        events = parse_sse(client.post("/v1/run", json=make_run("q")).text)
+        assert streamed_text(events) == "partial answer"
+        assert kinds(events)[-1] == "RUN_ERROR"
+        assert events[-1]["code"] == "turn_failed"
 
     def test_a_successful_merge_still_completes(self):
         app = AgentApp(tracing=False)
@@ -242,17 +317,22 @@ class TestSyncHandlersOffTheLoop:
         # blocking model call. Run inline it holds the event loop for the whole
         # turn: other conversations wait, and so does the liveness probe --
         # which on timing out restarts the pod mid-chat.
-        import time
+        import threading
 
         import httpx
 
         app = AgentApp(tracing=False, memory=None)
         events = []
+        started = threading.Event()
+        answered = threading.Event()
 
         @app.chat
         def chat(request):
             events.append("chat-start")
-            time.sleep(0.1)
+            started.set()
+            # Off the loop, the health check is answered while the handler waits.
+            # Inline, it cannot be, and the wait runs out first.
+            answered.wait(5)
             events.append("chat-end")
             return "hello"
 
@@ -262,8 +342,10 @@ class TestSyncHandlersOffTheLoop:
             ) as client:
 
                 async def health():
+                    await asyncio.to_thread(started.wait, 5)
                     await client.get("/health")
                     events.append("health")
+                    answered.set()
 
                 await asyncio.gather(
                     client.post("/v1/chat", json=make_request("q")), health()
@@ -322,14 +404,18 @@ class TestMultimodal:
 
     def test_manifest_modalities(self):
         client = TestClient(self.build_vision_app())
-        caps = client.get("/.well-known/hopsworks-agent.json").json()["capabilities"]
+        caps = client.get("/.well-known/hopsworks-agent.json").json()["capabilities"][
+            "custom"
+        ]["hopsworks"]
         assert caps["input_modalities"] == ["text", "image"]
         assert caps["output_modalities"] == ["text", "image"]
         assert caps["attachments"] is True
 
     def test_text_only_manifest_defaults(self):
         client = TestClient(build_basic_app())
-        caps = client.get("/.well-known/hopsworks-agent.json").json()["capabilities"]
+        caps = client.get("/.well-known/hopsworks-agent.json").json()["capabilities"][
+            "custom"
+        ]["hopsworks"]
         assert caps["input_modalities"] == ["text"]
         assert caps["attachments"] is False
 
@@ -382,14 +468,40 @@ class TestMultimodal:
             )
 
         client = TestClient(app)
+        events = parse_sse(client.post("/v1/run", json=make_run("chart")).text)
+        assert streamed_text(events) == "Here is the chart"
+        media = [e for e in events if e["type"] == "CUSTOM"]
+        # AG-UI assistant messages carry text only, so media rides a custom event
+        assert [e["name"] for e in media] == ["hopsworks.media"]
+        assert media[0]["value"] == {
+            "type": "image",
+            "media_type": "image/png",
+            "data": "cGxvdA==",
+        }
+        assert kinds(events)[-1] == "RUN_FINISHED"
+
+    def test_an_agui_image_part_reaches_the_handler(self):
+        body = make_run("what is this?")
+        body["messages"][0]["content"] = [
+            {"type": "text", "text": "what is this?"},
+            {
+                "type": "image",
+                "source": {"type": "data", "value": "aW1n", "mimeType": "image/png"},
+            },
+        ]
         events = parse_sse(
-            client.post("/v1/chat/stream", json=make_request("chart")).text
+            TestClient(self.build_vision_app()).post("/v1/run", json=body).text
         )
-        event, completed = events[-1]
-        assert event == "message.completed"
-        parts = completed["message"]["content"]
-        assert parts[0] == {"type": "text", "text": "Here is the chart"}
-        assert parts[1]["type"] == "image"
+        assert streamed_text(events) == "got 1 image(s): what is this?"
+
+    def test_an_image_by_url_is_refused(self):
+        body = make_run("q")
+        body["messages"][0]["content"] = [
+            {"type": "image", "source": {"type": "url", "value": "https://x/y.png"}}
+        ]
+        result = TestClient(self.build_vision_app()).post("/v1/run", json=body)
+        assert result.status_code == 422
+        assert result.json()["detail"]["code"] == "unsupported_content"
 
 
 class TestFrameworkAndTracing:
@@ -424,6 +536,52 @@ class TestFrameworkAndTracing:
         monkeypatch.delenv("AGENT_FRAMEWORK", raising=False)
         app = AgentApp(framework=framework)
         assert app.framework == expected
+
+    def test_claude_discovers_only_selected_packaged_skills(
+        self, monkeypatch, tmp_path, skill_catalogue
+    ):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("AGENT_FRAMEWORK", "claude_agents")
+        monkeypatch.setenv("HOPSWORKS_AGENT_SKILLS", "jobs, orders")
+        app = AgentApp()
+        skills = app.platform_skills
+        directory = Path(skills.claude_dirs[0]) / ".claude" / "skills"
+        assert sorted(p.name for p in directory.iterdir()) == skills.names
+        assert (directory / "orders/references/guide.md").is_file()
+        assert not (tmp_path / ".claude").exists()
+        assert "jobs" in skills.catalogue()
+        assert "[Orders]" in skills.read_skill("jobs")
+
+        disabled = AgentApp(platform_skills="none").platform_skills
+        assert disabled.names == disabled.claude_dirs == []
+        assert disabled.catalogue() == ""
+
+    @pytest.mark.parametrize(
+        "framework", ["langgraph", "llamaindex", "openai_agents", "custom"]
+    )
+    def test_framework_skill_tool_obeys_selection(self, framework, skill_catalogue):
+        skills = AgentApp(
+            framework=framework, platform_skills=["orders"]
+        ).platform_skills
+        assert skills.claude_dirs == []
+        assert skills.names == ["orders"]
+        assert "jobs" not in skills.catalogue()
+        for unselected in ("jobs", "../orders"):
+            with pytest.raises(ValueError, match="not enabled"):
+                skills.read_skill(unselected)
+
+    def test_platform_skill_defaults_and_invalid_selection(
+        self, monkeypatch, skill_catalogue
+    ):
+        monkeypatch.delenv("HOPSWORKS_AGENT_SKILLS", raising=False)
+        for framework in ("langgraph", "llamaindex", "openai_agents", "custom"):
+            skills = AgentApp(framework=framework).platform_skills
+            assert sorted(skills.names) == ["jobs", "orders", "unused"]
+            assert skills.claude_dirs == []
+        claude_app = AgentApp(framework="claude-agent-sdk")
+        assert "jobs" in claude_app.platform_skills.names
+        with pytest.raises(ValueError, match="Unknown Hopsworks skill"):
+            AgentApp(platform_skills=["typo"])
 
     def test_unknown_framework_falls_back(self, monkeypatch):
         monkeypatch.delenv("AGENT_FRAMEWORK", raising=False)
@@ -605,6 +763,34 @@ class TestSqlMemoryResilience:
         assert memory.get("c1") == []
 
 
+class TestInProcessConversationList:
+    """An agent without managed memory still lists who it talked to, until it restarts."""
+
+    def test_conversations_are_listed_per_subject_newest_first(self):
+        from hopsworks_agents.protocol import AgentApp, InMemoryAgentMemory
+
+        app = AgentApp(memory=InMemoryAgentMemory())
+
+        @app.chat
+        async def chat(request, ctx):
+            return "ok"
+
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("a", "c-ann-1", subject="ann"))
+        client.post("/v1/run", json=make_run("b", "c-bob-1", subject="bob"))
+        client.post("/v1/run", json=make_run("c", "c-ann-2", subject="ann"))
+
+        listed = client.get("/v1/conversations", params={"subject": "ann"}).json()
+        ids = [c["conversation_id"] for c in listed["conversations"]]
+        assert ids == ["c-ann-2", "c-ann-1"]
+        assert all(c["subject"] == "ann" for c in listed["conversations"])
+        assert listed["conversations"][0]["message_count"] == 2
+
+        client.delete("/v1/conversations/c-ann-2")
+        listed = client.get("/v1/conversations", params={"subject": "ann"}).json()
+        assert [c["conversation_id"] for c in listed["conversations"]] == ["c-ann-1"]
+
+
 class TestContextObject:
     def test_two_param_handler_receives_context(self):
         from hopsworks_agents.protocol import AgentApp, InMemoryAgentMemory
@@ -714,7 +900,10 @@ class TestConversationEndpoints:
         client = TestClient(app)
         assert client.get("/v1/conversations/x/messages").status_code == 404
         manifest = client.get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["capabilities"]["conversation_management"] is False
+        assert (
+            manifest["capabilities"]["custom"]["hopsworks"]["conversation_management"]
+            is False
+        )
         assert "conversations" not in manifest["endpoints"]
 
     def test_manifest_advertises_conversations_with_memory(self):
@@ -727,7 +916,10 @@ class TestConversationEndpoints:
             return "ok"
 
         manifest = TestClient(app).get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["capabilities"]["conversation_management"] is True
+        assert (
+            manifest["capabilities"]["custom"]["hopsworks"]["conversation_management"]
+            is True
+        )
         assert manifest["endpoints"]["conversations"] == "/v1/conversations"
 
 
@@ -736,13 +928,13 @@ class TestToolEvents:
         from hopsworks_agents.protocol import AgentApp
 
         off = TestClient(AgentApp()).get("/.well-known/hopsworks-agent.json").json()
-        assert off["capabilities"]["tool_events"] is False
+        assert off["capabilities"]["custom"]["hopsworks"]["tool_events"] is False
         on = (
             TestClient(AgentApp(tool_events=True))
             .get("/.well-known/hopsworks-agent.json")
             .json()
         )
-        assert on["capabilities"]["tool_events"] is True
+        assert on["capabilities"]["custom"]["hopsworks"]["tool_events"] is True
 
     def test_emit_event_interleaves_in_stream(self):
         from hopsworks_agents.protocol import AgentApp
@@ -756,19 +948,26 @@ class TestToolEvents:
             await ctx.emit_event("retrieve", status="done")
             yield "text"
 
-        events = parse_sse(
-            TestClient(app).post("/v1/chat/stream", json=make_request("q")).text
-        )
-        kinds = [e[0] for e in events]
-        assert "tool_event" in kinds
-        assert kinds[0] == "tool_event"
-        assert events[0][1] == {
-            "name": "retrieve",
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        assert kinds(events) == [
+            "RUN_STARTED",
+            "STEP_STARTED",
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+            "STEP_FINISHED",
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+            "RUN_FINISHED",
+        ]
+        assert events[1]["stepName"] == "retrieve"
+        assert events[1]["metadata"]["hopsworks"] == {
             "status": "running",
             "message": "searching",
         }
-        assert kinds[-1] == "message.completed"
-        assert events[-1][1]["message"]["content"][0]["text"] == "answer text"
+        assert events[5]["metadata"]["hopsworks"] == {"status": "done"}
+        assert streamed_text(events) == "answer text"
 
     def test_emit_event_buffered_in_non_streaming(self):
         from hopsworks_agents.protocol import AgentApp
@@ -782,7 +981,7 @@ class TestToolEvents:
 
         response = TestClient(app).post("/v1/chat", json=make_request("x")).json()
         assert response["metadata"]["tool_events"] == [
-            {"name": "tool", "status": "done"}
+            {"name": "tool", "status": "done", "kind": "step"}
         ]
 
 
@@ -825,11 +1024,21 @@ class TestAutoToolEvents:
         events = asyncio.run(run())
         assert events[0] == (
             "tool_event",
-            {"name": "search_papers", "status": "running", "id": "span-abc"},
+            {
+                "name": "search_papers",
+                "status": "running",
+                "kind": "step",
+                "id": "span-abc",
+            },
         )
         assert events[1] == (
             "tool_event",
-            {"name": "search_papers", "status": "done", "id": "span-abc"},
+            {
+                "name": "search_papers",
+                "status": "done",
+                "kind": "step",
+                "id": "span-abc",
+            },
         )
 
     def test_emit_event_id_collapses(self):
@@ -843,12 +1052,159 @@ class TestAutoToolEvents:
             yield "x"
             await ctx.emit_event("t", status="done", event_id="e1")
 
-        events = parse_sse(
-            TestClient(app).post("/v1/chat/stream", json=make_request("q")).text
-        )
-        tool_events = [e[1] for e in events if e[0] == "tool_event"]
-        assert tool_events[0] == {"name": "t", "status": "running", "id": "e1"}
-        assert tool_events[1] == {"name": "t", "status": "done", "id": "e1"}
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        steps = [e for e in events if e["type"].startswith("STEP_")]
+        assert [(e["type"], e["stepName"]) for e in steps] == [
+            ("STEP_STARTED", "t"),
+            ("STEP_FINISHED", "t"),
+        ]
+        assert steps[0]["metadata"]["hopsworks"]["id"] == "e1"
+
+
+def assert_valid_agui_order(events):
+    """The ordering rules @ag-ui/client enforces, which end a run on a client when broken."""
+    steps, tools, texts = set(), set(), set()
+    for e in events:
+        kind = e["type"]
+        if kind == "STEP_STARTED":
+            assert e["stepName"] not in steps, f"step {e['stepName']} started twice"
+            steps.add(e["stepName"])
+        elif kind == "STEP_FINISHED":
+            assert e["stepName"] in steps, f"step {e['stepName']} finished, not started"
+            steps.discard(e["stepName"])
+        elif kind == "TOOL_CALL_START":
+            tools.add(e["toolCallId"])
+        elif kind == "TOOL_CALL_END":
+            assert e["toolCallId"] in tools
+            tools.discard(e["toolCallId"])
+        elif kind == "TEXT_MESSAGE_START":
+            texts.add(e["messageId"])
+        elif kind == "TEXT_MESSAGE_END":
+            texts.discard(e["messageId"])
+        elif kind == "RUN_FINISHED":
+            assert not (steps or tools or texts), (steps, tools, texts)
+
+
+class TestRunStartedProtocolVersion:
+    def test_run_started_says_which_ag_ui_it_speaks(self):
+        from ag_ui.core.version import PROTOCOL_VERSION
+
+        app = AgentApp()
+
+        @app.chat
+        async def chat(request, ctx):
+            return "ok"
+
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        assert events[0]["type"] == "RUN_STARTED"
+        # a producer must say it (AG-UI 1.0); a stock client may refuse one that does not
+        assert events[0]["protocolVersion"] == PROTOCOL_VERSION
+
+
+class TestKeepAlive:
+    """A run silent for longer than the proxies in front allow sends a comment line."""
+
+    def test_a_quiet_run_is_kept_alive_with_comments(self, monkeypatch):
+        from hopsworks_agents.protocol import app as app_module
+
+        monkeypatch.setattr(app_module, "SSE_KEEP_ALIVE_S", 0.05)
+        app = AgentApp()
+
+        @app.stream
+        async def stream(request, ctx):
+            await asyncio.sleep(0.3)  # a slow tool, a long model call
+            yield "done"
+
+        body = TestClient(app).post("/v1/run", json=make_run("q")).text
+        comments = [line for line in body.split("\n") if line.startswith(":")]
+        assert len(comments) >= 3, body
+        assert all(line == ": keep-alive" for line in comments)
+        # a comment is a transport frame, never an event
+        events = parse_sse(body)
+        assert streamed_text(events) == "done"
+        assert kinds(events)[-1] == "RUN_FINISHED"
+
+    def test_a_busy_run_sends_none(self, monkeypatch):
+        from hopsworks_agents.protocol import app as app_module
+
+        monkeypatch.setattr(app_module, "SSE_KEEP_ALIVE_S", 10.0)
+        app = AgentApp()
+
+        @app.stream
+        async def stream(request, ctx):
+            yield "quick"
+
+        body = TestClient(app).post("/v1/run", json=make_run("q")).text
+        assert not [line for line in body.split("\n") if line.startswith(":")]
+
+
+class TestStepOrder:
+    """Steps the way AG-UI clients count them: one open step per name, all closed at the end."""
+
+    def _run(self, stream_handler):
+        from hopsworks_agents.protocol import AgentApp
+
+        app = AgentApp(tool_events=True)
+        app.stream(stream_handler)
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        assert_valid_agui_order(events)
+        return events
+
+    def test_two_open_steps_of_one_name_go_out_under_two_names(self):
+        async def stream(request, ctx):
+            await ctx.emit_event("tool", status="running", event_id="a")
+            await ctx.emit_event("tool", status="running", event_id="b")
+            await ctx.emit_event("tool", status="done", event_id="a")
+            await ctx.emit_event("tool", status="done", event_id="b")
+            yield "x"
+
+        steps = [
+            (e["type"], e["stepName"])
+            for e in self._run(stream)
+            if e["type"].startswith("STEP_")
+        ]
+        assert steps == [
+            ("STEP_STARTED", "tool"),
+            ("STEP_STARTED", "tool #2"),
+            ("STEP_FINISHED", "tool"),
+            ("STEP_FINISHED", "tool #2"),
+        ]
+
+    def test_a_running_update_of_an_open_step_sends_nothing(self):
+        async def stream(request, ctx):
+            await ctx.emit_event("search", status="running", event_id="s")
+            await ctx.emit_event(
+                "search", status="running", event_id="s", message="2/3"
+            )
+            await ctx.emit_event("search", status="done", event_id="s")
+            yield "x"
+
+        types = [e["type"] for e in self._run(stream) if e["type"].startswith("STEP_")]
+        assert types == ["STEP_STARTED", "STEP_FINISHED"]
+
+    def test_steps_and_tool_calls_left_open_are_closed_before_the_run_ends(self):
+        async def stream(request, ctx):
+            await ctx.emit_event("plan", status="running", event_id="p")
+            await ctx._emit_tool_call("lookup", "running", "call_1", args="{}")
+            yield "answer"
+
+        events = self._run(stream)
+        assert events[-1]["type"] == "RUN_FINISHED"
+        kinds = [e["type"] for e in events]
+        assert "TOOL_CALL_END" in kinds and "STEP_FINISHED" in kinds
+
+    def test_steps_left_open_are_closed_before_an_error(self):
+        from hopsworks_agents.protocol import AgentError
+
+        async def stream(request, ctx):
+            await ctx.emit_event("plan", status="running", event_id="p")
+            yield "partial"
+            raise AgentError("broke", "broke", 500)
+
+        events = self._run(stream)
+        kinds = [e["type"] for e in events]
+        assert kinds[-1] == "RUN_ERROR"
+        assert kinds.index("STEP_FINISHED") < kinds.index("RUN_ERROR")
 
 
 class TestStreamLangchainHelper:
@@ -889,22 +1245,18 @@ class TestStreamLangchainHelper:
             async for delta in ctx.stream_langchain(helper._fake_events()):
                 yield delta
 
-        events = parse_sse(
-            TestClient(app).post("/v1/chat/stream", json=make_request("q")).text
-        )
-        deltas = [e[1]["delta"]["text"] for e in events if e[0] == "message.delta"]
-        tools = [e[1] for e in events if e[0] == "tool_event"]
-        assert "".join(deltas) == "Let me search done."
-        assert tools == [
-            {
-                "name": "search_papers",
-                "status": "running",
-                "id": "r1",
-                "message": "{'query': 'CoT'}",
-            },
-            {"name": "search_papers", "status": "done", "id": "r1"},
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        assert streamed_text(events) == "Let me search done."
+        tools = [e for e in events if e["type"].startswith("TOOL_CALL_")]
+        assert [e["type"] for e in tools] == [
+            "TOOL_CALL_START",
+            "TOOL_CALL_ARGS",
+            "TOOL_CALL_END",
+            "TOOL_CALL_RESULT",
         ]
-        assert events[-1][1]["message"]["content"][0]["text"] == "Let me search done."
+        assert tools[0]["toolCallName"] == "search_papers"
+        assert {e["toolCallId"] for e in tools} == {"r1"}
+        assert json.loads(tools[1]["delta"]) == {"query": "CoT"}
 
 
 class TestGraph:
@@ -959,7 +1311,7 @@ class TestGraph:
 
         client = TestClient(app)
         manifest = client.get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["capabilities"]["graph"] is True
+        assert manifest["capabilities"]["custom"]["hopsworks"]["graph"] is True
         assert manifest["endpoints"]["graph"] == "/v1/graph"
 
         graph = client.get("/v1/graph").json()
@@ -976,7 +1328,7 @@ class TestGraph:
     def test_no_graph_capability_off(self):
         app = build_basic_app()
         m = TestClient(app).get("/.well-known/hopsworks-agent.json").json()
-        assert m["capabilities"]["graph"] is False
+        assert m["capabilities"]["custom"]["hopsworks"]["graph"] is False
         assert "graph" not in m["endpoints"]
         assert TestClient(app).get("/v1/graph").status_code == 404
 
@@ -1118,7 +1470,7 @@ class TestOpenAIAgentsGraph:
 
         client = TestClient(app)
         manifest = client.get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["capabilities"]["graph"] is True
+        assert manifest["capabilities"]["custom"]["hopsworks"]["graph"] is True
         graph = client.get("/v1/graph").json()
         assert "triage" in {n["id"] for n in graph["nodes"]}
 
@@ -1144,7 +1496,12 @@ class TestStreamLlamaindexHelper:
                 tool_id="t1",
                 tool_kwargs={"query": "CoT"},
             ),
-            ev(ToolCallResult, tool_name="search_papers", tool_id="t1"),
+            ev(
+                ToolCallResult,
+                tool_name="search_papers",
+                tool_id="t1",
+                tool_output=type("Out", (), {"content": "3 papers"})(),
+            ),
             ev(AgentStream, delta="done."),
         ]
 
@@ -1166,21 +1523,13 @@ class TestStreamLlamaindexHelper:
             async for delta in ctx.stream_llamaindex(helper._handler()):
                 yield delta
 
-        events = parse_sse(
-            TestClient(app).post("/v1/chat/stream", json=make_request("q")).text
-        )
-        deltas = [e[1]["delta"]["text"] for e in events if e[0] == "message.delta"]
-        tools = [e[1] for e in events if e[0] == "tool_event"]
-        assert "".join(deltas) == "Let me search done."
-        assert tools == [
-            {
-                "name": "search_papers",
-                "status": "running",
-                "id": "t1",
-                "message": "{'query': 'CoT'}",
-            },
-            {"name": "search_papers", "status": "done", "id": "t1"},
-        ]
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        assert streamed_text(events) == "Let me search done."
+        tools = {e["type"]: e for e in events if e["type"].startswith("TOOL_CALL_")}
+        assert tools["TOOL_CALL_START"]["toolCallName"] == "search_papers"
+        assert json.loads(tools["TOOL_CALL_ARGS"]["delta"]) == {"query": "CoT"}
+        assert tools["TOOL_CALL_RESULT"]["content"] == "3 papers"
+        assert tools["TOOL_CALL_RESULT"]["toolCallId"] == "t1"
 
 
 class TestLlamaIndexWorkflowGraph:
@@ -1251,8 +1600,8 @@ class TestLlamaIndexWorkflowGraph:
         client = TestClient(app)
         assert (
             client.get("/.well-known/hopsworks-agent.json").json()["capabilities"][
-                "graph"
-            ]
+                "custom"
+            ]["hopsworks"]["graph"]
             is True
         )
         assert "plan" in {n["id"] for n in client.get("/v1/graph").json()["nodes"]}
@@ -1337,10 +1686,10 @@ class TestTurnLifecycle:
 
         client = TestClient(app)
         with client.stream(
-            "POST", "/v1/chat/stream", json=make_request("question", "c1")
+            "POST", "/v1/run", json=make_run("question", thread_id="c1")
         ) as r:
             body = "".join(r.iter_text())
-        assert "event: error" in body
+        assert kinds(parse_sse(body))[-1] == "RUN_ERROR"
         assert [r.status for r in self._rows(memory, "c1")] == ["abandoned"]
         assert memory.get("c1") == []
 
@@ -1355,7 +1704,7 @@ class TestTurnLifecycle:
 
         client = TestClient(app)
         with client.stream(
-            "POST", "/v1/chat/stream", json=make_request("question", "c1")
+            "POST", "/v1/run", json=make_run("question", thread_id="c1")
         ) as r:
             "".join(r.iter_text())
         assert memory.get("c1") == [
@@ -1530,7 +1879,10 @@ class TestStreamAbort:
                 async def is_disconnected(self):
                     return False
 
-            agen = app._stream_events(ctx, _Raw())
+            from hopsworks_agents.protocol.agui import RunStream
+
+            agen = app._run_events(ctx, _Raw(), RunStream("c1", "r1"))
+            await agen.__anext__()  # RUN_STARTED
             await agen.__anext__()  # pull the first delta
             await agen.aclose()  # client disconnects
 
@@ -1582,7 +1934,10 @@ class TestStreamAbort:
                 async def is_disconnected(self):
                     return False
 
-            agen = app._stream_events(ctx, _Raw())
+            from hopsworks_agents.protocol.agui import RunStream
+
+            agen = app._run_events(ctx, _Raw(), RunStream("c1", "r1"))
+            await agen.__anext__()
             await agen.__anext__()
             await agen.aclose()
             with memory._engine.connect() as conn:
@@ -2179,7 +2534,16 @@ class TestMemoryTools:
         app, _ = self._app(tmp_path)
         tools = app.memory_tools("claude-agent-sdk", include=("remember",))
         assert tools[0]["name"] == "remember"
-        assert tools[0]["schema"] == {"key": str, "value": str, "scope": str}
+        # a whole JSON Schema, so `scope`, which has a default, is not required
+        assert tools[0]["schema"] == {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+                "scope": {"type": "string"},
+            },
+            "required": ["key", "value"],
+        }
         result = asyncio.run(tools[0]["fn"]({"key": "genre", "value": "jazz"}))
         assert result == {
             "content": [
@@ -2717,7 +3081,9 @@ class TestSemanticSearch:
             return "ok"
 
         client = TestClient(app)
-        caps = client.get("/.well-known/hopsworks-agent.json").json()["capabilities"]
+        caps = client.get("/.well-known/hopsworks-agent.json").json()["capabilities"][
+            "custom"
+        ]["hopsworks"]
         assert caps["memory"] == {
             # the agent built this store itself, which is what "code" records
             "source": "code",
@@ -3811,7 +4177,12 @@ class TestMemoryRoutesCanBeWithheld:
 
         # the agent still remembers; it just does not answer for it
         client.post("/v1/chat", json=make_request("hello", conversation_id="c1"))
-        assert [turn["content"] for turn in memory.get("c1")] == ["hello", "ok"]
+        # under the caller, which off the platform is the anonymous one: such
+        # an agent keeps each caller's conversations apart (see test_a2a_durable)
+        assert [turn["content"] for turn in memory.get("anonymous/c1")] == [
+            "hello",
+            "ok",
+        ]
 
     def test_they_are_served_by_default(self, tmp_path):
         app, _ = self._app(tmp_path)
@@ -4339,18 +4710,17 @@ class TestTurnSpan:
             yield "one "
             yield "two"
 
-        with TestClient(app).stream(
-            "POST", "/v1/chat/stream", json=make_request("hi")
-        ) as response:
+        with TestClient(app).stream("POST", "/v1/run", json=make_run("hi")) as response:
             frames = parse_sse("".join(response.iter_text()))
 
-        assert [e for e, _ in frames] == [
-            "message.delta",
-            "message.delta",
-            "message.completed",
-        ]
+        assert streamed_text(frames) == "one two"
         attrs = self._attrs(exporter)
         assert attrs["output.value"] == "one two"
+        # the same trace the run reports, at its start and at its end
+        trace_id = frames[0]["metadata"]["hopsworks"]["trace_id"]
+        assert hopsworks_result(frames)["trace_id"] == trace_id
+        span = exporter.get_finished_spans()[-1]
+        assert format(span.context.trace_id, "032x") == trace_id
 
     def test_untraced_app_still_serves(self):
         # tracing off is the common case; the span must degrade to nothing
@@ -4369,11 +4739,16 @@ class TestEvalCapabilities:
     def test_trace_correlation_reflects_tracing(self):
         app = AgentApp(name="t", tracing=False)
         manifest = TestClient(app).get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["capabilities"]["trace_correlation"] is False
+        assert (
+            manifest["capabilities"]["custom"]["hopsworks"]["trace_correlation"]
+            is False
+        )
 
         app.tracer_provider = object()
         manifest = TestClient(app).get("/.well-known/hopsworks-agent.json").json()
-        assert manifest["capabilities"]["trace_correlation"] is True
+        assert (
+            manifest["capabilities"]["custom"]["hopsworks"]["trace_correlation"] is True
+        )
 
     def test_eval_mode_comes_from_the_platform(self, monkeypatch):
         from hopsworks_agents.protocol import conventions
@@ -4384,7 +4759,7 @@ class TestEvalCapabilities:
             .get("/.well-known/hopsworks-agent.json")
             .json()
         )
-        assert manifest["capabilities"]["eval_mode"] is True
+        assert manifest["capabilities"]["custom"]["hopsworks"]["eval_mode"] is True
 
     def test_eval_mode_defaults_off(self, monkeypatch):
         from hopsworks_agents.protocol import conventions
@@ -4395,7 +4770,7 @@ class TestEvalCapabilities:
             .get("/.well-known/hopsworks-agent.json")
             .json()
         )
-        assert manifest["capabilities"]["eval_mode"] is False
+        assert manifest["capabilities"]["custom"]["hopsworks"]["eval_mode"] is False
 
 
 class TestTheEvalModeVariableIsSettable:
@@ -4473,17 +4848,67 @@ class TestTheRelayConnectsAsTheDeployment:
         monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
         built = []
 
+        live = type("Client", (), {"_connected": True})()
+
         def fake_get_instance():
             if not built:
                 raise Exception("Couldn't find client. Try reconnecting to Hopsworks.")
-            return "the client"
+            return live
 
         monkeypatch.setattr(hopsworks_client, "_get_instance", fake_get_instance)
         monkeypatch.setattr(
             hopsworks_client, "_init", lambda kind: built.append(kind), raising=False
         )
 
-        assert platform._connect() == "the client"
+        assert platform._connect() is live
+        assert built == ["hopsworks"]
+
+    def test_a_login_after_the_first_call_does_not_strand_the_relay(self, monkeypatch):
+        # The card is signed at startup, and managed memory then logs in again,
+        # which stops the client the first call saw. The relay kept that one,
+        # so every verdict after it was a bare 500.
+        from hopsworks_agents.protocol.platform import PlatformClient
+        from hopsworks_common import client as hopsworks_client
+
+        platform = PlatformClient()
+        monkeypatch.setattr(PlatformClient, "deployment_id", "7", raising=False)
+        monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
+        first = type("Client", (), {"_connected": True})()
+        second = type("Client", (), {"_connected": True})()
+        current = [first]
+        monkeypatch.setattr(hopsworks_client, "_get_instance", lambda: current[0])
+        monkeypatch.setattr(
+            hopsworks_client,
+            "_init",
+            lambda kind: pytest.fail("a live client needs no new one"),
+            raising=False,
+        )
+
+        assert platform._connect() is first
+        first._connected = False  # what hopsworks.login() does to it
+        current[0] = second
+        assert platform._connect() is second
+
+    def test_a_stopped_client_is_replaced_by_the_deployments_own(self, monkeypatch):
+        from hopsworks_agents.protocol.platform import PlatformClient
+        from hopsworks_common import client as hopsworks_client
+
+        platform = PlatformClient()
+        monkeypatch.setattr(PlatformClient, "deployment_id", "7", raising=False)
+        monkeypatch.setenv("REST_ENDPOINT", "https://hopsworks:8182")
+        stopped = type("Client", (), {"_connected": False})()
+        fresh = type("Client", (), {"_connected": True})()
+        current = [stopped]
+        built = []
+
+        def fake_init(kind):
+            built.append(kind)
+            current[0] = fresh
+
+        monkeypatch.setattr(hopsworks_client, "_get_instance", lambda: current[0])
+        monkeypatch.setattr(hopsworks_client, "_init", fake_init, raising=False)
+
+        assert platform._connect() is fresh
         assert built == ["hopsworks"]
 
     def test_an_agent_outside_hopsworks_is_told_so(self, monkeypatch):
@@ -4549,7 +4974,7 @@ class TestFeedback:
             .json()
         )
         assert manifest["endpoints"]["feedback"] == "/v1/feedback"
-        assert manifest["capabilities"]["feedback"] is True
+        assert manifest["capabilities"]["custom"]["hopsworks"]["feedback"] is True
 
     def test_a_verdict_on_a_trace_is_relayed_under_the_end_user(self):
         platform = FakePlatform()
@@ -4617,6 +5042,30 @@ class TestFeedback:
         )
         assert response.status_code == 400
         assert response.json()["detail"]["code"] == "invalid_request"
+
+    def test_where_the_verdict_was_given_is_passed_on(self):
+        platform = FakePlatform()
+        response = TestClient(build_feedback_app(platform)).post(
+            "/v1/feedback",
+            json={"trace_id": "abc", "verdict": "positive", "source": "chat-app"},
+        )
+        assert response.status_code == 200, response.text
+        assert platform.posted[0][1]["source"] == "chat-app"
+
+    def test_a_verdict_that_does_not_say_where_sends_no_source(self):
+        platform = FakePlatform()
+        TestClient(build_feedback_app(platform)).post(
+            "/v1/feedback", json={"trace_id": "abc", "verdict": "positive"}
+        )
+        assert "source" not in platform.posted[0][1]
+
+    def test_a_source_is_a_short_tag(self):
+        platform = FakePlatform()
+        response = TestClient(build_feedback_app(platform)).post(
+            "/v1/feedback",
+            json={"trace_id": "abc", "verdict": "positive", "source": "Chat App!"},
+        )
+        assert response.status_code == 422 and platform.posted == []
 
     def test_an_unknown_verdict_is_refused_before_anything_is_sent(self):
         platform = FakePlatform()
@@ -4749,6 +5198,293 @@ class TestOneChipPerToolCall:
             ("call_1", "identify", "done"),
         ]
 
+    @staticmethod
+    def _tool_events(name, call_id):
+        yield {"event": "on_tool_start", "name": name, "run_id": call_id}
+        yield {
+            "event": "on_tool_end",
+            "name": name,
+            "run_id": call_id,
+            "data": {"output": "found"},
+        }
+
+    def _helper_run(self, framework):
+        """The tool events of a turn whose handler reads `framework(tracer)` with a stream helper."""
+        app = self._traced_app()
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+            async for _ in handler_ctx.stream_langchain(framework(tracer)):
+                pass
+            return AgentResponse.text(text="ok")
+
+        return self._events(app, chat)
+
+    def test_a_stream_helper_reports_a_tools_first_call_once(self):
+        # A framework opens a tool's span when the call starts, and the stream
+        # helper reads the call's start event only afterwards. Suppressed by the
+        # tool's name alone, the first call of each tool in a turn was reported
+        # twice: once from its span, once from the helper.
+        async def framework(tracer):
+            with tracer.start_as_current_span(
+                "lookup", attributes={"openinference.span.kind": "TOOL"}
+            ):
+                for event in self._tool_events("lookup", "call_1"):
+                    yield event
+            # A retriever span is not a tool call the helper reports.
+            with tracer.start_as_current_span(
+                "index", attributes={"openinference.span.kind": "RETRIEVER"}
+            ):
+                pass
+
+        events = self._helper_run(framework)
+        assert [(e.get("id") == "call_1", e["name"], e["status"]) for e in events] == [
+            (True, "lookup", "running"),
+            (True, "lookup", "done"),
+            (False, "index", "running"),
+            (False, "index", "done"),
+        ]
+
+    @pytest.mark.parametrize("span_closes", ["before", "after"])
+    def test_a_span_called_a_tool_only_when_it_closes_is_not_a_second_call(
+        self, span_closes
+    ):
+        # OpenInference's LangChain tracer sets the span kind when the span closes,
+        # so nothing marks the span as the helper's when it opens. Its close was
+        # then reported under the span id: a second chip for the one call. The span
+        # closes before or after the helper reads the call's start, either way.
+        async def framework(tracer):
+            span = tracer.start_span("lookup")
+            if span_closes == "before":
+                span.set_attribute("openinference.span.kind", "TOOL")
+                span.end()
+            for event in self._tool_events("lookup", "call_1"):
+                yield event
+            if span_closes == "after":
+                span.set_attribute("openinference.span.kind", "TOOL")
+                span.end()
+
+        events = self._helper_run(framework)
+        assert [(e.get("id"), e["name"], e["status"]) for e in events] == [
+            ("call_1", "lookup", "running"),
+            ("call_1", "lookup", "done"),
+        ]
+
+    def test_each_call_of_one_tool_is_paired_with_its_own_span(self):
+        async def framework(tracer):
+            for call_id in ("call_1", "call_2"):
+                span = tracer.start_span("lookup")
+                span.set_attribute("openinference.span.kind", "TOOL")
+                span.end()
+                for event in self._tool_events("lookup", call_id):
+                    yield event
+
+        events = self._helper_run(framework)
+        assert [(e.get("id"), e["status"]) for e in events] == [
+            ("call_1", "running"),
+            ("call_1", "done"),
+            ("call_2", "running"),
+            ("call_2", "done"),
+        ]
+
+    @pytest.mark.parametrize("failure_closes", ["first", "last"])
+    def test_a_failed_call_of_the_same_tool_is_not_taken_for_the_helpers(
+        self, failure_closes
+    ):
+        # Two calls of one tool while a helper reads: the helper's, which worked,
+        # and one traced on its own, which failed. Paired by name alone, the first
+        # span to close took the helper's match, and the failure was left out.
+        from opentelemetry.trace import Status, StatusCode
+
+        async def framework(tracer):
+            def span(failed):
+                opened = tracer.start_span(
+                    "lookup", attributes={"openinference.span.kind": "TOOL"}
+                )
+                if failed:
+                    opened.set_status(Status(StatusCode.ERROR, "no such order"))
+                opened.end()
+
+            yield {"event": "on_tool_start", "name": "lookup", "run_id": "call_1"}
+            span(failed=failure_closes == "first")
+            span(failed=failure_closes == "last")
+            yield {
+                "event": "on_tool_end",
+                "name": "lookup",
+                "run_id": "call_1",
+                "data": {"output": "found"},
+            }
+
+        events = self._helper_run(framework)
+        assert [(e.get("id") == "call_1", e["status"]) for e in events] == [
+            (True, "running"),
+            (True, "done"),
+            (False, "running"),
+            (False, "failed"),
+        ]
+        assert events[-1]["message"] == "no such order"
+
+    def test_a_span_that_closes_after_the_helper_stopped_is_not_a_second_call(self):
+        # The span of a call the helper reported is still open when the helper
+        # stops reading; closing later, it is that call, not another.
+        app = self._traced_app()
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+            spans = {}
+
+            async def framework():
+                for name in ("lookup", "other"):
+                    spans[name] = tracer.start_span(
+                        name, attributes={"openinference.span.kind": "TOOL"}
+                    )
+                for event in self._tool_events("lookup", "call_1"):
+                    yield event
+
+            async for _ in handler_ctx.stream_langchain(framework()):
+                pass
+            for span in spans.values():
+                span.end()
+            return AgentResponse.text(text="ok")
+
+        events = self._events(app, chat)
+        assert [(e.get("id") == "call_1", e["name"], e["status"]) for e in events] == [
+            (True, "lookup", "running"),
+            (True, "lookup", "done"),
+            # Not the helper's: reported whole when it closes, start included.
+            (False, "other", "running"),
+            (False, "other", "done"),
+        ]
+
+    def test_a_helper_the_handler_abandons_does_not_lose_what_it_held(self):
+        # A handler that breaks out of the helper leaves its generator open until
+        # it is collected. The turn stops it when the handler returns.
+        app = self._traced_app()
+        kept = []
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+
+            async def framework():
+                with tracer.start_as_current_span(
+                    "during", attributes={"openinference.span.kind": "TOOL"}
+                ):
+                    pass
+                yield {
+                    "event": "on_chat_model_stream",
+                    "data": {"chunk": SimpleNamespace(content="Hi")},
+                }
+                yield {"event": "on_tool_start", "name": "never", "run_id": "call_9"}
+
+            helper = handler_ctx.stream_langchain(framework())
+            kept.append(helper)  # not collected, so never closed
+            async for _ in helper:
+                break
+            assert handler_ctx._helper_calls._active
+            return AgentResponse.text(text="ok")
+
+        events = self._events(app, chat)
+        assert [(e["name"], e["status"]) for e in events] == [
+            ("during", "running"),
+            ("during", "done"),
+        ]
+
+    def test_a_tool_the_stream_helper_does_not_report_stays_visible(self):
+        # A tool traced on its own, before, while or after a helper reads, is not
+        # the helper's call: using a helper must not hide it.
+        app = self._traced_app()
+
+        def traced(tracer, name):
+            with tracer.start_as_current_span(
+                name, attributes={"openinference.span.kind": "TOOL"}
+            ):
+                pass
+
+        async def chat(request):
+            from hopsworks_agents.protocol.autoevents import current_context
+
+            handler_ctx = current_context.get(None)
+            tracer = app.tracer_provider.get_tracer("framework")
+
+            async def framework():
+                traced(tracer, "during")
+                for event in self._tool_events("lookup", "call_1"):
+                    yield event
+
+            traced(tracer, "before")
+            async for _ in handler_ctx.stream_langchain(framework()):
+                pass
+            traced(tracer, "after")
+            return AgentResponse.text(text="ok")
+
+        events = self._events(app, chat)
+        assert [(e["name"], e["status"]) for e in events] == [
+            ("before", "running"),
+            ("before", "done"),
+            ("lookup", "running"),
+            ("lookup", "done"),
+            # Held while the helper read, since it could have been the helper's.
+            ("during", "running"),
+            ("during", "done"),
+            ("after", "running"),
+            ("after", "done"),
+        ]
+
+    def test_the_langchain_instrumentation_and_the_stream_helper_report_a_tool_once(
+        self,
+    ):
+        pytest.importorskip("openinference.instrumentation.langchain")
+        pytest.importorskip("langchain_core")
+        from langchain_core.runnables import RunnableLambda
+        from langchain_core.tools import StructuredTool
+        from openinference.instrumentation.langchain import LangChainInstrumentor
+
+        app = self._traced_app()
+        instrumentor = LangChainInstrumentor()
+        instrumentor.instrument(tracer_provider=app.tracer_provider)
+        try:
+
+            def lookup(key: str) -> str:
+                """Look a key up."""
+                return f"value of {key}"
+
+            def index(key: str) -> str:
+                """Read the index."""
+                return key
+
+            tools = [StructuredTool.from_function(f) for f in (lookup, index)]
+            chain = RunnableLambda(
+                lambda key: [tool.invoke({"key": key}) for tool in tools]
+            )
+
+            async def chat(request):
+                from hopsworks_agents.protocol.autoevents import current_context
+
+                handler_ctx = current_context.get(None)
+                events = chain.astream_events("a", version="v2")
+                async for _ in handler_ctx.stream_langchain(events):
+                    pass
+                return AgentResponse.text(text="ok")
+
+            events = self._events(app, chat)
+        finally:
+            instrumentor.uninstrument()
+        assert [(e["name"], e["status"]) for e in events] == [
+            ("lookup", "running"),
+            ("lookup", "done"),
+            ("index", "running"),
+            ("index", "done"),
+        ]
+
     def test_a_tool_the_handler_never_claims_is_still_reported(self):
         app = self._traced_app()
 
@@ -4834,3 +5570,882 @@ class TestATrialKeepsItsBindingAcrossTurns:
         client.post("/v1/chat", json=make_request("hi", "run_7/t/1"), headers=trial)
 
         assert seen == [False, False]
+
+
+class TestAguiRun:
+    """``/v1/run``: an AG-UI run in, AG-UI events out, Hopsworks under ``hopsworks``."""
+
+    @staticmethod
+    def _echo_app(**kwargs):
+        app = AgentApp(tracing=False, **kwargs)
+        seen = {}
+
+        @app.chat
+        async def chat(request, ctx):
+            seen["request"] = request
+            seen["ctx"] = ctx
+            return AgentResponse.text(text=f"echo: {request.text}")
+
+        return app, seen
+
+    def test_every_event_is_a_valid_agui_event(self):
+        from ag_ui.core import Event
+        from pydantic import TypeAdapter
+
+        app = AgentApp(tracing=False, tool_events=True)
+
+        @app.stream
+        async def stream(request, ctx):
+            await ctx.emit_event("plan", status="running", data={"steps": 2})
+            yield "one "
+            await ctx._emit_tool_call("lookup", "running", "c1", args={"q": 1})
+            await ctx._emit_tool_call("lookup", "done", "c1", result="found")
+            await ctx.emit_event("plan", status="done")
+            yield "two"
+            yield AgentResponse.text("", usage={"input_tokens": 3, "output_tokens": 2})
+
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        adapter = TypeAdapter(Event)
+        for event in events:
+            adapter.validate_python(event)
+        # text messages never interleave with a tool call or a step
+        open_message = None
+        for event in events:
+            if event["type"] == "TEXT_MESSAGE_START":
+                assert open_message is None
+                open_message = event["messageId"]
+            elif event["type"] == "TEXT_MESSAGE_END":
+                assert event["messageId"] == open_message
+                open_message = None
+            elif event["type"].startswith(("TOOL_CALL_", "STEP_")):
+                assert open_message is None, event
+        assert open_message is None
+        assert events[-1]["usage"] == [
+            {"inputTokens": 3, "outputTokens": 2},
+        ]
+
+    def test_the_subject_and_context_come_from_forwarded_props(self):
+        app, seen = self._echo_app()
+        body = make_run(
+            "hi",
+            subject="customer-7",
+            context={"order": 42},
+            metadata={"channel": "web"},
+        )
+        body["context"] = [{"description": "locale", "value": "sv-SE"}]
+        events = parse_sse(TestClient(app).post("/v1/run", json=body).text)
+        request = seen["request"]
+        assert request.subject == "customer-7"
+        assert request.context == {"locale": "sv-SE", "order": 42}
+        assert request.metadata == {"channel": "web"}
+        assert request.run_id == "run-1"
+        result = hopsworks_result(events)
+        assert result["subject"] == "customer-7"
+        assert result["subject_source"] == "client"
+
+    def test_the_thread_is_the_conversation(self):
+        app, seen = self._echo_app()
+        events = parse_sse(
+            TestClient(app).post("/v1/run", json=make_run("hi", thread_id="t-9")).text
+        )
+        assert seen["request"].conversation_id == "t-9"
+        assert events[0]["threadId"] == "t-9"
+        assert events[-1]["threadId"] == "t-9"
+
+    def test_without_memory_the_client_sends_the_history(self):
+        app, seen = self._echo_app()
+        body = make_run("and the second?")
+        body["messages"] = [
+            {"id": "s", "role": "system", "content": "be brief"},
+            {"id": "u1", "role": "user", "content": "where is order 1?"},
+            {"id": "a1", "role": "assistant", "content": "shipped"},
+            {"id": "u2", "role": "user", "content": "and the second?"},
+        ]
+        TestClient(app).post("/v1/run", json=body)
+        request = seen["request"]
+        assert request.text == "and the second?"
+        assert request.message.id == "u2"
+        assert request.to_framework_messages() == [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "where is order 1?"},
+            {"role": "assistant", "content": "shipped"},
+            {"role": "user", "content": "and the second?"},
+        ]
+
+    def test_with_memory_the_servers_transcript_wins(self):
+        from hopsworks_agents.protocol import InMemoryAgentMemory
+
+        memory = InMemoryAgentMemory()
+        app, seen = self._echo_app(memory=memory)
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("first", thread_id="c1"))
+        body = make_run("second", thread_id="c1")
+        # a client that resends the conversation, rewritten, cannot change it
+        body["messages"] = [
+            {"id": "u1", "role": "user", "content": "something I never said"},
+            {"id": "a1", "role": "assistant", "content": "nor this"},
+            {"id": "u2", "role": "user", "content": "second"},
+        ]
+        client.post("/v1/run", json=body)
+        assert seen["request"].prior_messages == []
+        assert seen["request"].to_framework_messages() == [
+            {"role": "user", "content": "second"}
+        ]
+        assert memory.get("c1") == [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "echo: first"},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "content": "echo: second"},
+        ]
+
+    def test_a_tool_span_becomes_a_tool_call_with_its_arguments_and_result(self):
+        pytest.importorskip("opentelemetry.sdk")
+        from hopsworks_agents.protocol.autoevents import install_auto_tool_events
+        from opentelemetry.sdk.trace import TracerProvider
+
+        provider = TracerProvider()
+        app = AgentApp(tracing=False, tool_events=True)
+        app.tracer_provider = provider
+        install_auto_tool_events(provider)
+
+        @app.chat
+        async def chat(request):
+            with provider.get_tracer("framework").start_as_current_span(
+                "lookup",
+                attributes={"openinference.span.kind": "TOOL", "tool.name": "lookup"},
+            ) as span:
+                span.set_attribute("input.value", '{"order": 42}')
+                span.set_attribute("output.value", "shipped")
+            return "It shipped."
+
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        calls = [e for e in events if e["type"].startswith("TOOL_CALL_")]
+        assert [e["type"] for e in calls] == [
+            "TOOL_CALL_START",
+            "TOOL_CALL_ARGS",
+            "TOOL_CALL_END",
+            "TOOL_CALL_RESULT",
+        ]
+        assert calls[0]["toolCallName"] == "lookup"
+        assert calls[1]["delta"] == '{"order": 42}'
+        assert calls[3]["content"] == "shipped"
+        assert streamed_text(events) == "It shipped."
+
+    def test_a_failed_tool_call_says_so(self):
+        app = AgentApp(tracing=False)
+
+        @app.chat
+        async def chat(request, ctx):
+            await ctx._emit_tool_call("lookup", "running", "c1")
+            await ctx._emit_tool_call("lookup", "failed", "c1", message="timed out")
+            return "sorry"
+
+        events = parse_sse(TestClient(app).post("/v1/run", json=make_run("q")).text)
+        result = next(e for e in events if e["type"] == "TOOL_CALL_RESULT")
+        assert result["content"] == "timed out"
+        assert result["metadata"]["hopsworks"] == {"status": "failed"}
+
+
+class TestAguiFinalText:
+    """A stream handler's final text is the answer, after whatever draft it streamed."""
+
+    @staticmethod
+    def _run(*chunks, final=None):
+        from hopsworks_agents.protocol import AgentResponse, InMemoryAgentMemory
+
+        memory = InMemoryAgentMemory()
+        app = AgentApp(tracing=False, memory=memory)
+
+        @app.stream
+        async def stream(request, ctx):
+            for chunk in chunks:
+                yield chunk
+            if final is not None:
+                yield AgentResponse.text(final)
+
+        events = parse_sse(
+            TestClient(app).post("/v1/run", json=make_run("q", thread_id="c1")).text
+        )
+        return events, memory.get("c1")[-1]["content"]
+
+    def test_a_final_text_that_rewrites_the_draft_rides_in_the_result(self):
+        events, kept = self._run("draft answer", final="corrected answer")
+        assert streamed_text(events) == "draft answer"
+        assert hopsworks_result(events)["text"] == "corrected answer" == kept
+
+    def test_a_final_text_that_extends_the_draft_streams_the_rest(self):
+        events, kept = self._run("Hello", final="Hello, world")
+        assert streamed_text(events) == "Hello, world" == kept
+        assert "text" not in hopsworks_result(events)
+
+    def test_a_final_text_equal_to_the_draft_adds_nothing(self):
+        events, kept = self._run("same", final="same")
+        assert streamed_text(events) == "same" == kept
+        assert "text" not in hopsworks_result(events)
+
+
+class TestSharedPendingQuestions:
+    """What a paused conversation waits on lives in the memory store, so every replica sees it."""
+
+    @staticmethod
+    def _replica(url, calls, fail=None):
+        from hopsworks_agents.protocol import ManagedMemoryService
+
+        # two AgentApps over one database are two replicas of one deployment
+        app = AgentApp(
+            tracing=False, memory=ManagedMemoryService(url, deployment_id="7")
+        )
+
+        @app.chat
+        async def chat(request, ctx):
+            answer = ctx.interrupt("Refund 40 EUR?", key="refund-42")
+            if fail is not None and fail():
+                raise RuntimeError("payment service down")
+            calls.append((request.context.get("account"), answer.payload))
+            return "Refunded."
+
+        return app
+
+    @staticmethod
+    def _answer(thread, payload=True):
+        body = make_run("", thread_id=thread)
+        body["messages"] = []
+        body["resume"] = [
+            {"interruptId": "refund-42", "status": "resolved", "payload": payload}
+        ]
+        return body
+
+    def _pending(self, url, thread):
+        from hopsworks_agents.protocol import ManagedMemoryService
+
+        return (
+            ManagedMemoryService(url, deployment_id="7")
+            ._pending_questions()
+            ._get(thread)
+        )
+
+    def test_another_replica_answers_the_question_and_the_record_is_deleted(
+        self, tmp_path
+    ):
+        url = f"sqlite:///{tmp_path}/memory.db"
+        calls = []
+        one = TestClient(self._replica(url, calls))
+        two = TestClient(self._replica(url, calls))
+        paused = parse_sse(
+            one.post(
+                "/v1/run",
+                json=make_run(
+                    "refund order 42", thread_id="c1", context={"account": "c-7"}
+                ),
+            ).text
+        )
+        assert paused[-1]["outcome"]["type"] == "interrupt"
+        assert self._pending(url, "c1") is not None
+
+        events = parse_sse(two.post("/v1/run", json=self._answer("c1")).text)
+        assert streamed_text(events) == "Refunded."
+        # the replay is the paused request, context and all
+        assert calls == [("c-7", True)]
+        # answered: nothing is left waiting, and the same answer is refused
+        assert self._pending(url, "c1") is None
+        assert one.post("/v1/run", json=self._answer("c1")).status_code == 409
+        assert calls == [("c-7", True)]
+
+    def test_a_resume_another_replica_holds_is_refused(self, tmp_path):
+        url = f"sqlite:///{tmp_path}/memory.db"
+        calls = []
+        one = TestClient(self._replica(url, calls))
+        one.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        # another replica has claimed it and is replaying the turn right now
+        pending = self._pending(url, "c1")
+        from hopsworks_agents.protocol import ManagedMemoryService
+
+        store = ManagedMemoryService(url, deployment_id="7")._pending_questions()
+        assert store._claim("c1", pending.version)
+        refused = one.post("/v1/run", json=self._answer("c1"))
+        assert refused.status_code == 409
+        assert refused.json()["detail"]["code"] == "resume_in_progress"
+        assert calls == []
+
+    def test_a_resume_that_fails_gives_the_question_back(self, tmp_path):
+        url = f"sqlite:///{tmp_path}/memory.db"
+        calls, failing = [], [True]
+        client = TestClient(self._replica(url, calls, fail=lambda: failing[0]))
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        failed = parse_sse(client.post("/v1/run", json=self._answer("c1")).text)
+        assert failed[-1]["type"] == "RUN_ERROR"
+        pending = self._pending(url, "c1")
+        assert pending is not None and not pending.claimed
+        failing[0] = False
+        events = parse_sse(client.post("/v1/run", json=self._answer("c1")).text)
+        assert streamed_text(events) == "Refunded."
+        assert self._pending(url, "c1") is None
+
+    def test_a_resume_the_handler_reports_failed_gives_the_question_back(
+        self, tmp_path
+    ):
+        # a failed turn has not answered: clearing the question here left the
+        # person a 409 nothing_to_resume when they tried again
+        from hopsworks_agents.protocol import AgentResponse, ManagedMemoryService
+
+        url = f"sqlite:///{tmp_path}/memory.db"
+        failing = [True]
+        app = AgentApp(
+            tracing=False, memory=ManagedMemoryService(url, deployment_id="7")
+        )
+
+        @app.chat
+        async def chat(request, ctx):
+            ctx.interrupt("Refund 40 EUR?", key="refund-42")
+            if failing[0]:
+                failed = AgentResponse.text(
+                    "The payment service is down.", conversation_id=ctx.conversation_id
+                )
+                failed.status = "failed"
+                return failed
+            return "Refunded."
+
+        client = TestClient(app)
+        for route in ("/v1/run", "/v1/chat"):
+            thread = f"c-{route[4:]}"
+            failing[0] = True
+            client.post("/v1/run", json=make_run("refund order 42", thread_id=thread))
+            if route == "/v1/run":
+                failed = parse_sse(client.post(route, json=self._answer(thread)).text)
+                assert failed[-1]["type"] == "RUN_ERROR"
+            else:
+                failed = client.post(
+                    route,
+                    json={
+                        "conversation_id": thread,
+                        "resume": [
+                            {
+                                "interrupt_id": "refund-42",
+                                "status": "resolved",
+                                "payload": True,
+                            }
+                        ],
+                    },
+                )
+                assert failed.json()["status"] == "failed"
+            pending = self._pending(url, thread)
+            assert pending is not None and not pending.claimed, route
+            failing[0] = False
+            again = parse_sse(client.post("/v1/run", json=self._answer(thread)).text)
+            assert streamed_text(again) == "Refunded.", route
+            assert self._pending(url, thread) is None
+
+    def test_a_question_that_cannot_be_recorded_is_not_asked(
+        self, tmp_path, monkeypatch
+    ):
+        # The insert's fallback (another replica inserted first: update theirs)
+        # must not swallow an insert that failed for its own reason: the
+        # question would go out unrecorded, and its answer get nothing_to_resume.
+        from datetime import datetime, timedelta, timezone
+
+        from hopsworks_agents.protocol import ManagedMemoryService
+
+        url = f"sqlite:///{tmp_path}/memory.db"
+        memory = ManagedMemoryService(url, deployment_id="7")
+        app = AgentApp(tracing=False, memory=memory)
+
+        @app.chat
+        async def chat(request, ctx):
+            ctx.interrupt("Refund 40 EUR?", key="refund-42")
+            return "ok"
+
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("warm up", thread_id="c0"))
+        store = memory._pending_questions()
+        # the row is new (the first UPDATE matches nothing) and the INSERT breaks
+        # for a reason of its own, so the fallback UPDATE matches nothing either
+        broken = store._table
+
+        def insert_breaks(*_args, **_kwargs):
+            raise RuntimeError("connection lost")
+
+        monkeypatch.setattr(broken, "insert", insert_breaks)
+        with pytest.raises(RuntimeError, match="connection lost"):
+            store._put("c1", "{}", datetime.now(timezone.utc) + timedelta(hours=1))
+        # and over the wire: 503 pending_unavailable, not a question
+        events = parse_sse(
+            client.post(
+                "/v1/run", json=make_run("refund order 42", thread_id="c1")
+            ).text
+        )
+        assert events[-1]["type"] == "RUN_ERROR", kinds(events)
+        assert events[-1]["code"] == "pending_unavailable"
+
+    def test_a_new_message_moves_the_conversation_on(self, tmp_path):
+        from hopsworks_agents.protocol import ManagedMemoryService
+
+        url = f"sqlite:///{tmp_path}/memory.db"
+        app = AgentApp(
+            tracing=False, memory=ManagedMemoryService(url, deployment_id="7")
+        )
+
+        @app.chat
+        async def chat(request, ctx):
+            if "refund" in request.text:
+                ctx.interrupt("Refund 40 EUR?", key="refund-42")
+            return "ok"
+
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        assert self._pending(url, "c1") is not None
+        # the person asks something else instead of answering
+        client.post("/v1/run", json=make_run("never mind", thread_id="c1"))
+        assert self._pending(url, "c1") is None
+
+    def test_deleting_the_conversation_deletes_what_it_waited_on(self, tmp_path):
+        from hopsworks_agents.protocol import ManagedMemoryService
+
+        url = f"sqlite:///{tmp_path}/memory.db"
+        client = TestClient(self._replica(url, []))
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        ManagedMemoryService(url, deployment_id="7").clear("c1")
+        assert self._pending(url, "c1") is None
+
+    def test_another_deployments_record_is_not_seen(self, tmp_path):
+        from hopsworks_agents.protocol import ManagedMemoryService
+
+        url = f"sqlite:///{tmp_path}/memory.db"
+        TestClient(self._replica(url, [])).post(
+            "/v1/run", json=make_run("refund order 42", thread_id="c1")
+        )
+        other = ManagedMemoryService(url, deployment_id="8")._pending_questions()
+        assert other._get("c1") is None
+
+
+class TestProcessPending:
+    """The in-process record a conversation waits on, for agents without a shared store."""
+
+    def test_a_claim_names_the_version_it_read(self):
+        from hopsworks_agents.protocol.pending import _ProcessPending
+
+        store = _ProcessPending()
+        store._put("c1", "{}", _far())
+        version = store._get("c1").version
+        assert store._claim("c1", version)
+        # a second resume that read the same version loses
+        assert not store._claim("c1", version)
+        assert store._get("c1").claimed
+        store._release("c1")
+        assert not store._get("c1").claimed
+
+    def test_a_claim_past_its_lease_can_be_taken_again(self):
+        from datetime import timedelta
+
+        from hopsworks_agents.protocol import pending as module
+
+        store = module._ProcessPending()
+        store._put("c1", "{}", _far())
+        version = store._get("c1").version
+        assert store._claim("c1", version)
+        store._rows["c1"]["claimed_at"] -= module.CLAIM_LEASE + timedelta(seconds=1)
+        # the replica holding it died mid-turn
+        current = store._get("c1")
+        assert not current.claimed
+        assert store._claim("c1", current.version)
+
+    def test_an_expired_record_is_gone(self):
+        from datetime import datetime, timedelta
+
+        from hopsworks_agents.protocol.pending import _ProcessPending
+
+        store = _ProcessPending()
+        store._put("c1", "{}", datetime(2000, 1, 1) + timedelta(days=1))
+        assert store._get("c1") is None
+
+
+def _far():
+    from datetime import datetime
+
+    return datetime(2999, 1, 1)
+
+
+class TestInterrupts:
+    """``ctx.interrupt``: pause a turn to ask a person, and go on with their answer."""
+
+    SCHEMA = {
+        "type": "object",
+        "properties": {"approved": {"type": "boolean"}},
+        "required": ["approved"],
+    }
+
+    def _refund_app(self, memory=None, **interrupt):
+        app = AgentApp(tracing=False, memory=memory)
+        calls = {"handler": 0, "refunded": 0}
+
+        @app.chat
+        async def chat(request, ctx):
+            calls["handler"] += 1
+            answer = ctx.interrupt(
+                "Refund 40 EUR to order 42?",
+                key="refund-42",
+                response_schema=self.SCHEMA,
+                **interrupt,
+            )
+            if answer.cancelled:
+                return "Left as it is."
+            if not answer.payload.get("approved"):
+                return "No refund, then."
+            calls["refunded"] += 1
+            return "Refunded."
+
+        return app, calls
+
+    @staticmethod
+    def _resume(thread, *answers, text="refund order 42"):
+        body = make_run(text, thread_id=thread)
+        body["resume"] = [
+            {"interruptId": i, "status": status, **({"payload": p} if p else {})}
+            for i, status, p in answers
+        ]
+        return body
+
+    def test_a_run_pauses_with_the_question(self):
+        from ag_ui.core import Event
+        from pydantic import TypeAdapter
+
+        app, calls = self._refund_app()
+        events = parse_sse(
+            TestClient(app)
+            .post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+            .text
+        )
+        for event in events:
+            TypeAdapter(Event).validate_python(event)
+        assert kinds(events) == ["RUN_STARTED", "RUN_FINISHED"]
+        outcome = events[-1]["outcome"]
+        assert outcome["type"] == "interrupt"
+        [question] = outcome["interrupts"]
+        assert question["id"] == "refund-42"
+        assert question["reason"] == "confirmation"
+        assert question["message"] == "Refund 40 EUR to order 42?"
+        assert question["responseSchema"] == self.SCHEMA
+        assert calls == {"handler": 1, "refunded": 0}
+
+    def test_the_answer_resumes_the_turn(self):
+        from hopsworks_agents.protocol import InMemoryAgentMemory
+
+        memory = InMemoryAgentMemory()
+        app, calls = self._refund_app(memory=memory)
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        # the client answers without resending the question: the agent kept it
+        body = self._resume("c1", ("refund-42", "resolved", {"approved": True}))
+        body["messages"] = []
+        events = parse_sse(client.post("/v1/run", json=body).text)
+        assert streamed_text(events) == "Refunded."
+        assert "outcome" not in events[-1] or events[-1]["outcome"]["type"] == "success"
+        assert calls == {"handler": 2, "refunded": 1}
+        # the paused run is not a turn of its own: the question is asked once
+        assert memory.get("c1") == [
+            {"role": "user", "content": "refund order 42"},
+            {"role": "assistant", "content": "Refunded."},
+        ]
+
+    def test_a_refusal_and_a_cancellation_reach_the_handler(self):
+        app, calls = self._refund_app()
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        no = self._resume("c1", ("refund-42", "resolved", {"approved": False}))
+        assert streamed_text(parse_sse(client.post("/v1/run", json=no).text)) == (
+            "No refund, then."
+        )
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c2"))
+        cancel = self._resume("c2", ("refund-42", "cancelled", None))
+        assert streamed_text(parse_sse(client.post("/v1/run", json=cancel).text)) == (
+            "Left as it is."
+        )
+        assert calls["refunded"] == 0
+
+    def test_an_answer_is_taken_only_by_the_question_it_was_given_for(self):
+        # The replay is not deterministic: the order's amount moved while the turn
+        # was paused, so the same key asks a different question, which the earlier
+        # approval must not answer.
+        app = AgentApp(tracing=False)
+        amount = {"value": 40}
+        calls = {"refunded": 0}
+
+        @app.chat
+        async def chat(request, ctx):
+            answer = ctx.interrupt(
+                f"Refund {amount['value']} EUR to order 42?",
+                key="refund-42",
+                response_schema=self.SCHEMA,
+            )
+            if answer.cancelled or not answer.payload.get("approved"):
+                return "No refund, then."
+            calls["refunded"] += 1
+            return f"Refunded {amount['value']}."
+
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        amount["value"] = 4000
+        again = parse_sse(
+            client.post(
+                "/v1/run",
+                json=self._resume("c1", ("refund-42", "resolved", {"approved": True})),
+            ).text
+        )
+        outcome = again[-1]["outcome"]
+        assert outcome["type"] == "interrupt", again[-1]
+        assert outcome["interrupts"][0]["message"] == "Refund 4000 EUR to order 42?"
+        assert calls["refunded"] == 0, "the approval of 40 refunded 4000"
+        # the new question, answered, is the one that refunds
+        taken = parse_sse(
+            client.post(
+                "/v1/run",
+                json=self._resume("c1", ("refund-42", "resolved", {"approved": True})),
+            ).text
+        )
+        assert streamed_text(taken) == "Refunded 4000."
+        assert calls["refunded"] == 1
+
+    def test_a_disconnect_during_a_resume_keeps_the_claim_until_the_action_ends(self):
+        # A plain def handler runs in a thread a cancel does not stop: the approved
+        # action goes on after the client hung up, so the claim is kept until it
+        # ends, and a retry of the resume meanwhile is refused rather than run twice.
+        import threading
+
+        from hopsworks_agents.protocol.agui import RunStream
+        from hopsworks_agents.protocol.models import ResumeAnswer
+
+        app = AgentApp(tracing=False)
+        gate = threading.Event()
+        calls = {"refunded": 0}
+
+        @app.chat
+        def chat(request, ctx):
+            answer = ctx.interrupt("Refund 40 EUR to order 42?", key="refund-42")
+            assert answer.resolved
+            gate.wait(10)  # the action, still running when the client hangs up
+            calls["refunded"] += 1
+            return "Refunded."
+
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        answers = [
+            ResumeAnswer(
+                interrupt_id="refund-42", status="resolved", payload={"approved": True}
+            )
+        ]
+
+        class _Raw:
+            headers: dict = {}
+
+            async def is_disconnected(self):
+                return False
+
+        async def scenario():
+            replay = await app._check_resume("c1", answers, "r2")
+            ctx = app._prepare(replay)
+            ctx._claimed = True
+            await app._open_turn(ctx)
+            agen = app._run_events(ctx, _Raw(), RunStream("c1", "r2"))
+            await agen.__anext__()  # RUN_STARTED
+            # the next event is awaited while the handler is at the action; the
+            # client hangs up, which Starlette reports by cancelling that await
+            waiting = asyncio.ensure_future(agen.__anext__())
+            await asyncio.sleep(0.05)
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            # a retry while the action runs: the claim is still held
+            with pytest.raises(AgentError) as refused:
+                await app._check_resume("c1", answers, "r3")
+            assert refused.value.code == "resume_in_progress"
+            assert calls["refunded"] == 0
+            gate.set()  # the action ends
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if calls["refunded"] and not app_module._DETACHED:
+                    break
+            # settled from the handler's end: answered, so the record is gone
+            with pytest.raises(AgentError) as gone:
+                await app._check_resume("c1", answers, "r4")
+            assert gone.value.code == "nothing_to_resume"
+
+        asyncio.run(scenario())
+        assert calls["refunded"] == 1
+
+    def test_a_resume_must_answer_what_was_asked(self):
+        app, _ = self._refund_app()
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        unknown = client.post(
+            "/v1/run", json=self._resume("c1", ("refund-43", "resolved", {"a": 1}))
+        )
+        assert unknown.status_code == 400
+        assert unknown.json()["detail"]["code"] == "unanswered_interrupts"
+        extra = client.post(
+            "/v1/run",
+            json=self._resume(
+                "c1",
+                ("refund-42", "resolved", {"approved": True}),
+                ("refund-43", "resolved", {"approved": True}),
+            ),
+        )
+        assert extra.json()["detail"]["code"] == "unknown_interrupt"
+
+    def test_an_expired_question_cannot_be_answered(self):
+        app, _ = self._refund_app(expires_in=-1)
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        late = client.post(
+            "/v1/run",
+            json=self._resume("c1", ("refund-42", "resolved", {"approved": True})),
+        )
+        assert late.status_code == 400
+        assert late.json()["detail"]["code"] == "interrupt_expired"
+
+    def test_a_question_without_a_key_is_named_by_its_place(self):
+        app = AgentApp(tracing=False)
+
+        @app.chat
+        async def chat(request, ctx):
+            first = ctx.interrupt("Name?", reason="input_required")
+            second = ctx.interrupt("Email?", reason="input_required")
+            return f"{first.payload} <{second.payload}>"
+
+        client = TestClient(app)
+        events = parse_sse(
+            client.post("/v1/run", json=make_run("sign me up", thread_id="c1")).text
+        )
+        assert events[-1]["outcome"]["interrupts"][0]["id"] == "interrupt-0"
+        events = parse_sse(
+            client.post(
+                "/v1/run", json=self._resume("c1", ("interrupt-0", "resolved", "Dana"))
+            ).text
+        )
+        assert events[-1]["outcome"]["interrupts"][0]["id"] == "interrupt-1"
+        events = parse_sse(
+            client.post(
+                "/v1/run",
+                # only what is open: the first answer is kept by the agent
+                json=self._resume(
+                    "c1", ("interrupt-1", "resolved", "dana@example.com")
+                ),
+            ).text
+        )
+        assert streamed_text(events) == "Dana <dana@example.com>"
+
+    def test_a_streamed_answer_is_closed_before_the_pause(self):
+        app = AgentApp(tracing=False)
+
+        @app.stream
+        async def stream(request, ctx):
+            yield "Let me check. "
+            ctx.interrupt("Go ahead?")
+            yield "never"
+
+        events = parse_sse(
+            TestClient(app).post("/v1/run", json=make_run("q", thread_id="c1")).text
+        )
+        assert kinds(events) == [
+            "RUN_STARTED",
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+            "RUN_FINISHED",
+        ]
+        assert events[-1]["outcome"]["type"] == "interrupt"
+
+    def test_the_json_route_pauses_and_resumes_too(self):
+        app, calls = self._refund_app()
+        client = TestClient(app)
+        paused = client.post(
+            "/v1/chat", json=make_request("refund order 42", "c1")
+        ).json()
+        assert paused["status"] == "interrupted"
+        assert paused["interrupts"][0]["id"] == "refund-42"
+        resumed = client.post(
+            "/v1/chat",
+            json={
+                "conversation_id": "c1",
+                "resume": [
+                    {
+                        "interrupt_id": "refund-42",
+                        "status": "resolved",
+                        "payload": {"approved": True},
+                    }
+                ],
+            },
+        ).json()
+        assert resumed["status"] == "completed"
+        assert resumed["message"]["content"][0]["text"] == "Refunded."
+        assert calls["refunded"] == 1
+
+    def test_a_request_with_no_message_and_nothing_to_resume_is_refused(self):
+        app, _ = self._refund_app()
+        result = TestClient(app).post("/v1/chat", json={"conversation_id": "c9"})
+        assert result.status_code == 422
+
+    def test_answers_to_a_question_never_asked_are_refused(self):
+        app, calls = self._refund_app()
+        client = TestClient(app)
+        body = self._resume("fresh", ("refund-42", "resolved", {"approved": True}))
+        for route, payload in (
+            ("/v1/run", body),
+            (
+                "/v1/chat",
+                {
+                    **make_request("refund order 42", "fresh"),
+                    "resume": [
+                        {
+                            "interrupt_id": "refund-42",
+                            "status": "resolved",
+                            "payload": {"approved": True},
+                        }
+                    ],
+                },
+            ),
+        ):
+            refused = client.post(route, json=payload)
+            assert refused.status_code == 409, route
+            assert refused.json()["detail"]["code"] == "nothing_to_resume"
+        assert calls == {"handler": 0, "refunded": 0}
+
+    def test_an_answered_question_cannot_be_answered_again(self):
+        app, calls = self._refund_app()
+        client = TestClient(app)
+        client.post("/v1/run", json=make_run("refund order 42", thread_id="c1"))
+        body = self._resume("c1", ("refund-42", "resolved", {"approved": True}))
+        assert streamed_text(parse_sse(client.post("/v1/run", json=body).text)) == (
+            "Refunded."
+        )
+        again = client.post("/v1/run", json=body)
+        assert again.status_code == 409
+        assert calls["refunded"] == 1
+
+    def test_the_replay_is_the_request_the_turn_paused_on(self):
+        app = AgentApp(tracing=False)
+        seen = []
+
+        @app.chat
+        async def chat(request, ctx):
+            seen.append((request.text, request.context["account"], request.run_id))
+            answer = ctx.interrupt("Close the account?", key="close")
+            return f"{request.context['account']}: {answer.payload}"
+
+        client = TestClient(app)
+        client.post(
+            "/v1/run",
+            json=make_run(
+                "close my account",
+                thread_id="c1",
+                run_id="run-1",
+                context={"account": "customer-7"},
+            ),
+        )
+        # only the answer: no message, no context
+        body = self._resume("c1", ("close", "resolved", "yes"))
+        body["messages"] = []
+        body["runId"] = "run-2"
+        events = parse_sse(client.post("/v1/run", json=body).text)
+        assert streamed_text(events) == "customer-7: yes"
+        assert seen == [
+            ("close my account", "customer-7", "run-1"),
+            ("close my account", "customer-7", "run-2"),
+        ]

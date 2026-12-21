@@ -69,6 +69,14 @@ def _set_enabled(name: str, enabled: bool) -> dict:
     )
 
 
+def _platform_intelligence() -> dict:
+    """Whether Platform Intelligence works in the project for the caller: `{available, mode, model, reason}`."""
+    _client = client._get_instance()
+    return _client._send_request(
+        "GET", ["project", _client._project_id, "platformIntelligence"]
+    )
+
+
 def _delete(name: str) -> None:
     """Delete a project factory; the cluster refuses while it has systems."""
     client._get_instance()._send_request("DELETE", _path(name))
