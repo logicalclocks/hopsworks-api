@@ -167,12 +167,14 @@ def _storage_quota_rows() -> list[list[str]]:
         )
     ron_db = quotas.get("ronDb")
     if ron_db:
-        # RonDB reads a size of 0 as no quota on that resource.
+        # quotaSet false means the online database has no quota; with one set, a size of 0 means
+        # no quota on that resource.
+        unset = ron_db.get("quotaSet") is False
         for label, used_key, size_key, unit in (
             ("Online store memory", "inMemoryUsageMB", "inMemorySizeMB", "MiB"),
             ("Online store disk", "diskSpaceUsageGB", "diskSpaceSizeGB", "GiB"),
         ):
-            size = ron_db.get(size_key)
+            size = 0 if unset else ron_db.get(size_key)
             rows.append([label, _usage(ron_db.get(used_key), size, unit, size == 0)])
     return rows
 

@@ -310,3 +310,16 @@ def test_project_info_says_unavailable_for_an_online_value_hopsworks_left_out(
     rows = _info_rows(result.output)
     assert rows["Online store memory"] == "use unavailable, quota 1024 MiB"
     assert rows["Online store disk"] == "unavailable"
+
+
+def test_project_info_says_no_quota_for_an_online_store_without_one(authed_config):
+    # GET /project/{id}/quotas on minihops 2026-12-21: usage only, quotaSet false.
+    unset = dict(
+        STORAGE,
+        ronDb={"quotaSet": False, "inMemoryUsageMB": 1.81, "diskSpaceUsageGB": 0.01},
+    )
+    result = _run_info(unset)
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Online store memory"] == "1.81 MiB used, no quota"
+    assert rows["Online store disk"] == "0.01 GiB used, no quota"
