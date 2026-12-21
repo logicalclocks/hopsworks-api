@@ -38,14 +38,14 @@ hops app create <slug> --path "${PWD#/hopsfs/}/app/app.py" --app-kind custom \
   --environment python-agent-pipeline --no-db-access --start [--llm <source>:<id>]
 ```
 
-When `outputs.apps` records it as this system's, update it: the same command with `--overwrite` and without `--start`, then `hops app start <slug>` when its run has ended (`STOPPED`, `FINISHED`, `KILLED`, `FAILED`, or another failure such as `INITIALIZATION_FAILED`) and `hops app redeploy <slug>` otherwise.
+When `outputs.apps` records it with the ID `hops app info <slug>` shows, it is this system's, so update it: the same command with `--overwrite` and without `--start`, then `hops app start <slug>` when its run has ended (`STOPPED`, `FINISHED`, `KILLED`, `FAILED`, or another failure such as `INITIALIZATION_FAILED`) and `hops app redeploy <slug>` otherwise.
 An app of that name this system did not create is not its to replace: ask for another name.
 When it fails, read `hops app logs <slug>`, fix the cause, and start or redeploy it.
 
 On `python-agent-pipeline` the app's agent is traced by default: each question is kept as a trace (the question, each model call with its tokens, each panel read, the answer) in the project's agent trace feature groups, and the app's page shows them under Traces.
 `--no-agent-tracing` turns that off when the request asks for it.
 
-Record `app: {status: met, name, url (hops app url <slug>), environment, llm, agent_tracing, runtime (app/version.txt)}`, `outputs.apps: [{name}]` and `dashboard: {status: met, kind: custom, pages: [...]}`.
+Record `app: {status: met, name, url (hops app url <slug>), environment, llm, agent_tracing, runtime (app/version.txt)}`, `outputs.apps: [{name, id}]` with the ID `hops app info <slug>` shows, and `dashboard: {status: met, kind: custom, pages: [...]}`.
 
 ## deploy: the Superset dashboard
 
@@ -70,5 +70,6 @@ The kind stays: another kind is a new system.
 
 ## delete
 
-`hops factory system delete <slug> --assets` removes what `outputs` records (the app, the Superset dashboard by its id, the blueprint's generated feature group and job) and nothing else: `data.reads` stays, and so does an app, job or folder that `outputs` does not record, even one named after the slug or in the `app` block.
-So record each asset in `outputs` as soon as the build creates it.
+`hops factory system delete <slug> --assets` removes what `outputs` records (the app, the Superset dashboard, the blueprint's generated feature group and job), each by the id recorded beside its name, and nothing else: `data.reads` stays, and so does an app, job or folder that `outputs` does not record, even one named after the slug or in the `app` block.
+An app, job or feature group recorded without its id, or whose name another id has now, also stays: it may be one created under that name since.
+So record each asset in `outputs` with its id (`hops app info`, `hops job info`, `hops fg info --version`) as soon as the build creates it.

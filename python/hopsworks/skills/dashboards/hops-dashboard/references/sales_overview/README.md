@@ -15,7 +15,8 @@ Its build, when `requirements.reference_code` is `sales_overview`:
    The group's description says the system generated it, which is how a rerun and the system's teardown know the group is its own.
    When a group of that name exists and its description does not say so, the job fails and writes nothing: another system or a user made it, so build the dashboard under another slug.
 
-   Record the feature group and the job in `outputs` (`feature_groups: [{name: <slug>_order_lines, version: 1}]`, `jobs: [{name: <slug>-generate}]`), not in `data.reads`: this system made them, so they go with it, and the Factory draws them feeding the app.
+   Record the feature group and the job in `outputs` with the IDs `hops fg info <slug>_order_lines --version 1` and `hops job info <slug>-generate` show (`feature_groups: [{name: <slug>_order_lines, version: 1, id}]`, `jobs: [{name: <slug>-generate, id}]`), not in `data.reads`: this system made them, so they go with it, and the Factory draws them feeding the app.
+   The system's teardown deletes each only while its name still has the recorded ID.
 2. **build:** write this directory's content (`partials/`, `metrics/`, `components/`, `queries/`, `pages/`, `connection.yaml`, `theme.yaml`) into the system, its query reading the system's group, and copy the runtime into `app/`, then check (`build.md`):
 
    ```bash

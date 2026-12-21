@@ -277,20 +277,22 @@ def test_a_dashboard_keeps_the_tables_it_reads_and_deletes_what_it_made():
         "dashboard": {"kind": "superset", "dashboards": [{"name": "Sales", "id": 7}]},
         "app": {"name": "sales-overview"},
         "outputs": {
-            "apps": [{"name": "sales-overview"}],
+            "apps": [{"name": "sales-overview", "id": 31}],
             "dashboards": [{"name": "Sales", "id": 7}],
-            "feature_groups": [{"name": "sales_overview_order_lines", "version": 1}],
-            "jobs": [{"name": "sales-overview-generate"}],
+            "feature_groups": [
+                {"name": "sales_overview_order_lines", "version": 1, "id": 41}
+            ],
+            "jobs": [{"name": "sales-overview-generate", "id": "51"}],
         },
     }
 
     # Exactly what outputs records, in deletion order: nothing by name alone, since a
     # `sales-overview-...` job or Resources/sales-overview may be someone else's.
     assert _kinds(teardown.inventory(doc, "sales-overview")) == [
-        ("app", "sales-overview", None, None),
+        ("app", "sales-overview", None, 31),
         ("dashboard", "Sales", None, 7),
-        ("job", "sales-overview-generate", None, None),
-        ("feature group", "sales_overview_order_lines", 1, None),
+        ("job", "sales-overview-generate", None, 51),
+        ("feature group", "sales_overview_order_lines", 1, 41),
     ]
 
 
@@ -609,6 +611,182 @@ def test_a_superset_that_cannot_be_read_stops_the_delete(project):
 
     assert failed == "dashboard"
     assert outcomes == [("dashboard", "failed: no route to superset")]
+
+
+def _dashboard_doc(**outputs):
+    return {"requirements": {"system_type": "dashboard"}, "outputs": outputs}
+
+
+def _with_id(ident, description="", job_id=False):
+    """An item of the id `ident`; an app keeps its job's id, as the Apps API answers it."""
+    item = _item(description)
+    if job_id:
+        item._job_id = ident
+    else:
+        item.id = ident
+    return item
+
+
+SALES_GROUP = {"name": "sales_order_lines", "version": 1, "id": 41}
+
+
+def test_a_feature_group_recorded_by_id_is_kept_once_another_has_its_name(project):
+    """Group 41 was deleted by hand and finance made group 42 under its name."""
+    planned, kept = teardown.plan(
+        _dashboard_doc(feature_groups=[SALES_GROUP]), "sales", {}
+    )
+    assert (_kinds(planned), kept) == (
+        [("feature group", "sales_order_lines", 1, 41)],
+        [],
+    )
+    finance = _with_id(42, "Owned by finance.")
+    _fs(project).get_feature_group.return_value = finance
+
+    outcome = teardown.Deleter(project).delete(planned[0])
+
+    assert outcome == (
+        "kept feature group sales_order_lines v1 (id 41): "
+        "the feature group of that name is now id 42, not the recorded 41"
+    )
+    finance.delete.assert_not_called()
+
+
+def test_an_app_recorded_by_id_is_neither_stopped_nor_deleted_once_another_has_its_name(
+    project,
+):
+    planned, _ = teardown.plan(
+        _dashboard_doc(apps=[{"name": "sales", "id": 41}]), "sales", {}
+    )
+    replacement = _with_id(42, job_id=True)
+    project.get_app_api.return_value.get_app.return_value = replacement
+
+    outcome = teardown.Deleter(project).delete(planned[0])
+
+    assert outcome == (
+        "kept app sales (id 41): the app of that name is now id 42, not the recorded 41"
+    )
+    replacement.stop.assert_not_called()
+    replacement.delete.assert_not_called()
+
+
+def test_a_job_recorded_by_id_is_kept_once_another_has_its_name(project):
+    replacement = _with_id(52)
+    project.get_job_api.return_value.get_job.return_value = replacement
+
+    outcome = teardown.Deleter(project).delete(
+        teardown.Asset("job", "sales-generate", id=51)
+    )
+
+    assert outcome == (
+        "kept job sales-generate (id 51): "
+        "the job of that name is now id 52, not the recorded 51"
+    )
+    replacement.delete.assert_not_called()
+
+
+def test_a_retried_teardown_keeps_what_was_created_under_a_name_it_already_deleted(
+    project,
+):
+    """The first run deletes app 41 and stops at the job; before the retry a member creates another app named sales."""
+    doc = _dashboard_doc(
+        apps=[{"name": "sales", "id": 41}],
+        jobs=[{"name": "sales-generate", "id": 51}],
+        feature_groups=[{**SALES_GROUP, "id": 61}],
+    )
+    planned, kept = teardown.plan(doc, "sales", {})
+    assert kept == []
+    apps = project.get_app_api.return_value
+    first, job, group = _with_id(41, job_id=True), _with_id(51), _with_id(61)
+    apps.get_app.return_value = first
+    project.get_job_api.return_value.get_job.side_effect = [BROKEN, job]
+    _fs(project).get_feature_group.return_value = group
+
+    def delete():
+        deleter, outcomes = teardown.Deleter(project), []
+        failed = teardown.run(
+            [(str(a), lambda a=a: deleter.delete(a)) for a in planned],
+            lambda label, outcome: outcomes.append((label, outcome)),
+        )
+        return failed, outcomes
+
+    failed, _ = delete()
+
+    assert failed == "job sales-generate (id 51)"
+    first.stop.assert_called_once()
+    first.delete.assert_called_once()
+    group.delete.assert_not_called()
+
+    replacement = _with_id(42, job_id=True)
+    apps.get_app.return_value = replacement
+
+    assert delete() == (
+        None,
+        [
+            (
+                "app sales (id 41)",
+                "kept app sales (id 41): the app of that name is now id 42, not the recorded 41",
+            ),
+            ("job sales-generate (id 51)", "deleted"),
+            ("feature group sales_order_lines v1 (id 61)", "deleted"),
+        ],
+    )
+    replacement.stop.assert_not_called()
+    replacement.delete.assert_not_called()
+    job.delete.assert_called_once()
+    group.delete.assert_called_once()
+
+
+def test_a_dashboards_output_recorded_without_its_id_is_kept():
+    """Only the id tells a dashboard's app, job or group from one created under its name since."""
+    doc = _dashboard_doc(
+        apps=[{"name": "sales"}],
+        jobs=["sales-generate"],
+        feature_groups=[{"name": "sales_order_lines", "version": 1}],
+        dashboards=[{"name": "Sales", "id": 7}],
+    )
+
+    planned, kept = teardown.plan(doc, "sales", {})
+
+    assert _kinds(planned) == [("dashboard", "Sales", None, 7)]
+    assert kept == [
+        f"kept {asset}: outputs records no id for it, so it cannot be told from another "
+        f"{kind} of that name; if it is this system's, record the ID `{command}` shows "
+        "as `id` beside its name before deleting, or delete it yourself"
+        for asset, kind, command in [
+            ("app sales", "app", "hops app info sales"),
+            ("job sales-generate", "job", "hops job info sales-generate"),
+            (
+                "feature group sales_order_lines v1",
+                "feature group",
+                "hops fg info sales_order_lines --version 1",
+            ),
+        ]
+    ]
+
+
+def test_a_recorded_id_stands_for_the_same_asset_named_without_one():
+    """Another factory's app and written group, named in its system.yaml too, go by the id outputs records; a model's id is not a number to compare."""
+    doc = {
+        "app": {"name": "sales-app"},
+        "data": {"feature_group": "sales_orders", "version": 1},
+        "outputs": [
+            {"kind": "app", "name": "sales-app", "id": 41},
+            {"kind": "feature_group", "name": "sales_orders", "version": 1, "id": 61},
+            {"kind": "job", "name": "sales-train", "id": "51"},
+            {"kind": "model", "name": "sales_model", "version": 1, "id": 7},
+        ],
+    }
+
+    assert _kinds(teardown.inventory(doc, "sales")) == [
+        ("app", "sales-app", None, 41),
+        ("job", "sales-train", None, 51),
+        ("job", "sales-*", None, None),
+        ("model", "sales_model", 1, None),
+        ("feature group", "sales_orders", 1, 61),
+        ("feature group", "sales_orders", None, None),
+        ("environment", "sales-*-env", None, None),
+        ("directory", "Resources/sales", None, None),
+    ]
 
 
 @pytest.mark.parametrize(
