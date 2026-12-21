@@ -765,7 +765,7 @@ class SemanticProject:
         """Hand the semantic project over to another Data Owner of the Hopsworks project.
 
         The export jobs run as the owner, so they run as the new owner from then on.
-        The caller must be a Data Owner whose project role allows Semantic layer: Create & edit, and need not be the current owner, so a semantic project whose owner left the project can still be handed over.
+        The caller must be a Data Owner whose project role allows Semantic layer: Run exports, and need not be the current owner, so a semantic project whose owner left the project can still be handed over.
         Removing the owner from the project with [`Project.remove_member`][hopsworks_common.project.Project.remove_member] hands their semantic projects over as part of the removal.
         `creator` keeps naming the member who registered the semantic project.
         This object is updated in place.

@@ -313,8 +313,8 @@ def test_statistics_of_an_output_that_another_function_drops(mocker):
 
     engine_mock = training_dataset._statistics_engine
     engine_mock._compute_transformation_fn_statistics_no_save.side_effect = statistics
-    engine_mock._save_transformation_fn_statistics.side_effect = lambda values, *_: (
-        SimpleNamespace(feature_descriptive_statistics=values)
+    engine_mock._save_transformation_fn_statistics.side_effect = (
+        lambda values, *_, **__: SimpleNamespace(feature_descriptive_statistics=values)
     )
 
     frame = TransformationFunctionEngine._fit_transform_train(

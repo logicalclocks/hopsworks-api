@@ -2920,6 +2920,42 @@ class TestSpark:
         assert kwargs["transformation_context"] == {"k": "v"}
         assert kwargs["training_dataset_version"] == 1
 
+    @pytest.mark.parametrize(
+        ("version", "to_df", "is_read"),
+        [(1, True, True), (None, True, False), (1, False, False)],
+    )
+    def test_only_reading_an_existing_version_is_a_read(
+        self, mocker, version, to_df, is_read
+    ):
+        # (1, False) recreates the version's files.
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine.spark.Engine._write_options")
+        mocker.patch("hsfs.engine.spark.Engine._convert_to_default_dataframe")
+        mocker.patch("hsfs.engine.spark.Engine._write_training_dataset_single")
+        fit = mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform"
+        )
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits={},
+            location="",
+        )
+
+        spark.Engine()._write_training_dataset(
+            training_dataset=td,
+            query_obj=mocker.Mock(spec=query.Query),
+            user_write_options={},
+            save_mode="",
+            feature_view_obj=None,
+            to_df=to_df,
+            training_dataset_version=version,
+        )
+
+        assert fit.call_args.kwargs["is_read"] is is_read
+
     def test_write_training_dataset_writes_fit_and_transform_result(self, mocker):
         # The writer receives the dataset returned by
         # TransformationFunctionEngine._fit_and_transform; no transformation is
@@ -7026,6 +7062,7 @@ class TestSpark:
             label_encoder_features,
             feature_dataframe,
             feature_view_obj,
+            is_read=False,
         ):
             profiled_partitions.append(feature_dataframe.rdd.getNumPartitions())
             return mocker.Mock(
@@ -7240,7 +7277,7 @@ class TestSpark:
             )
         )
         statistics_engine._save_transformation_fn_statistics.side_effect = (
-            lambda values, *_: mocker.Mock(feature_descriptive_statistics=values)
+            lambda values, *_, **__: mocker.Mock(feature_descriptive_statistics=values)
         )
 
         result = TransformationFunctionEngine._fit_transform_train(
