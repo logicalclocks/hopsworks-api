@@ -147,7 +147,10 @@ def graph_of(module, name, statistics, context):
         hopsworks_udf=getattr(module, name)("x"),
         transformation_type=TransformationType.MODEL_DEPENDENT,
     )
-    if tf.hopsworks_udf.statistics_required:
+    if isinstance(statistics, dict):
+        # Without the JSON of FeatureDescriptiveStatistics, which has no dates.
+        tf.transformation_statistics = statistics
+    elif tf.hopsworks_udf.statistics_required:
         tf.transformation_statistics = [statistics]
     if context is not None:
         tf.transformation_context = context
@@ -276,6 +279,19 @@ OTHER_TYPES = [
     ([1, 2], [False, True, None]),
     ([False, True], [0]),
 ]
+# A date never equals a time stamp, at noon or at midnight.
+TEMPORAL_TYPES = [
+    (
+        [datetime.date(2026, 1, 1), datetime.date(2026, 1, 2)],
+        [datetime.datetime(2026, 1, 1, 12)],
+    ),
+    ([datetime.date(2026, 1, 1)], [datetime.datetime(2026, 1, 1)]),
+    ([datetime.datetime(2026, 1, 1), None], [datetime.date(2026, 1, 1)]),
+    (
+        [datetime.date(2026, 1, 1), datetime.date(2026, 1, 3)],
+        [datetime.date(2026, 1, 1), datetime.date(2026, 1, 2)],
+    ),
+]
 
 
 @pytest.mark.parametrize("name", ["label_encoder", "one_hot_encoder"])
@@ -294,6 +310,23 @@ def test_encoders_of_other_types(python_engine, name, data, unique):
             transform(reference_graph, frame.iloc[[row]], None).to_dict("records")[0]
             for row in range(len(frame))
         ],
+    )
+
+
+@pytest.mark.parametrize("name", ["label_encoder", "one_hot_encoder"])
+@pytest.mark.parametrize(("data", "unique"), TEMPORAL_TYPES)
+def test_encoders_of_dates_and_time_stamps(python_engine, name, data, unique):
+    """Statistics computed in memory can hold dates and time stamps, where those read from the backend hold text."""
+    frame = pd.DataFrame({"x": data})
+    statistics = {"feature": {"extended_statistics": {"unique_values": unique}}}
+
+    assert_same(
+        transform(graph_of(arrow, name, statistics, None), frame, None).to_dict(
+            "records"
+        ),
+        transform(graph_of(reference, name, statistics, None), frame, None).to_dict(
+            "records"
+        ),
     )
 
 

@@ -88,6 +88,10 @@ class TransformationExecutionDAG:
         # TopologicalSorter consumes. Built once here and reused for the static
         # order below and for every streaming sorter handed out at execution.
         self._id_dependencies: dict[int, list[int]] = {}
+        self._map_output_to_tfs: dict[
+            str, transformation_function.TransformationFunction
+        ] = {}
+        # Filled on first use: loading the metadata of a feature view does not need pyarrow.
         self._arrow_input_types: dict[int, dict[str, pa.DataType | None]] = {}
         self._has_pandas_udf = False
 
@@ -194,11 +198,7 @@ class TransformationExecutionDAG:
             tf.hopsworks_udf.execution_mode == UDFExecutionMode.PANDAS
             for tf in transformation_functions
         )
-        self._arrow_input_types = {
-            id(tf): self._resolve_input_types(tf, map_output_to_tfs, feature_types)
-            for tf in transformation_functions
-            if tf.hopsworks_udf.execution_mode == UDFExecutionMode.ARROW
-        }
+        self._map_output_to_tfs = map_output_to_tfs
 
     def __reduce__(self):
         # Without the schema: the ambiguity warnings were given when the graph was first built.
@@ -249,8 +249,19 @@ class TransformationExecutionDAG:
     def _input_types(
         self, tf: transformation_function.TransformationFunction
     ) -> dict[str, pa.DataType | None] | None:
-        """Arrow types of the inputs of `tf` by feature name, or `None` when it is not an Arrow UDF."""
-        return self._arrow_input_types.get(id(tf))
+        """Arrow types of the inputs of `tf` by feature name, or `None` when it is not an Arrow UDF.
+
+        Raises:
+            ModuleNotFoundError: If pyarrow is not installed.
+        """
+        if tf.hopsworks_udf.execution_mode != UDFExecutionMode.ARROW:
+            return None
+        types = self._arrow_input_types.get(id(tf))
+        if types is None:
+            types = self._arrow_input_types[id(tf)] = self._resolve_input_types(
+                tf, self._map_output_to_tfs, self._feature_types
+            )
+        return types
 
     @property
     def nodes(self) -> list[transformation_function.TransformationFunction]:

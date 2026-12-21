@@ -457,6 +457,55 @@ class TestPythonEngine:
 
         assert str(result["y"].dtype) == "int64"
 
+    @pytest.mark.parametrize("n_processes", [1, 2])
+    def test_missing_integer_is_an_integer_as_online(self, python_engine, n_processes):
+        """A pandas read of a BIGINT with a missing value is float64."""
+
+        @udf(float, mode="arrow")
+        def half(x):
+            return pc.divide(x, 2)
+
+        types = {"x": "bigint"}
+
+        offline = apply(
+            [half("x").alias("h")],
+            pd.DataFrame({"x": [3.0, np.nan]}),
+            types,
+            n_processes=n_processes,
+        )
+        online = apply(
+            [half("x").alias("h")], [{"x": 3}, {"x": None}], types, online=True
+        )
+
+        assert offline["h"][0] == online[0]["h"] == 1.0
+        assert pd.isna(offline["h"][1])
+        assert math.isnan(online[1]["h"])
+
+    def test_fraction_in_an_integer_column_is_not_truncated(self, python_engine):
+        @udf(int, mode="arrow")
+        def same(x):
+            return x
+
+        with pytest.raises(
+            TransformationFunctionException, match="feature 'x' of type int64"
+        ):
+            apply([same("x")], pd.DataFrame({"x": [1.5]}), {"x": "bigint"})
+
+    @needs_polars
+    def test_polars_column_has_the_declared_type(self, python_engine, calls):
+        @udf(int, mode="arrow")
+        def record(x):
+            CALLS.append(x.type)  # noqa: F821
+            return x
+
+        apply(
+            [record("x").alias("y")],
+            pl.DataFrame({"x": [1, None]}, schema={"x": pl.Int32}),
+            {"x": "bigint"},
+        )
+
+        assert calls == [pa.int64()]
+
     def test_categorical_feature(self, python_engine):
         @udf(str, mode="arrow")
         def upper(x):
@@ -720,6 +769,103 @@ class TestOnline:
 
         assert together == alone
 
+    @pytest.mark.parametrize(
+        ("feature_type", "value"),
+        [
+            ("struct<CustomerID:bigint>", {"CustomerID": 7}),
+            ("struct<Outer:struct<InnerID:bigint>>", {"Outer": {"InnerID": 7}}),
+        ],
+    )
+    def test_struct_field_names_keep_their_case(
+        self, python_engine, feature_type, value
+    ):
+        @udf(int, mode="arrow")
+        def leaf(x):
+            while pa.types.is_struct(x.type):
+                x = pc.struct_field(x, [0])
+            return x
+
+        types = {"x": feature_type}
+
+        online = apply(
+            [leaf("x").alias("y")], [{"x": value}, {"x": None}], types, online=True
+        )
+        offline = apply(
+            [leaf("x").alias("y")], pd.DataFrame({"x": [value, None]}), types
+        )
+
+        assert [row["y"] for row in online] == [7, None]
+        assert offline["y"][0] == 7
+        assert pd.isna(offline["y"][1])
+
+    def test_struct_field_the_type_lacks(self, python_engine):
+        @udf(int, mode="arrow")
+        def first(x):
+            return pc.struct_field(x, [0])
+
+        with pytest.raises(TransformationFunctionException, match="are not in"):
+            apply(
+                [first("x")],
+                {"x": {"CustomerID": 7, "Other": 1}},
+                {"x": "struct<CustomerID:bigint>"},
+                online=True,
+            )
+
+    @pytest.mark.parametrize(
+        ("feature_type", "values"),
+        [
+            ("map<string,bigint>", [{"a": 1, "b": 2}, {}, None]),
+            ("map<string,map<string,bigint>>", [{"a": {"b": 2}}, {"a": {}}, None]),
+            ("array<map<string,bigint>>", [[{"a": 1}, None], [], None]),
+            (
+                "struct<Counts:map<string,bigint>>",
+                [{"Counts": {"a": 1}}, {"Counts": None}, None],
+            ),
+        ],
+    )
+    def test_maps(self, python_engine, calls, feature_type, values):
+        @udf(bool, mode="arrow")
+        def record(x):
+            CALLS.append(x)  # noqa: F821
+            return pc.is_valid(x)
+
+        types = {"x": feature_type}
+
+        apply([record("x").alias("v")], [{"x": v} for v in values], types, online=True)
+        apply([record("x").alias("v")], pd.DataFrame({"x": values}), types)
+
+        expected = pa.array(values, type=calls[0].type)
+        assert [array.to_pylist() for array in calls] == [expected.to_pylist()] * 2
+
+    def test_map_of_pairs_as_pandas_holds_it(self, python_engine, calls):
+        @udf(bool, mode="arrow")
+        def record(x):
+            CALLS.append(x)  # noqa: F821
+            return pc.is_valid(x)
+
+        apply(
+            [record("x").alias("v")],
+            pd.DataFrame({"x": [[("a", 1)], [], None]}),
+            {"x": "map<string,bigint>"},
+        )
+
+        assert calls[0].to_pylist() == [[("a", 1)], [], None]
+
+    def test_map_value_that_does_not_fit_is_not_truncated(self, python_engine):
+        @udf(bool, mode="arrow")
+        def valid(x):
+            return pc.is_valid(x)
+
+        with pytest.raises(
+            TransformationFunctionException, match="of type map<string, int64>"
+        ):
+            apply(
+                [valid("x")],
+                {"x": {"a": 1.5}},
+                {"x": "map<string,bigint>"},
+                online=True,
+            )
+
     def test_error_of_the_function_is_kept(self, python_engine, mocker):
         mocker.patch("hopsworks_common.client._get_instance")
 
@@ -922,6 +1068,16 @@ class TestInputTypes:
                 "amount": pa.float64(),
                 "balance": None,
             }
+
+    def test_metadata_needs_no_pyarrow_until_the_function_runs(self, monkeypatch):
+        (tf,) = model_dependent(ratio_pa("amount", "balance"))
+        monkeypatch.setattr("hopsworks_common.decorators.HAS_PYARROW", False)
+
+        graph = TransformationExecutionDAG([tf], feature_types={"amount": "double"})
+
+        assert graph.nodes == [tf]
+        with pytest.raises(ModuleNotFoundError):
+            graph._input_types(tf)
 
     def test_other_modes_have_none(self):
         (tf,) = model_dependent(ratio_pd("amount", "balance"))

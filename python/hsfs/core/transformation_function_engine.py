@@ -758,6 +758,7 @@ class TransformationFunctionEngine:
                         data=input_df,
                         online=online,
                         engine_type=engine_type,
+                        input_types=execution_graph._input_types(tf),
                     ),
                 )
         else:
@@ -844,6 +845,7 @@ class TransformationFunctionEngine:
                 "engine_type": engine_type,
                 # A forked worker inherits whatever context the pool was forked under, and its initializer clears that, so the request's context travels with each task instead.
                 "transformation_context": transformation_context,
+                "input_types": execution_graph._input_types(tf),
             }
             if use_shm:
                 predecessor_cols = {
@@ -1213,7 +1215,11 @@ class TransformationFunctionEngine:
         execution_engine = engine._get_instance()
         if execution_engine._check_supported_dataframe(data):
             return execution_engine._apply_udf_on_dataframe(
-                udf=udf, dataframe=data, online=online, engine_type=engine_type
+                udf=udf,
+                dataframe=data,
+                online=online,
+                engine_type=engine_type,
+                input_types=input_types,
             )
         raise exceptions.FeatureStoreException(
             f"Dataframe type {type(data)} not supported in the engine."

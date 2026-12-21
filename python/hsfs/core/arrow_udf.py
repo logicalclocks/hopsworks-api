@@ -71,19 +71,50 @@ def _arrow_type(offline_type: str | None) -> pa.DataType | None:
     if offline_type is None:
         return None
     try:
-        return _convert_offline_type_to_pyarrow_type(offline_type)
+        return _convert_offline_type_to_pyarrow_type(
+            offline_type, keep_field_names=True
+        )
     except Exception:  # noqa: BLE001 - an input of an unmapped type is inferred from its values
         return None
 
 
+def _offline_input(array: pa.Array, arrow_type: pa.DataType | None) -> pa.Array:
+    """A column of a dataframe as an input of the declared type, as online inputs have it.
+
+    pandas reads a missing integer as NaN in a float column, so without the cast a UDF would divide floats in training and integers in serving.
+    Time stamps keep the unit and time zone of the dataframe.
+    """
+    if arrow_type is not None and pa.types.is_timestamp(arrow_type):
+        return array
+    return _cast(array, arrow_type)
+
+
 @_uses_pyarrow
-def _from_pandas(series: pd.Series, function_name: str) -> pa.Array:
+def _from_pandas(
+    series: pd.Series, function_name: str, arrow_type: pa.DataType | None = None
+) -> pa.Array:
     try:
-        return _plain(pa.Array.from_pandas(series))
-    except pa.ArrowException as e:
+        if arrow_type is not None and _holds_map(arrow_type):
+            return _nested(series.tolist(), arrow_type)
+        return _offline_input(_plain(pa.Array.from_pandas(series)), arrow_type)
+    except (pa.ArrowException, TypeError, OverflowError) as e:
+        expected = f" of type {arrow_type}" if arrow_type is not None else ""
         raise _error(
             function_name,
-            f"cannot read feature '{series.name}' as an Arrow array: {e}",
+            f"cannot read feature '{series.name}'{expected} as an Arrow array: {e}",
+        ) from e
+
+
+@_uses_pyarrow
+def _from_polars(
+    series: pl.Series, function_name: str, arrow_type: pa.DataType | None = None
+) -> pa.Array:
+    try:
+        return _offline_input(_plain(series.to_arrow()), arrow_type)
+    except (pa.ArrowException, TypeError, OverflowError) as e:
+        raise _error(
+            function_name,
+            f"cannot read feature '{series.name}' of type {arrow_type} as an Arrow array: {e}",
         ) from e
 
 
@@ -106,19 +137,112 @@ def _value_type(value: Any) -> Any:
 _NESTED_TYPES = (list, tuple, dict, np.ndarray)
 
 
+def _is_list(arrow_type: pa.DataType) -> bool:
+    return pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)
+
+
+def _holds_map(arrow_type: pa.DataType) -> bool:
+    if pa.types.is_map(arrow_type):
+        return True
+    if _is_list(arrow_type):
+        return _holds_map(arrow_type.value_type)
+    if pa.types.is_struct(arrow_type):
+        return any(_holds_map(field.type) for field in arrow_type)
+    return False
+
+
+def _missing(value: Any) -> bool:
+    return (
+        value is None
+        or value is pd.NA
+        or (isinstance(value, float) and np.isnan(value))
+    )
+
+
+def _check_fields(actual: pa.DataType, declared: pa.DataType) -> None:
+    """Raise for a struct field that the declared type lacks, whose values a cast would drop without an error."""
+    if pa.types.is_struct(actual) and pa.types.is_struct(declared):
+        names = {field.name for field in declared}
+        extra = [field.name for field in actual if field.name not in names]
+        if extra:
+            raise pa.ArrowTypeError(f"fields {extra} are not in {declared}")
+        for field in actual:
+            _check_fields(field.type, declared.field(field.name).type)
+    elif _is_list(actual) and _is_list(declared):
+        _check_fields(actual.value_type, declared.value_type)
+
+
+def _cast(array: pa.Array, arrow_type: pa.DataType | None) -> pa.Array:
+    if arrow_type is None or array.type == arrow_type:
+        return array
+    _check_fields(array.type, arrow_type)
+    if pa.types.is_decimal(arrow_type) and pa.types.is_integer(array.type):
+        # Arrow refuses to cast an integer to a decimal that cannot hold every integer, also when it can hold these.
+        array = array.cast(pa.decimal128(38, arrow_type.scale))
+    return array.cast(arrow_type)
+
+
+def _nested(values: list[Any], arrow_type: pa.DataType) -> pa.Array:
+    """An array of a type that holds maps, built part by part.
+
+    Arrow infers a dictionary as a struct, which does not cast to a map, and given a map type it truncates `1.5` to an integer.
+    So the keys, items, elements and fields are converted as any other values are, and then assembled.
+    A map can be a dictionary or a list of key and value pairs, which is how pandas holds one.
+    """
+    if pa.types.is_struct(arrow_type):
+        names = {field.name for field in arrow_type}
+        for value in values:
+            if _missing(value):
+                continue
+            if not isinstance(value, dict):
+                raise pa.ArrowTypeError(f"{value!r} is not a {arrow_type}")
+            if not names.issuperset(value):
+                raise pa.ArrowTypeError(
+                    f"fields {sorted(set(value) - names)} are not in {arrow_type}"
+                )
+        return pa.StructArray.from_arrays(
+            [
+                _convert(
+                    [
+                        None if _missing(value) else value.get(field.name)
+                        for value in values
+                    ],
+                    field.type,
+                )
+                for field in arrow_type
+            ],
+            fields=list(arrow_type),
+            mask=pa.array([_missing(value) for value in values], pa.bool_()),
+        )
+    offsets, items = [], []
+    for value in values:
+        if _missing(value):
+            # A null offset makes its entry null; the entry before it ends at the next offset.
+            offsets.append(None)
+            continue
+        offsets.append(len(items))
+        items.extend(value.items() if isinstance(value, dict) else value)
+    offsets.append(len(items))
+    offsets = pa.array(offsets, pa.int32())
+    if pa.types.is_map(arrow_type):
+        return pa.MapArray.from_arrays(
+            offsets,
+            _convert([key for key, _ in items], arrow_type.key_type),
+            _convert([item for _, item in items], arrow_type.item_type),
+        )
+    return pa.ListArray.from_arrays(offsets, _convert(items, arrow_type.value_type))
+
+
 def _convert(values: list[Any], arrow_type: pa.DataType | None) -> pa.Array:
+    if arrow_type is not None and _holds_map(arrow_type):
+        return _nested(values, arrow_type)
     array = pa.array(values, from_pandas=True)
     if arrow_type is None and pa.types.is_null(array.type):
         # NaN is a missing float, so it keeps the type of one, as it does next to a number.
         if any(isinstance(value, float) for value in values):
             return array.cast(pa.float64())
         return array
-    if arrow_type is None or array.type == arrow_type:
-        return array
-    if pa.types.is_decimal(arrow_type) and pa.types.is_integer(array.type):
-        # Arrow refuses to cast an integer to a decimal that cannot hold every integer, also when it can hold these.
-        array = array.cast(pa.decimal128(38, arrow_type.scale))
-    return array.cast(arrow_type)
+    return _cast(array, arrow_type)
 
 
 @_uses_pyarrow
@@ -290,6 +414,7 @@ def _call_like_inputs(
     args: Sequence[Any],
     names: Sequence[str],
     function_name: str,
+    input_types: Sequence[pa.DataType | None] | None = None,
 ) -> Any:
     """Call an Arrow UDF with pandas or polars Series, or with the values of one row, and return what it was given.
 
@@ -298,19 +423,29 @@ def _call_like_inputs(
         args: Series of one kind, or values.
         names: The output column names.
         function_name: Named in the errors.
+        input_types: The declared type of each argument, `None` for one that is not known.
 
     Returns:
         A Series, or a dataframe for several outputs, of the kind of `args`.
         For values a value, or a tuple for several outputs.
     """
+    types = list(input_types) if input_types is not None else [None] * len(args)
     if isinstance(args[0], pd.Series):
-        arrays = [_from_pandas(series, function_name) for series in args]
+        arrays = [
+            _from_pandas(series, function_name, arrow_type)
+            for series, arrow_type in zip(args, types, strict=True)
+        ]
     elif HAS_POLARS and isinstance(args[0], pl.Series):
-        arrays = [_plain(series.to_arrow()) for series in args]
+        arrays = [
+            _from_polars(series, function_name, arrow_type)
+            for series, arrow_type in zip(args, types, strict=True)
+        ]
     else:
         arrays = [
-            _from_values([value], None, str(position), function_name)
-            for position, value in enumerate(args)
+            _from_values([value], arrow_type, str(position), function_name)
+            for position, (value, arrow_type) in enumerate(
+                zip(args, types, strict=True)
+            )
         ]
     outputs = function(*arrays)
     several = isinstance(outputs, dict)

@@ -124,7 +124,14 @@ def label_encoder(
             raise pa.ArrowTypeError("boolean and other categories")
         if pa.types.is_floating(known.type):
             known = pc.add(known, 0.0)
-        codes = pc.index_in(values, value_set=known.cast(values.type))
+        if pa.types.is_date(known.type) != pa.types.is_date(values.type):
+            # A date never equals a time stamp, which once cast to a date would match it
+            raise pa.ArrowTypeError("dates and other categories")
+        lookup = known.cast(values.type)
+        if not lookup.cast(known.type).equals(known):
+            # A cast that changes a category would let it match another value
+            raise pa.ArrowTypeError("categories that change when cast")
+        codes = pc.index_in(values, value_set=lookup)
     except pa.ArrowException:
         # The statistics hold another type than the feature, or one that Arrow cannot look up
         index = {value: code for code, value in enumerate(categories)}
@@ -177,7 +184,14 @@ def one_hot_encoder(
             raise pa.ArrowTypeError("boolean and other categories")
         if pa.types.is_floating(known.type):
             known = pc.add(known, 0.0)
-        codes = pc.index_in(values, value_set=known.cast(values.type))
+        if pa.types.is_date(known.type) != pa.types.is_date(values.type):
+            # A date never equals a time stamp, which once cast to a date would match it
+            raise pa.ArrowTypeError("dates and other categories")
+        lookup = known.cast(values.type)
+        if not lookup.cast(known.type).equals(known):
+            # A cast that changes a category would let it match another value
+            raise pa.ArrowTypeError("categories that change when cast")
+        codes = pc.index_in(values, value_set=lookup)
     except pa.ArrowException:
         # The statistics hold another type than the feature, or one that Arrow cannot look up.
         # pd.get_dummies of each value then decides what matches, as the former Pandas version did online.
