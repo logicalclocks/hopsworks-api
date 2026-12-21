@@ -97,8 +97,9 @@ def get_project(ctx: click.Context) -> Project:
         if not _certificates_refused(exc):
             raise click.ClickException(f"Login failed: {exc}") from exc
         # The python engine fetches the project's certificates at login, which
-        # Hopsworks refuses an Observer; the training engine fetches none, and
-        # the REST calls an Observer may make need none.
+        # a server that predates Observer certificates refuses an Observer; the
+        # training engine fetches none, and the REST calls an Observer may make
+        # need none.
         try:
             project = auth.login(**login, engine="training")
         except Exception as again:  # noqa: BLE001 - SDK raises a mix of types
