@@ -393,6 +393,97 @@ class TestTableIngestionTargetRoundTrip:
         assert restored.to_dict()["endpointConfig"] == {"relativeUrl": "v1/events"}
 
 
+class TestStorage:
+    def test_absent_unless_set(self):
+        assert "storage" not in sink_job_configuration.SinkJobConfiguration().to_dict()
+        assert (
+            "storage"
+            not in sink_job_configuration.TableIngestionTarget(
+                feature_group_id=1
+            ).to_dict()
+        )
+        config = sink_job_configuration.SinkJobConfiguration(
+            targets=[sink_job_configuration.TableIngestionTarget(feature_group_id=1)]
+        )
+        assert "storage" not in config.to_dict()
+        assert "storage" not in config.to_dict()["targets"][0]
+
+    @pytest.mark.parametrize(
+        "given",
+        [sink_job_configuration.IngestionStorage.ONLINE, "ONLINE", "online"],
+    )
+    def test_single_table_sends_it_at_the_top_level(self, given):
+        config = sink_job_configuration.SinkJobConfiguration(storage=given)
+
+        assert config.storage is sink_job_configuration.IngestionStorage.ONLINE
+        assert json.loads(config.json())["storage"] == "ONLINE"
+
+    def test_multi_table_sends_it_per_target_and_a_targets_own_wins(self):
+        config = sink_job_configuration.SinkJobConfiguration(
+            storage="ONLINE_AND_OFFLINE",
+            targets=[
+                sink_job_configuration.TableIngestionTarget(feature_group_id=1),
+                sink_job_configuration.TableIngestionTarget(
+                    feature_group_id=2, storage="ONLINE"
+                ),
+            ],
+        )
+
+        wire = json.loads(config.json())
+
+        assert "storage" not in wire
+        assert [target["storage"] for target in wire["targets"]] == [
+            "ONLINE_AND_OFFLINE",
+            "ONLINE",
+        ]
+
+    def test_target_alone(self):
+        target = sink_job_configuration.TableIngestionTarget(
+            feature_group_id=3, storage=sink_job_configuration.IngestionStorage.OFFLINE
+        )
+        assert target.to_dict() == {
+            "featuregroupId": 3,
+            "enabled": True,
+            "storage": "OFFLINE",
+        }
+
+    def test_round_trip(self):
+        config = sink_job_configuration.SinkJobConfiguration(storage="ONLINE")
+        again = sink_job_configuration.SinkJobConfiguration.from_response_json(
+            config.to_dict()
+        )
+        assert again.storage is sink_job_configuration.IngestionStorage.ONLINE
+        assert again.to_dict() == config.to_dict()
+
+        unset = sink_job_configuration.SinkJobConfiguration.from_response_json({})
+        assert unset.storage is None
+
+        target = sink_job_configuration.TableIngestionTarget(
+            feature_group_id=3, storage="ONLINE"
+        )
+        assert (
+            sink_job_configuration.TableIngestionTarget.from_response_json(
+                target.to_dict()
+            ).to_dict()
+            == target.to_dict()
+        )
+
+    def test_none_clears_it(self):
+        config = sink_job_configuration.SinkJobConfiguration(storage="ONLINE")
+        config.storage = None
+        assert "storage" not in config.to_dict()
+
+    def test_an_unknown_value_is_refused(self):
+        with pytest.raises(ValueError, match="Invalid storage 'HOT'"):
+            sink_job_configuration.SinkJobConfiguration(storage="HOT")
+        with pytest.raises(ValueError, match="Invalid storage"):
+            sink_job_configuration.TableIngestionTarget(
+                feature_group_id=1, storage="BOTH"
+            )
+        with pytest.raises(TypeError):
+            sink_job_configuration.SinkJobConfiguration(storage=1)
+
+
 class TestFileColumns:
     def test_absent_unless_set(self):
         config = sink_job_configuration.SinkJobConfiguration()

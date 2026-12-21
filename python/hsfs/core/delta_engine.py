@@ -145,6 +145,7 @@ class DeltaEngine:
     DELTA_GLUE_CATALOG_IMPL = "org.apache.spark.sql.delta.catalog.DeltaCatalog"
     APPEND = "append"
     REPLACE = "replace"
+    REPLACE_OFFLINE_ONLY = "replace_offline_only"
     RETENTION_CHECK_CONF = "spark.databricks.delta.retentionDurationCheck.enabled"
     OPTIMIZE_THREADS_CONF = "spark.databricks.delta.optimize.maxThreads"
     OPTIMIZE_FILE_SIZE_CONF = "spark.databricks.delta.optimize.maxFileSize"
@@ -1463,19 +1464,36 @@ class DeltaEngine:
             ]
         )
 
-    def _replace_predicate(self, replace: Any) -> str | None:
+    def _replace_offline_only(self, write_options: dict[str, Any]) -> bool:
+        """`write_options["replace_offline_only"]`, `False` when absent.
+
+        Only a bool is taken, so that a forwarded setting such as the string `"false"` cannot lift the refusal of a replace on an online-enabled feature group.
+        """
+        offline_only = write_options.get(self.REPLACE_OFFLINE_ONLY, False)
+        if not isinstance(offline_only, bool):
+            raise FeatureStoreException(
+                "write_options['replace_offline_only'] must be True or False, "
+                f"got {offline_only!r}."
+            )
+        return offline_only
+
+    def _replace_predicate(
+        self, replace: Any, offline_only: bool = False
+    ) -> str | None:
         """The delta-rs overwrite predicate of a replace write, `None` to replace every row.
 
         `write_options["replace"]` is `True` to replace every row of the table, or a date or datetime to replace the rows whose event time is at or after it, a naive datetime being UTC.
         Either way the write is one Delta commit that keeps the feature group, its id and its history; a row in the data whose event time is before the bound fails the write.
         The predicate is built from the typed bound, as `_as_ingest_date` does for OPTIMIZE: a string is refused rather than put into it.
-        A replace on an online-enabled feature group is refused, since it would leave the removed rows online.
+        A replace on an online-enabled feature group is refused, since it would leave the removed rows online, unless `write_options["replace_offline_only"]` is `True` (`offline_only`): the offline table is then replaced and the rows upserted online, where a row the write removes stays until the feature group's TTL removes it.
         """
-        if self._feature_group.online_enabled:
+        if self._feature_group.online_enabled and not offline_only:
             raise FeatureStoreException(
                 "write_options['replace'] rewrites the offline table only; feature group "
                 f"{self._feature_group.name} v{self._feature_group.version} is online "
-                "enabled, so the rows it removes would stay online."
+                "enabled, so the rows it removes would stay online. Set "
+                "write_options['replace_offline_only'] = True to replace the offline table "
+                "anyway."
             )
         if replace is True:
             return None
@@ -1543,7 +1561,13 @@ class DeltaEngine:
         )
         commit_properties = self._commit_properties(write_options)
         replace = (write_options or {}).get(self.REPLACE)
-        replace_predicate = self._replace_predicate(replace) if replace else None
+        replace_predicate = (
+            self._replace_predicate(
+                replace, self._replace_offline_only(write_options or {})
+            )
+            if replace
+            else None
+        )
 
         try:
             fg_source_table = DeltaRsTable(location, storage_options=storage_options)

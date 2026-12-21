@@ -4494,6 +4494,9 @@ class FeatureGroup(FeatureGroupBase):
                       Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
                     - `period`: polling interval in seconds, default `1`.
                       Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
+                    - `strict`: `True` to raise instead of warning when the wait cannot confirm that every row reached the online feature store, because rows failed, the timeout passed first or the ingestion cannot be tracked; defaults to `False`.
+                      Rows the online feature store skips on purpose, such as rows whose TTL has already passed, count as ingested.
+                      Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
                     - `upsert_if_newer`: `True` or `False` to only update a row if the new value is newer than the existing one, defaults to `False`.
                     - `mark_online_rows`: `True` or `False` to filter rows for online ingestion based on event time and primary key deduplication, defaults to `True`.
                     - `disable_online_ingestion_count`: `True` or `False` to disable sending the total number of entries to the online ingestion tracking system, defaults to `False`.
@@ -4735,6 +4738,9 @@ class FeatureGroup(FeatureGroupBase):
                     - `timeout`: seconds to wait for online ingestion completion, default `60`, set to `0` for indefinite.
                       Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
                     - `period`: polling interval in seconds, default `1`.
+                      Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
+                    - `strict`: `True` to raise instead of warning when the wait cannot confirm that every row reached the online feature store, because rows failed, the timeout passed first or the ingestion cannot be tracked; defaults to `False`.
+                      Rows the online feature store skips on purpose, such as rows whose TTL has already passed, count as ingested.
                       Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
                     - `upsert_if_newer`: `True` or `False` to only update a row if the new value is newer than the existing one, defaults to `False`.
                     - `mark_online_rows`: `True` or `False` to filter rows for online ingestion based on event time and primary key deduplication, defaults to `True`.
@@ -5185,6 +5191,9 @@ class FeatureGroup(FeatureGroupBase):
                     - `timeout`: seconds to wait for the online delete to complete, default `60`, set to `0` for indefinite.
                       Applies only when `wait_for_online_ingestion` is `True`.
                     - `period`: polling interval in seconds, default `1`.
+                      Applies only when `wait_for_online_ingestion` is `True`.
+                    - `strict`: `True` to raise instead of warning when the wait cannot confirm that every row reached the online feature store, because rows failed, the timeout passed first or the ingestion cannot be tracked; defaults to `False`.
+                      Rows the online feature store skips on purpose, such as rows whose TTL has already passed, count as ingested.
                       Applies only when `wait_for_online_ingestion` is `True`.
                     - `disable_online_ingestion_count`: `True` or `False` to disable sending the total number of entries to the online ingestion tracking system, defaults to `False`.
                       Use it to skip counting a large `delete_df` on the Spark engine, where the count is a separate pass over the data.
@@ -6682,6 +6691,9 @@ class ExternalFeatureGroup(FeatureGroupBase):
                     - `timeout`: seconds to wait for online ingestion completion, default `60`, set to `0` for indefinite.
                       Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
                     - `period`: polling interval in seconds, default `1`.
+                      Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
+                    - `strict`: `True` to raise instead of warning when the wait cannot confirm that every row reached the online feature store, because rows failed, the timeout passed first or the ingestion cannot be tracked; defaults to `False`.
+                      Rows the online feature store skips on purpose, such as rows whose TTL has already passed, count as ingested.
                       Applies only when `wait_for_online_ingestion` is `True` or the `wait` parameter is `True`.
                     - `upsert_if_newer`: `True` or `False` to only update a row if the new value is newer than the existing one, defaults to `False`.
                     - `mark_online_rows`: `True` or `False` to filter rows for online ingestion based on event time and primary key deduplication, defaults to `True`.
