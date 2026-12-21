@@ -1399,6 +1399,7 @@ class TransformationFunctionEngine:
         | pl.DataFrame
         | TypeVar("pyspark.sql.DataFrame"),
         feature_view_obj: feature_view.FeatureView,
+        is_read: bool = False,
     ) -> statistics.Statistics:
         """Compute the statistics required for a training dataset object.
 
@@ -1408,6 +1409,7 @@ class TransformationFunctionEngine:
             label_encoder_features : Features used for label encoding.
             feature_dataframe : The dataframe that contains the data for which the statistics must be computed.
             feature_view_obj : The feature view in which the training data is being created.
+            is_read: Whether an existing version is being read rather than created.
 
         Returns:
             The statistics object that contains the statistics for each features.
@@ -1418,6 +1420,7 @@ class TransformationFunctionEngine:
             label_encoder_features=label_encoder_features,  # label encoded features only
             feature_dataframe=feature_dataframe,
             feature_view_obj=feature_view_obj,
+            is_read=is_read,
         )
 
     @staticmethod
@@ -1509,6 +1512,7 @@ class TransformationFunctionEngine:
         n_processes: int | None = None,
         training_dataset_version: int | None = None,
         pre_transform: Callable[[Any], Any] | None = None,
+        is_read: bool = False,
     ) -> (
         dict[str, pd.DataFrame | pl.DataFrame | TypeVar("pyspark.sql.DataFrame")]
         | pd.DataFrame
@@ -1530,6 +1534,7 @@ class TransformationFunctionEngine:
             n_processes: Number of worker processes for applying the transformations.
             training_dataset_version: When given, statistics are retrieved from the backend for this version instead of being fit.
             pre_transform: Applied to a single frame after the statistics are fit and before the transformations run, so a `coalesce(1)` neither changes the profiled statistics nor evaluates the transformations once per parent partition (FSTORE-2109). Not supported for split dictionaries.
+            is_read: Whether an existing version is being read rather than created. A project role that may not save the fitted statistics then gets a warning instead of an error.
 
         Returns:
             The transformed dataset, in the same shape as `dataset`.
@@ -1570,6 +1575,7 @@ class TransformationFunctionEngine:
                 transformation_context=transformation_context,
                 n_processes=n_processes,
                 pre_transform=pre_transform,
+                is_read=is_read,
             )
 
         # The train split is fit on and transformed first: fitting binds the
@@ -1583,6 +1589,7 @@ class TransformationFunctionEngine:
                     dataset[training_dataset.train_split],
                     transformation_context=transformation_context,
                     n_processes=n_processes,
+                    is_read=is_read,
                 )
             )
         for split_name, frame in dataset.items():
@@ -1635,6 +1642,7 @@ class TransformationFunctionEngine:
         transformation_context: dict[str, Any] | None = None,
         n_processes: int | None = None,
         pre_transform: Callable[[Any], Any] | None = None,
+        is_read: bool = False,
     ) -> pd.DataFrame | pl.DataFrame | TypeVar("pyspark.sql.DataFrame"):
         """Fit the required statistics on the train data and return it transformed.
 
@@ -1660,6 +1668,7 @@ class TransformationFunctionEngine:
             transformation_context: Context variables passed to the transformation functions.
             n_processes: Number of worker processes for applying the transformations.
             pre_transform: Applied to the train data once the statistics are fit and before the transformations run.
+            is_read: Whether an existing version is being read rather than created.
 
         Returns:
             The transformed train data.
@@ -1700,6 +1709,7 @@ class TransformationFunctionEngine:
                 transformation_context,
                 n_processes,
                 pre_transform=pre_transform,
+                is_read=is_read,
             )
 
         if statistics_features:
@@ -1711,6 +1721,7 @@ class TransformationFunctionEngine:
                 list(label_encoder_features),
                 feature_dataframe,
                 feature_view_obj,
+                is_read=is_read,
             )
             TransformationFunctionEngine._bind_statistics(
                 feature_view_obj, stats.feature_descriptive_statistics
@@ -1735,6 +1746,7 @@ class TransformationFunctionEngine:
         transformation_context: dict[str, Any] | None,
         n_processes: int | None,
         pre_transform: Callable[[Any], Any] | None = None,
+        is_read: bool = False,
     ) -> pd.DataFrame | pl.DataFrame | TypeVar("pyspark.sql.DataFrame"):
         """Fit statistics over a chained DAG and return the transformed data.
 
@@ -1754,6 +1766,7 @@ class TransformationFunctionEngine:
             transformation_context: Context variables passed to the transformation functions.
             n_processes: Number of worker processes for applying each stage.
             pre_transform: Applied once the last stage that fits statistics has been profiled and before its transformations run.
+            is_read: Whether an existing version is being read rather than created.
 
         Returns:
             The fully transformed train data.
@@ -1834,7 +1847,7 @@ class TransformationFunctionEngine:
         # (output name == input name) has already replaced the fitted values
         # in working_dataframe.
         stats = statistics_engine._save_transformation_fn_statistics(
-            provisional_statistics, training_dataset, feature_view_obj
+            provisional_statistics, training_dataset, feature_view_obj, is_read=is_read
         )
         TransformationFunctionEngine._bind_statistics(
             feature_view_obj, stats.feature_descriptive_statistics
