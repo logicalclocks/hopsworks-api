@@ -58,7 +58,7 @@ Every panel takes `id` (an identifier unique on the page), `title`, `subtitle`, 
 | `<KPI metric sparkline />` | `sparkline`: a grain | The metric's value, and its trend by the grain |
 | `<LineChart metric x by />` | `x`: a grain (month); `by`: a dimension, one line per value | The metrics over time |
 | `<BarChart metric by horizontal limit />` | `by`: a dimension | The metric per value, largest first |
-| `<Waterfall metric by months />` | `by`: a dimension; `months` (12) | The change per value over the last `months` whole months of data against the `months` before, and the net change |
+| `<Waterfall metric by months />` | `by`: a dimension; `months` (12) | The change per value over the last `months` whole months of data against the `months` before, and the net change of the two periods' totals. The changes add up to it, as steps, only for a `sum` or a `count` (not `DISTINCT`) of a saved query, with the values cut by `max_rows` as one more step; for any other metric (an average, a distinct count, a semantic project's metric) each change is drawn from zero beside the overall change |
 | `<PivotTable metric rows columns />` | `rows`: dimensions; `columns`: a grain or a dimension | The metric per row and column, periods grouped under their year, and each row's total (its own query) |
 | `<DataTable metric by limit />` | `by`: dimensions | The metrics per combination |
 | `<DataTable query time filters limit />` | `query`: a file of `queries/`; `time`: its time column | The query's rows as they are; it follows only the filters it names, on its own columns |

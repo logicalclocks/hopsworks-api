@@ -70,4 +70,5 @@ The kind stays: another kind is a new system.
 
 ## delete
 
-`hops factory system delete <slug> --assets` removes what `outputs` records (the app, the Superset dashboard by its id, the blueprint's generated feature group and job) and keeps `data.reads`.
+`hops factory system delete <slug> --assets` removes what `outputs` records (the app, the Superset dashboard by its id, the blueprint's generated feature group and job) and nothing else: `data.reads` stays, and so does an app, job or folder that `outputs` does not record, even one named after the slug or in the `app` block.
+So record each asset in `outputs` as soon as the build creates it.

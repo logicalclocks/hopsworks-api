@@ -270,10 +270,7 @@ def test_a_dashboard_keeps_the_tables_it_reads_and_deletes_what_it_made():
     doc = {
         "requirements": {"system_type": "dashboard"},
         "data": {
-            "reads": [
-                {"feature_group": "orders", "version": 1},
-                {"feature_group": "pipeworks_order_lines", "version": 1},
-            ],
+            "reads": [{"feature_group": "orders", "version": 1}],
             "queries": ["orders"],
             "metrics": ["net_revenue"],
         },
@@ -282,19 +279,68 @@ def test_a_dashboard_keeps_the_tables_it_reads_and_deletes_what_it_made():
         "outputs": {
             "apps": [{"name": "sales-overview"}],
             "dashboards": [{"name": "Sales", "id": 7}],
-            "feature_groups": [{"name": "pipeworks_order_lines", "version": 1}],
+            "feature_groups": [{"name": "sales_overview_order_lines", "version": 1}],
             "jobs": [{"name": "sales-overview-generate"}],
         },
     }
 
-    found = _kinds(teardown.inventory(doc, "sales-overview"))
-    assert ("dashboard", "Sales", None, 7) in found
-    assert ("app", "sales-overview", None, None) in found
-    assert ("job", "sales-overview-generate", None, None) in found
-    assert ("feature group", "pipeworks_order_lines", 1, None) in found
-    assert not [f for f in found if f[0] == "feature group" and f[1] == "orders"]
-    # Nothing by name alone: a `sales-overview-...` job or Resources/sales-overview may be someone else's.
-    assert not [f for f in found if "*" in f[1] or f[1] == "Resources/sales-overview"]
+    # Exactly what outputs records, in deletion order: nothing by name alone, since a
+    # `sales-overview-...` job or Resources/sales-overview may be someone else's.
+    assert _kinds(teardown.inventory(doc, "sales-overview")) == [
+        ("app", "sales-overview", None, None),
+        ("dashboard", "Sales", None, 7),
+        ("job", "sales-overview-generate", None, None),
+        ("feature group", "sales_overview_order_lines", 1, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        {"requirements": {"system_type": "dashboard"}},
+        {"factory": {"name": "analytics-dashboard"}},
+    ],
+)
+def test_a_dashboard_deletes_no_app_its_outputs_do_not_record(marker):
+    """A partial build named its app in the structural block only: an app of that name may be one the dashboard never created."""
+    doc = {**marker, "app": {"name": "sales"}, "outputs": {}}
+
+    planned, kept = teardown.plan(doc, "sales", {})
+
+    assert (planned, kept) == ([], [])
+
+
+def test_a_dashboard_owns_nothing_named_outside_its_outputs():
+    doc = {
+        "requirements": {"system_type": "dashboard"},
+        "app": {"name": "sales", "environment": "sales-app-env"},
+        "data": {
+            "sources": [{"feature_group": "orders", "version": 2}],
+            "job": "sales-refresh",
+        },
+        "inference": {"deployment": "sales"},
+        "features": {
+            "pipelines": {
+                "writes": [
+                    {"feature_group": "sales_fg", "version": 1},
+                    {"path": "Resources/sales/out"},
+                ]
+            }
+        },
+        "training": {"model": {"name": "sales_model", "version": 1}},
+        "outputs": {"apps": [{"name": "sales"}]},
+    }
+
+    assert _kinds(teardown.inventory(doc, "sales")) == [("app", "sales", None, None)]
+
+
+def test_another_systems_structural_app_is_still_its_own():
+    found = _kinds(
+        teardown.inventory({"app": {"name": "sales"}, "outputs": {}}, "sales")
+    )
+
+    assert ("app", "sales", None, None) in found
+    assert ("job", "sales-*", None, None) in found
 
 
 def test_a_dashboard_never_deletes_a_job_it_did_not_record():

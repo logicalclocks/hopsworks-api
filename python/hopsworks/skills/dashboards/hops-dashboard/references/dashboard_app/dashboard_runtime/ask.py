@@ -15,7 +15,7 @@ import json
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import traces
-from .data import FilterError
+from .data import FilterError, plain
 
 
 if TYPE_CHECKING:
@@ -234,7 +234,8 @@ def _describe_filters(page: Page, filters: dict[str, Any]) -> str:
             else:
                 text = "all time"
         else:
-            text = ", ".join(value) if value else "all"
+            # A dropdown value is bound with its type (an int for a numeric column), and named as the filter bar shows it.
+            text = ", ".join(str(plain(v)) for v in value) if value else "all"
         parts.append(f"{flt['label']} ({name}) = {text}")
     return "; ".join(parts)
 
@@ -252,9 +253,16 @@ def _panel_block(
         head.append(line + (f". {metric['description']}" if metric["description"] else ""))
     if data.get("not_filtered_by"):
         head.append("Not filtered by: " + ", ".join(data["not_filtered_by"]))
-    for key in ("current", "previous", "net_change", "left_label", "right_label"):
+    for key in ("current", "previous", "current_total", "previous_total", "net_change", "other_change", "left_label", "right_label"):
         if data.get(key) is not None:
             head.append(f"{key}: {data[key]}")
+    if data.get("other_change") is not None:
+        head.append("other_change is the change of the values cut from the rows below.")
+    if data.get("additive") is False:
+        head.append(
+            "net_change is the change of the totals: this metric is not a sum or a count, "
+            "so the changes by value below do not add up to it."
+        )
     over_time = panel.get("sparkline") or panel.get("x") or data.get("grain")
     latest = runner.latest(page, panel_id, filters) if over_time else None
     if latest:

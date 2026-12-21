@@ -7,6 +7,8 @@ that its system.yaml names or whose description names it,
 data sources it created, ``Resources/<slug>``, and an ontology system's
 ``Resources/ontology/<slug>``), never a feature group it only reads, a data
 source it reused or a base environment it runs on.
+A Dashboard factory system's assets are only what its build records under
+``outputs``: nothing found by the slug or named elsewhere in its system.yaml.
 ``Resources/ontology`` holds every ontology system's copy of its graph, so a
 system named ``ontology`` deletes only its own copy in it.
 An ontology system's jobs record what they create (HWORKS-3744 plan D49): its
@@ -378,6 +380,8 @@ def _overlap(first: str, second: str) -> bool:
 def inventory(doc: dict, slug: str) -> list[Asset]:
     """The assets `doc` (a parsed system.yaml) says the system `slug` created, in deletion order.
 
+    A Dashboard factory system's (`_dashboard`) are only what its build recorded under `outputs`.
+
     Args:
         doc: The parsed system.yaml.
         slug: The system.
@@ -394,6 +398,12 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         if asset.name and asset not in found:
             found.append(asset)
 
+    groups: list[Asset] = []
+    if _dashboard(doc):
+        # A dashboard's build records everything it makes under `outputs`; an app, job or
+        # group named anywhere else, or found by the slug, may be one it never created.
+        _add_outputs(doc, slug, groups, add)
+        return _in_deletion_order(found, groups)
     training = doc.get("training") or {}
     # One view, or a list of them for a system with several models (a recommender).
     views = [("training.feature_view", training.get("feature_view"))] + [
@@ -415,7 +425,6 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         earlier.update((m.group(1), int(m.group(2))) for m in _MENTION.finditer(text))
     # The groups the manifest names a version of anywhere, in a record or in prose.
     versioned = {m.group(1) for text in _strings(doc) for m in _MENTION.finditer(text)}
-    groups: list[Asset] = []
     for path, node in _walk(doc):
         parent = path[-1] if path else None
         if (
@@ -505,24 +514,7 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
                 groups.append(Asset("feature group", group, owned_by=owner))
 
     if "layer" not in doc:
-        for kind, name, version, ident in _recorded_outputs(doc):
-            if kind == "feature group":
-                if not any(
-                    g.name == name and g.version in (None, version) for g in groups
-                ):
-                    groups.append(Asset("feature group", name, version))
-            elif kind == "dashboard":
-                # Deleted by its id alone, and only while it still has the recorded title.
-                if ident is not None:
-                    add(Asset("dashboard", name, id=ident))
-            elif kind == "environment":
-                # Only environments cloned for this system; a shared base keeps its own name.
-                if name.startswith(f"{slug}-"):
-                    add(Asset("environment", name))
-            elif kind in ("model", "feature view"):
-                add(Asset(kind, name, version))
-            else:
-                add(Asset(kind, name))
+        _add_outputs(doc, slug, groups, add)
     # An older ML manifest records each earlier feature view and model in `training.history`.
     # No other text adds a version: a description or an input names versions it did not make.
     history = training.get("history")
@@ -547,16 +539,13 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
             add(Asset(kind, *named))
     for path in _pipeline_paths(doc, "writes"):
         add(Asset("directory", path))
-    # A dashboard records every job and file it makes, so nothing of it is found by name alone:
-    # a `<slug>-...` job or Resources/<slug> may be another system's or the user's own.
-    if not _dashboard(doc):
-        # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
-        add(Asset("job", f"{slug}-*"))
-        # So do the environments cloned for the system (<slug>-jobs-env, <slug>-app-env),
-        # which a build may record as a plain name or not at all.
-        add(Asset("environment", f"{slug}-*-env"))
-        if f"Resources/{slug}" != _ONTOLOGY_COPIES:
-            add(Asset("directory", f"Resources/{slug}", keep_roots=keeps_roots(doc)))
+    # Jobs follow the <slug>-<purpose> naming; some are named only in prose.
+    add(Asset("job", f"{slug}-*"))
+    # So do the environments cloned for the system (<slug>-jobs-env, <slug>-app-env),
+    # which a build may record as a plain name or not at all.
+    add(Asset("environment", f"{slug}-*-env"))
+    if f"Resources/{slug}" != _ONTOLOGY_COPIES:
+        add(Asset("directory", f"Resources/{slug}", keep_roots=keeps_roots(doc)))
     if _ontology(doc):
         # The project's copy of an ontology system's graph, which its jobs
         # write, and the root of its semantic project.
@@ -571,7 +560,37 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         ):
             if pattern not in written:
                 groups.insert(0, Asset("feature group", pattern, owned_by=slug))
+    return _in_deletion_order(found, groups)
 
+
+def _add_outputs(
+    doc: dict, slug: str, groups: list[Asset], add: Callable[[Asset], None]
+) -> None:
+    """Add what the build recorded under `outputs`: each feature group to `groups` unless one there already covers it, everything else through `add`.
+
+    Raises:
+        click.ClickException: As `_recorded_outputs` does.
+    """
+    for kind, name, version, ident in _recorded_outputs(doc):
+        if kind == "feature group":
+            if not any(g.name == name and g.version in (None, version) for g in groups):
+                groups.append(Asset("feature group", name, version))
+        elif kind == "dashboard":
+            # Deleted by its id alone, and only while it still has the recorded title.
+            if ident is not None:
+                add(Asset("dashboard", name, id=ident))
+        elif kind == "environment":
+            # Only environments cloned for this system; a shared base keeps its own name.
+            if name.startswith(f"{slug}-"):
+                add(Asset("environment", name))
+        elif kind in ("model", "feature view"):
+            add(Asset(kind, name, version))
+        else:
+            add(Asset(kind, name))
+
+
+def _in_deletion_order(found: list[Asset], groups: list[Asset]) -> list[Asset]:
+    """`found` in the order of ORDER, with `groups` in their own order at the feature groups' place."""
     rank = {kind: i for i, kind in enumerate(ORDER)}
     rest = sorted(found, key=lambda a: rank[a.kind])
     at = rank["feature group"]

@@ -184,20 +184,26 @@ function horizontalBars(el, rows, format, panel) {
   el.append(svg);
 }
 
-// Waterfall: rows are [category, current, previous]; a bar per category's change, then the net change.
+// Waterfall: rows are [category, current, previous, change], and `net_change` is the change of the two periods' totals.
+// For an additive metric the changes add up to it and are drawn as steps, the values a cut left out as one more;
+// for any other metric each change is drawn from zero, beside the overall change.
 export function waterfall(el, data, panel) {
   el.replaceChildren();
   const format = data.metrics?.[0]?.format;
-  const steps = data.rows.map((r) => [String(r[0]), (r[1] ?? 0) - (r[2] ?? 0)]);
-  if (!steps.length) return empty(el);
-  const net = steps.reduce((a, [, d]) => a + d, 0);
+  const steps = data.rows.filter((r) => r[3] != null).map((r) => [String(r[0]), r[3]]);
+  if (data.other_change != null) steps.push(["Other values", data.other_change]);
+  if (!steps.length && data.net_change == null) return empty(el);
   const bars = [];
   let level = 0;
   for (const [label, delta] of steps) {
-    bars.push({ label, from: level, to: level + delta, kind: delta >= 0 ? "up" : "down", delta });
+    const from = data.additive ? level : 0;
+    bars.push({ label, from, to: from + delta, kind: delta >= 0 ? "up" : "down", delta });
     level += delta;
   }
-  bars.push({ label: "Net change", from: 0, to: net, kind: "total", delta: net });
+  if (data.net_change != null) {
+    const label = data.additive ? "Net change" : "Overall change";
+    bars.push({ label, from: 0, to: data.net_change, kind: "total", delta: data.net_change });
+  }
   const colors = { up: cssVar("--positive", "#21b182"), down: cssVar("--negative", "#eb5757"), total: cssVar("--total", "#186781") };
   const { width, height } = size(el, 280);
   const m = { l: 60, r: 12, t: 30, b: 52 };
@@ -224,6 +230,9 @@ export function waterfall(el, data, panel) {
   });
   el.append(legend([["Increase", colors.up], ["Decrease", colors.down], ["Total", colors.total]]), svg);
   if (data.current) el.append(h("div", { class: "note" }, `${data.current} against ${data.previous}`));
+  if (data.additive === false) {
+    el.append(h("div", { class: "note" }, "This metric is not a sum or a count: the changes by value do not add up to the overall change."));
+  }
 }
 
 // Diverging bar: rows are [category, left, right]; the left series grows to the left of a shared axis.

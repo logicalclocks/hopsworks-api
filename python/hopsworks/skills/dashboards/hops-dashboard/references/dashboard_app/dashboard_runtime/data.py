@@ -265,14 +265,20 @@ class Runner:
         return result
 
     def _waterfall(self, source: Source, panel: dict[str, Any], request: Aggregate) -> dict[str, Any]:
-        """The metric by dimension over the last `months` whole months of data, against the same span before.
+        """The metric by dimension over the last `months` whole months of data, against the same span before, and the change of the whole.
 
         A month the data has not finished is left out of both, so a partial month never counts as a fall.
+        `net_change` is the change between the two spans' totals, each read by its own query, so it holds for
+        any metric however many values the panel shows.
+        Only for an additive metric (`Metric.additive`) do the values' changes add up to it: a value missing from
+        a span then counts as zero, and `other_change` is the change of the values a cut left out.
+        For any other metric a value missing from a span has no change, and there is no `other_change`.
         """
         latest = self._max_time(source, request)
         by = panel["by"]
         if latest is None:
             return {"rows": [], "by": by}
+        additive = self.dashboard.metrics[panel["metrics"][0]].additive
         months = panel["months"]
         whole = latest.day == calendar.monthrange(latest.year, latest.month)[1]
         end = _add_months(latest.replace(day=1), 1 if whole else 0)
@@ -280,19 +286,30 @@ class Runner:
         before = _add_months(start, -months)
         current = self._aggregate(source, _with(request, dimensions=by, start=start, end=end, limit=self.max_rows))
         previous = self._aggregate(source, _with(request, dimensions=by, start=before, end=start, limit=self.max_rows))
+        current_total = self._total(source, _with(request, start=start, end=end))
+        previous_total = self._total(source, _with(request, start=before, end=start))
         earlier = {r[0]: r[1] for r in previous["rows"]}
         now = {r[0]: r[1] for r in current["rows"]}
         keys, truncated = _joined_keys((now, current["truncated"]), (earlier, previous["truncated"]), self.max_rows)
-        rows = [[k, now.get(k), earlier.get(k), (now.get(k) or 0) - (earlier.get(k) or 0)] for k in keys]
+        rows = [[k, now.get(k), earlier.get(k), _change(now.get(k), earlier.get(k), additive)] for k in keys]
+        net_change = _change(current_total, previous_total, additive)
         return {
             "columns": [by[0], "current", "previous", "change"],
             "rows": rows,
-            "net_change": sum(r[3] for r in rows),
+            "current_total": current_total,
+            "previous_total": previous_total,
+            "net_change": net_change,
+            "additive": additive,
+            "other_change": net_change - sum(r[3] for r in rows) if additive and truncated else None,
             "by": by,
             "current": _span(start, end),
             "previous": _span(before, start),
             "truncated": truncated,
         }
+
+    def _total(self, source: Source, request: Aggregate) -> Any:
+        rows = self._aggregate(source, _with(request, limit=1))["rows"]
+        return rows[0][0] if rows else None
 
     def _diverging(self, source: Source, panel: dict[str, Any], request: Aggregate) -> dict[str, Any]:
         """The metric by dimension for the split's values (left) against every other value (right), as two queries, so a metric that does not add up stays right."""
@@ -408,6 +425,13 @@ def _joined_keys(
     if b_cut:
         keys = [k for k in keys if k in b]
     return keys[:limit], a_cut or b_cut or len(keys) > limit
+
+
+def _change(now: Any, before: Any, additive: bool) -> Any:
+    """`now - before`; an additive metric's missing value is zero, any other metric's makes the change unknown (None)."""
+    if additive:
+        return (now or 0) - (before or 0)
+    return None if now is None or before is None else now - before
 
 
 def _span(start: dt.date, end: dt.date) -> str:

@@ -48,6 +48,8 @@ ATTR = re.compile(
 )
 PARTIAL = re.compile(r"\{@partial\s+\"(?P<file>[^\"]+)\"\s*\}")
 FRONT_MATTER = re.compile(r"\A---\s*\n(?P<yaml>.*?)\n---\s*(?:\n|\Z)", re.S)
+# A sum or a count, not of distinct values, over the whole expression: `inside` must close only at the end.
+ADDITIVE = re.compile(r"\s*(?:sum|count)\s*\((?!\s*distinct\b)(?P<inside>.*)\)\s*", re.I | re.S)
 
 
 @dataclass
@@ -58,6 +60,22 @@ class Metric:
     expr: str | None
     format: str
     description: str
+
+    @property
+    def additive(self) -> bool:
+        """Whether a group's value is the sum of its parts' values: a sum or a count, not of distinct values, of a saved query's rows.
+
+        A semantic project's metric is defined in the semantic layer, so it is not known to add up.
+        """
+        found = ADDITIVE.fullmatch(self.expr or "")
+        if not found:
+            return False
+        depth = 0
+        for char in found["inside"]:
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            if depth < 0:
+                return False
+        return depth == 0
 
 
 @dataclass

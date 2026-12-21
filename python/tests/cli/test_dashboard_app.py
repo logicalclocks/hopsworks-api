@@ -125,40 +125,112 @@ def test_the_generated_group_is_its_systems_for_teardown():
     assert teardown._names("sales-overview").search(
         generate.description("sales-overview")
     )
-    assert not teardown._names("sales-overview").search(generate.description(None))
+    assert not teardown._names("sales").search(generate.description("sales-eu"))
 
 
-def test_the_generator_writes_its_group_named_for_its_system(monkeypatch):
+class FakeStore:
+    """A feature store holding groups by name, as get_or_create_feature_group finds them: an existing group has an id."""
+
+    def __init__(self, **existing: str):
+        self.groups = {
+            name: FakeGroup(name, description, 42)
+            for name, description in existing.items()
+        }
+
+    def get_or_create_feature_group(self, name, version, description, **kwargs):
+        assert version == 1
+        return self.groups.setdefault(name, FakeGroup(name, description, None))
+
+
+class FakeGroup:
+    def __init__(self, name, description, group_id):
+        self.name, self.description, self.id = name, description, group_id
+        self.inserted: list[int] = []
+        self.described: list[str] = []
+
+    def insert(self, df, write_options):
+        self.inserted.append(len(df))
+
+    def update_feature_description(self, feature, text):
+        self.described.append(feature)
+
+
+def _generate(monkeypatch, store, system):
     import hopsworks
 
-    written = {}
-
-    class Group:
-        id = None
-
-        def insert(self, df, write_options):
-            written["rows"] = len(df)
-
-        def update_feature_description(self, feature, text):
-            written.setdefault("features", []).append(feature)
-
-    def get_or_create_feature_group(**kwargs):
-        written["description"] = kwargs["description"]
-        return Group()
-
-    store = types.SimpleNamespace(
-        get_or_create_feature_group=get_or_create_feature_group
-    )
     monkeypatch.setattr(
         hopsworks,
         "login",
         lambda: types.SimpleNamespace(get_feature_store=lambda: store),
     )
     generate.main(
-        ["--end", "2026-12-19", "--days", "3", "--scale", "0.05", "--system", "sales"]
+        ["--end", "2026-12-19", "--days", "3", "--scale", "0.05", "--system", system]
     )
-    assert "sales system" in written["description"]
-    assert written["rows"] > 0 and "order_date" in written["features"]
+
+
+def test_each_system_generates_into_a_group_of_its_own(monkeypatch):
+    store = FakeStore()
+    _generate(monkeypatch, store, "sales-overview")
+    _generate(monkeypatch, store, "east")
+
+    first = store.groups["sales_overview_order_lines"]
+    second = store.groups["east_order_lines"]
+    assert set(store.groups) == {"sales_overview_order_lines", "east_order_lines"}
+    assert generate.owned(first.description, "sales-overview")
+    assert not generate.owned(first.description, "sales")
+    assert first.inserted and "order_date" in first.described
+    assert second.inserted and generate.owned(second.description, "east")
+
+
+def test_a_rebuild_writes_again_into_the_group_it_made(monkeypatch):
+    store = FakeStore(sales_order_lines=generate.description("sales"))
+    _generate(monkeypatch, store, "sales")
+
+    group = store.groups["sales_order_lines"]
+    assert group.inserted and group.described == []
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Owned by another team.",
+        None,
+        generate.description("sales-eu"),
+        "Order lines; generated for the sales system.",
+    ],
+)
+def test_the_generator_writes_nothing_into_a_group_another_made(
+    monkeypatch, description
+):
+    store = FakeStore(sales_order_lines=description)
+    with pytest.raises(SystemExit, match="sales_order_lines version 1 exists"):
+        _generate(monkeypatch, store, "sales")
+
+    group = store.groups["sales_order_lines"]
+    assert (group.inserted, group.described) == ([], [])
+
+
+@pytest.mark.parametrize("system", ["Sales", "sales_eu", "-sales", "", "s" * 52])
+def test_a_system_that_cannot_name_a_group_is_refused_before_login(monkeypatch, system):
+    import hopsworks
+
+    monkeypatch.setattr(hopsworks, "login", lambda: pytest.fail("logged in"))
+    with pytest.raises(SystemExit):
+        generate.main(["--system", system])
+
+
+def test_the_content_reads_the_systems_group(tmp_path):
+    for system in ("sales-overview", "east"):
+        generate.main(["--system", system, "--content", str(tmp_path / system)])
+        root = tmp_path / system
+        name = generate.feature_group_name(system)
+        assert content.load(root).problems == []
+        query = (root / "queries" / "pipeworks_sales.sql").read_text(encoding="utf-8")
+        assert f"FROM {name}_1" in query
+        assert name in (root / "partials" / "header.md").read_text(encoding="utf-8")
+        texts = [p.read_text(encoding="utf-8") for p in root.rglob("*") if p.is_file()]
+        assert not any(generate.TEMPLATE_NAME in text for text in texts)
+        assert not (root / "generate.py").exists()
 
 
 def test_the_generated_history_starts_on_a_whole_month():
@@ -371,6 +443,14 @@ def test_the_waterfall_compares_the_last_months_with_the_months_before(
     assert by_region["Midwest"] == pytest.approx(
         current.loc[current.region == "Midwest", "net_amount"].sum()
     )
+    previous = frame[
+        (frame.order_date >= "2024-12-01") & (frame.order_date < "2025-12-01")
+    ]
+    assert result["additive"] is True and result["other_change"] is None
+    assert result["net_change"] == pytest.approx(
+        current["net_amount"].sum() - previous["net_amount"].sum()
+    )
+    assert result["net_change"] == pytest.approx(sum(r[3] for r in result["rows"]))
 
 
 def test_the_waterfall_leaves_out_a_month_the_data_has_not_finished(dashboard, page):
@@ -380,6 +460,8 @@ def test_the_waterfall_leaves_out_a_month_the_data_has_not_finished(dashboard, p
         seen.append(params)
         if statement.startswith("SELECT max("):
             return ["max"], [(dt.datetime(2026, 12, 14, 9, 30),)]
+        if "GROUP BY" not in statement:
+            return ["net_revenue"], [(10.0,)]
         return ["region", "net_revenue"], [("South", 10.0)]
 
     runner = data.Runner(dashboard, rows, now=lambda: TODAY)
@@ -389,6 +471,129 @@ def test_the_waterfall_leaves_out_a_month_the_data_has_not_finished(dashboard, p
     assert (
         result["rows"] == [["South", 10.0, 10.0, 0.0]] and result["net_change"] == 0.0
     )
+
+
+def _waterfalls(tmp_path, rows, max_rows=100):
+    """Waterfalls of a sum, an average and a distinct count by region, over `rows` of (day, region, account, amount)."""
+    root = tmp_path / "small"
+    for folder in ("queries", "metrics", "pages"):
+        (root / folder).mkdir(parents=True)
+    (root / "connection.yaml").write_text(
+        f"type: trino\nmax_rows: {max_rows}\ncache_seconds: 0\n", encoding="utf-8"
+    )
+    (root / "theme.yaml").write_text("mode: auto\n", encoding="utf-8")
+    (root / "queries" / "sales.sql").write_text(
+        "SELECT day, region, account, amount FROM sales\n", encoding="utf-8"
+    )
+    (root / "metrics" / "sales.yaml").write_text(
+        "source: sales\ntime: day\ndimensions:\n  region: {label: Region}\nmetrics:\n"
+        "  revenue: {expr: sum(amount)}\n"
+        "  average_amount: {expr: avg(amount)}\n"
+        "  accounts: {expr: count(DISTINCT account)}\n",
+        encoding="utf-8",
+    )
+    (root / "pages" / "p.md").write_text(
+        "".join(
+            f"<Waterfall id={m} metric={m} by=region months=1 />\n"
+            for m in ("revenue", "average_amount", "accounts")
+        ),
+        encoding="utf-8",
+    )
+    loaded = content.load(root)
+    assert loaded.problems == []
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE sales (day TEXT, region TEXT, account TEXT, amount REAL)")
+    con.executemany("INSERT INTO sales VALUES (?, ?, ?, ?)", rows)
+
+    def sql_rows(statement, params):
+        values = [p.isoformat() if isinstance(p, dt.date) else p for p in params]
+        cursor = con.execute(statement, values)
+        return [d[0] for d in cursor.description], cursor.fetchall()
+
+    runner = data.Runner(loaded, sql_rows, now=lambda: TODAY)
+    page = loaded.pages["p"]
+    return loaded, runner, page, runner.resolve(page, {})
+
+
+def test_the_waterfall_of_an_average_shows_the_change_of_the_whole(tmp_path):
+    # Two equally sized regions whose averages rise 10 -> 12 and 30 -> 32: the whole's average rises by 2, not 4.
+    rows = [
+        (f"2026-{month}-{26 + day} 10:00:00", region, account, base + rise)
+        for month, rise in (("10", 0), ("11", 2))
+        for day, (region, account, base) in enumerate(
+            [("N", "a", 10), ("N", "b", 10), ("S", "c", 30), ("S", "d", 30)], 1
+        )
+    ]
+    loaded, runner, page, filters = _waterfalls(tmp_path, rows)
+
+    average = runner.panel(page, "average_amount", filters)
+    assert average["current"] == "Nov 2026–Nov 2026"
+    assert average["rows"] == [["N", 12.0, 10.0, 2.0], ["S", 32.0, 30.0, 2.0]]
+    assert (average["previous_total"], average["current_total"]) == (20.0, 22.0)
+    assert average["net_change"] == 2.0 and average["additive"] is False
+    revenue = runner.panel(page, "revenue", filters)
+    assert revenue["additive"] is True
+    assert revenue["net_change"] == 8.0 == sum(r[3] for r in revenue["rows"])
+
+    chat = FakeChat({"content": "Up by 2.", "tool_calls": []})
+    ask.ask(loaded, runner, page, "Q", {}, ["average_amount"], [], chat)
+    prompt = chat.calls[0][0][-1]["content"]
+    assert "net_change: 2.0" in prompt and "do not add up to it" in prompt
+
+
+def test_the_waterfall_of_a_distinct_count_counts_an_account_once(tmp_path):
+    # Account a buys in both regions in November: each region gains one account, the whole none.
+    rows = [
+        ("2026-10-01 10:00:00", "N", "a", 1.0),
+        ("2026-10-02 10:00:00", "S", "b", 1.0),
+        ("2026-11-01 10:00:00", "N", "a", 1.0),
+        ("2026-11-02 10:00:00", "N", "b", 1.0),
+        ("2026-11-03 10:00:00", "S", "a", 1.0),
+        ("2026-11-30 10:00:00", "S", "b", 1.0),
+    ]
+    _, runner, page, filters = _waterfalls(tmp_path, rows)
+
+    accounts = runner.panel(page, "accounts", filters)
+    assert accounts["rows"] == [["N", 2, 1, 1], ["S", 2, 1, 1]]
+    assert accounts["net_change"] == 0 and accounts["additive"] is False
+
+
+def test_a_cut_waterfall_puts_the_values_it_leaves_out_in_other_change(tmp_path):
+    rows = [
+        (f"2026-{month}-1{i} 10:00:00", region, region, amount)
+        for month, amounts in (("10", (10, 20, 30)), ("11", (15, 20, 40)))
+        for i, (region, amount) in enumerate(zip(("N", "S", "W"), amounts, strict=True))
+    ]
+    rows.append(("2026-11-30 10:00:00", "N", "N", 0.0))
+    _, runner, page, filters = _waterfalls(tmp_path, rows, max_rows=2)
+
+    revenue = runner.panel(page, "revenue", filters)
+    assert revenue["truncated"] is True
+    assert revenue["rows"] == [["N", 15.0, 10.0, 5.0], ["S", 20.0, 20.0, 0.0]]
+    assert revenue["net_change"] == 15.0 and revenue["other_change"] == 10.0
+    average = runner.panel(page, "average_amount", filters)
+    assert average["truncated"] is True and average["other_change"] is None
+    assert average["net_change"] == pytest.approx(75 / 4 - 20)
+
+
+@pytest.mark.parametrize(
+    "expr, additive",
+    [
+        ("sum(net_amount)", True),
+        ("count(*)", True),
+        ("SUM(price * (1 - discount))", True),
+        ("count(order_id)", True),
+        ("count(DISTINCT order_id)", False),
+        ("sum( distinct amount)", False),
+        ("avg(amount)", False),
+        ("sum(net_amount) / nullif(count(DISTINCT order_id), 0)", False),
+        ("sum(a) - sum(b)", False),
+        ("max(amount)", False),
+        (None, False),
+    ],
+)
+def test_only_a_sum_or_a_count_adds_up(expr, additive):
+    assert content.Metric("m", "M", "s", expr, "number", "").additive is additive
 
 
 def test_the_diverging_bar_queries_each_side(runner, page, frame):
@@ -1040,6 +1245,62 @@ def test_the_agent_answers_and_names_its_model(client_for):
         ).status_code
         == 400
     )
+
+
+def test_a_numeric_dropdown_is_asked_about_as_text_and_read_as_a_number(
+    tmp_path, sqlite
+):
+    pytest.importorskip("fastapi")
+    from starlette.testclient import TestClient
+
+    root = _copy(tmp_path)
+    metrics = root / "metrics" / "pipeworks_sales.yaml"
+    metrics.write_text(
+        metrics.read_text(encoding="utf-8").replace(
+            "dimensions:\n", "dimensions:\n  quantity: {label: Quantity}\n"
+        ),
+        encoding="utf-8",
+    )
+    bar = root / "partials" / "pipeworks-filter-bar.md"
+    bar.write_text(
+        bar.read_text(encoding="utf-8").replace(
+            "</FilterBar>",
+            "<Dropdown name=quantity dimension=quantity label=Quantity />\n</FilterBar>",
+        ),
+        encoding="utf-8",
+    )
+    loaded = content.load(root)
+    assert loaded.problems == []
+    runner = data.Runner(loaded, sqlite, now=lambda: TODAY)
+    chat = FakeChat(
+        {"content": "", "tool_calls": [_call("orders", {"quantity": ["3"]})]},
+        {"content": "A draft.", "tool_calls": []},
+        {"content": "Fewer orders of three.", "tool_calls": []},
+    )
+    os.environ.setdefault("DASHBOARD_DIR", str(BLUEPRINT))
+    app_module = _load(APP_DIR / "app.py", "dashboard_app_main")
+    client = TestClient(app_module.create(loaded, runner, FakeGateway(chat=chat)))
+    before = len(sqlite.seen)
+
+    reply = client.post(
+        "/agent/ask",
+        json={
+            "question": "And for three units?",
+            "page": "sales-overview",
+            "panels": ["orders"],
+            "filters": {"quantity": ["2"]},
+        },
+    )
+
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["answer"] == "Fewer orders of three."
+    assert "Quantity (quantity) = 2" in chat.calls[0][0][-1]["content"]
+    tool_reply = chat.calls[1][0][-1]
+    assert tool_reply["role"] == "tool"
+    assert "Quantity (quantity) = 3" in tool_reply["content"]
+    bound = [value for _, params in sqlite.seen[before:] for value in params]
+    assert 2 in bound and 3 in bound
+    assert "2" not in bound and "3" not in bound
 
 
 def test_without_an_llm_the_agent_says_why_and_the_dashboard_still_works(client_for):
