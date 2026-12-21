@@ -4,7 +4,8 @@ try:
 except ModuleNotFoundError as e:
     raise ModuleNotFoundError(
         "The Hopsworks MCP server needs the mcp extra. "
-        'Install it with `pip install "hopsworks[mcp]"`.'
+        'Install it with `pip install "hopsworks[mcp]"`.',
+        name=e.name,
     ) from e
 
 from .run_server import run_server as run_server
