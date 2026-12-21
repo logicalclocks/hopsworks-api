@@ -1031,6 +1031,18 @@ class TestQuery:
         assert restored._aggregate == {"label": ["count", "avg"]}
         assert restored._aggregate_window == 3600
 
+    def test_history_ttl_round_trip(self, mocker):
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        history = TestQuery.fg2.select_all().collect(3, order_by="id")
+        payload = json.loads(TestQuery.fg1.select_all().join(history).json())
+        assert "historyTtl" not in payload["joins"][0]["query"]
+
+        payload["joins"][0]["query"]["historyTtl"] = 3600
+        restored = json.loads(query.Query.from_response_json(payload).json())
+
+        assert restored["joins"][0]["query"]["historyTtl"] == 3600
+        assert "historyTtl" not in restored
+
 
 class TestQueryReadLimit:
     def _read(

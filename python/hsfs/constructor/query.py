@@ -114,6 +114,9 @@ class Query:
         # index scan"): set by aggregate(). The window is stored in seconds.
         self._aggregate = aggregate
         self._aggregate_window = aggregate_window
+        # Set by the backend on a training dataset's query: the TTL in seconds of
+        # the history behind collect() or aggregate(). Sent back unchanged.
+        self._history_ttl: int | None = None
         # Lookback configuration for the feature view's joins; set only on the
         # root Query and emitted as the top-level `lookback` field on the wire.
         self._lookback: Lookback | None = None
@@ -1179,6 +1182,8 @@ class Query:
             payload["leftFeatureGroupEndCommitId"] = (
                 self._left_feature_group_end_commit_id
             )
+        if self._history_ttl is not None:
+            payload["historyTtl"] = self._history_ttl
         if self._lookback is not None:
             payload["lookback"] = self._lookback.to_dict()
         if self._inference_spine is not None:
@@ -1232,6 +1237,7 @@ class Query:
         q._left_feature_group_end_commit_id = json_decamelized.get(
             "left_feature_group_end_commit_id", None
         )
+        q._history_ttl = json_decamelized.get("history_ttl", None)
         # Restore Lookback from the wire payload so cross-process consumers
         # that reconstruct a Query from JSON keep the lookback. Local-process
         # callers attach `_lookback` themselves after this method returns.
