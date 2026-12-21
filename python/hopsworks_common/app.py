@@ -483,6 +483,7 @@ class App:
         """Whether the app queries the semantic layer as the project member behind each request (`AppApi.create_app(semantic_access=True)`).
 
         The proxy then adds the member's token to the request as `X-Hopsworks-User-Token`.
+        Only a Data owner of the project can turn it on.
         """
         return self._semantic_access
 

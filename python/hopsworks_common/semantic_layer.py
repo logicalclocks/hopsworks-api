@@ -897,6 +897,37 @@ class SemanticProject:
     # region Discovery
 
     @public
+    def for_member(self, token: str) -> MemberSemanticProject:
+        """This semantic project as the member a token names, for code that answers several people, such as an app created with `semantic_access`.
+
+        Every call of the returned object sends `token` in place of the process login, as `as_member` does.
+        Bind the token of each request as the request arrives, and drop the bound object with the request: a member token is valid for five minutes.
+
+        Example: Query as the member who sent the request
+            ```python
+            token = request.headers.get("X-Hopsworks-User-Token")
+            if not token:
+                abort(401)
+            rows = sales.for_member(token).query(sql, dataframe_type="python")
+            ```
+
+        Parameters:
+            token: A member token, the value of the `X-Hopsworks-User-Token` header of a member's request to an app created with `semantic_access`.
+
+        Returns:
+            The semantic project bound to that member.
+
+        Raises:
+            ValueError: If `token` is empty or `None`.
+        """
+        if not token:
+            raise ValueError(
+                "for_member needs a member token, the value of the "
+                "X-Hopsworks-User-Token header of a member's request; it got none."
+            )
+        return MemberSemanticProject(self, token)
+
+    @public
     @usage._method_logger
     def catalog(
         self, table: str | None = None, as_member: str | None = None
@@ -915,11 +946,16 @@ class SemanticProject:
                 print(field["name"], field["kind"], field.get("datatype"))
             ```
 
+        Warning: `as_member=None` sends the request as the process login
+            Without a member token the request carries the credential of the process that called `hopsworks.login()`, such as the member who started an app, and is answered with what that login may read.
+            Code that answers several people binds each request's token with [`for_member`][hopsworks_common.semantic_layer.SemanticProject.for_member], which refuses an empty token.
+
         Parameters:
             table: Name of one table, to leave out the others.
             as_member:
                 A member token, the value of the `X-Hopsworks-User-Token` header of a member's request to an app created with `semantic_access`.
                 The request is sent as that member in place of the process login, and the token is not kept.
+                `None` sends it as the process login.
 
         Returns:
             A dict with `tables`, `buildId` (the build that answered) and `stale`.
@@ -1116,6 +1152,10 @@ class SemanticProject:
             ```python
             df = sales.query(saved_query="revenue_by_country")
             ```
+
+        Warning: `as_member=None` runs the query as the process login
+            The rows are then those the login that called `hopsworks.login()` may read, such as the member who started an app.
+            Code that answers several people runs each request's query through [`for_member`][hopsworks_common.semantic_layer.SemanticProject.for_member], which refuses an empty token.
 
         Parameters:
             sql: One MetricFlow SQL query; leave it out with `saved_query`.
@@ -1442,6 +1482,169 @@ class SemanticProject:
         }
 
     # endregion
+
+
+@public("hopsworks.semantic_layer.MemberSemanticProject")
+class MemberSemanticProject:
+    """A semantic project bound to one member's token, from [`SemanticProject.for_member`][hopsworks_common.semantic_layer.SemanticProject.for_member].
+
+    Its calls are the discovery and query calls of [`SemanticProject`][hopsworks_common.semantic_layer.SemanticProject], each sent with the bound token in place of the process login.
+    A token the gateway does not accept raises with status 401, and the call is not sent again with the process login.
+    Compiles, files, tags, dashboards and exports are not on it: the process login does those, on the semantic project itself.
+    """
+
+    def __init__(self, semantic_project: SemanticProject, token: str) -> None:
+        self._semantic_project = semantic_project
+        self._token = token
+
+    def __repr__(self) -> str:
+        # Without the token, so that logging the object does not log it.
+        return f"MemberSemanticProject({self._semantic_project!r})"
+
+    @public
+    def catalog(self, table: str | None = None) -> dict[str, Any]:
+        """[`SemanticProject.catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog] as the bound member.
+
+        Parameters:
+            table: Name of one table, to leave out the others.
+
+        Returns:
+            A dict with `tables`, `buildId` and `stale`, as `SemanticProject.catalog` returns it.
+        """
+        return self._semantic_project.catalog(table, as_member=self._token)
+
+    @public
+    def list_metrics(
+        self, tags: str | Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """[`SemanticProject.list_metrics`][hopsworks_common.semantic_layer.SemanticProject.list_metrics] as the bound member.
+
+        Parameters:
+            tags: Tag schema names; only metrics whose definitions set all of them are listed.
+
+        Returns:
+            The metrics of the current build.
+        """
+        return self._semantic_project.list_metrics(tags, as_member=self._token)
+
+    @public
+    def list_saved_queries(self) -> list[dict[str, Any]]:
+        """[`SemanticProject.list_saved_queries`][hopsworks_common.semantic_layer.SemanticProject.list_saved_queries] as the bound member.
+
+        Returns:
+            The saved queries of the current build.
+        """
+        return self._semantic_project.list_saved_queries(as_member=self._token)
+
+    @public
+    def search(
+        self,
+        query: str,
+        limit: int = 10,
+        offset: int = 0,
+        types: str | Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """[`SemanticProject.search`][hopsworks_common.semantic_layer.SemanticProject.search] as the bound member.
+
+        Parameters:
+            query: Text to search for.
+            limit: Maximum number of results, from 1 to 100.
+            offset: Number of results to skip: pass an answer's `next_offset` for the next page.
+            types: Object types to keep, as MetricFlow names them; every type by default.
+
+        Returns:
+            The matches, with `results`, `total` and `next_offset`.
+        """
+        return self._semantic_project.search(
+            query, limit, offset, types, as_member=self._token
+        )
+
+    @public
+    def get_objects(self, ids: str | Sequence[str]) -> dict[str, Any]:
+        """[`SemanticProject.get_objects`][hopsworks_common.semantic_layer.SemanticProject.get_objects] as the bound member.
+
+        Parameters:
+            ids: One to 100 object ids.
+
+        Returns:
+            Each id as given to its object, or to `None` when the build has no such object.
+        """
+        return self._semantic_project.get_objects(ids, as_member=self._token)
+
+    @public
+    def sql(self, sql: str | None = None, *, saved_query: str | None = None) -> str:
+        """[`SemanticProject.sql`][hopsworks_common.semantic_layer.SemanticProject.sql] as the bound member.
+
+        Parameters:
+            sql: One MetricFlow SQL query; leave it out with `saved_query`.
+            saved_query: Name of a saved query, instead of `sql`.
+
+        Returns:
+            The Trino SQL the statement compiles to.
+        """
+        return self._semantic_project.sql(
+            sql, saved_query=saved_query, as_member=self._token
+        )
+
+    @public
+    def query(
+        self,
+        sql: str | None = None,
+        *,
+        saved_query: str | None = None,
+        cache: bool = True,
+        dataframe_type: Literal[
+            "default", "pandas", "polars", "pyarrow", "python"
+        ] = "default",
+    ) -> pd.DataFrame | pl.DataFrame | pa.Table | list[dict[str, Any]]:
+        """[`SemanticProject.query`][hopsworks_common.semantic_layer.SemanticProject.query] as the bound member: the rows are those the member may read.
+
+        Parameters:
+            sql: One MetricFlow SQL query; leave it out with `saved_query`.
+            saved_query: Name of a saved query, instead of `sql`.
+            cache: Whether the gateway may answer from its result cache.
+            dataframe_type: `pandas`, which `default` means too, `polars`, `pyarrow`, or `python` for a list of rows.
+
+        Returns:
+            The rows, one column per expression the statement selects.
+        """
+        return self._semantic_project.query(
+            sql,
+            saved_query=saved_query,
+            cache=cache,
+            dataframe_type=dataframe_type,
+            as_member=self._token,
+        )
+
+    @public
+    def execute(
+        self,
+        sql: str | None = None,
+        *,
+        saved_query: str | None = None,
+        cache: bool = True,
+        dataframe_type: Literal[
+            "default", "pandas", "polars", "pyarrow", "python"
+        ] = "default",
+    ) -> SemanticQueryResult:
+        """[`SemanticProject.execute`][hopsworks_common.semantic_layer.SemanticProject.execute] as the bound member.
+
+        Parameters:
+            sql: One MetricFlow SQL query; leave it out with `saved_query`.
+            saved_query: Name of a saved query, instead of `sql`.
+            cache: Whether the gateway may answer from its result cache.
+            dataframe_type: `pandas`, which `default` means too, `polars`, `pyarrow`, or `python` for a list of rows.
+
+        Returns:
+            The rows, and the compiled SQL, build, staleness, truncation and cache outcome of the run.
+        """
+        return self._semantic_project.execute(
+            sql,
+            saved_query=saved_query,
+            cache=cache,
+            dataframe_type=dataframe_type,
+            as_member=self._token,
+        )
 
 
 # region Requests and answers

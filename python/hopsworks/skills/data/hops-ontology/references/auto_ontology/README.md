@@ -426,7 +426,7 @@ for name in [SLUG] + [f"{SLUG}-{job}" for job in ("ingest", "compile", "embed", 
     if job is not None:
         job.config["environmentName"] = ENV
         if name == SLUG:
-            # The app queries the semantic project as the member who asks.
+            # The app queries the semantic project as the member who asks; only a Data owner can turn it on.
             job.config["semanticAccess"] = True
         job.save()
         print(name, jobs.get_job(name).config["environmentName"])
@@ -889,7 +889,7 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
        db_access=True,
        idle_scale_to_zero=False,
        sign_identity=True,                     # the app reads each caller's name, and so their project role, from the proxy
-       semantic_access=True,                   # the proxy adds each member's semantic layer token, so queries run as that member
+       semantic_access=True,                   # the proxy adds each member's semantic layer token, so queries run as that member; only a Data owner can turn it on
        description=f"Ontology app of the ontology system {SLUG}",
    )
    print(app.name, app.state)

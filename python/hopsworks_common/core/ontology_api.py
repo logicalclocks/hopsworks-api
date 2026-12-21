@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import requests
-from hopsworks_common import client
+from hopsworks_common import client, semantic_layer
 from hopsworks_common.client.exceptions import RestAPIError, SemanticLayerException
 from hopsworks_common.core import dataset_api, semantic_layer_api
 
@@ -437,17 +437,19 @@ def _metrics(app_name: str) -> dict[str, Any]:
     """Every metric the system's semantic project serves, read from the semantic layer.
 
     Returns:
-        `project`, `build` (the build served) and `metrics`, each with `name` (`<table>.<field>`), `table`, `field`, `label`, `description`, `datatype`, `expr` and `tags`.
+        `project`, `build` (the build that answered) and `metrics`, each with `name` (`<table>.<field>`), `table`, `field`, `label`, `description`, `datatype`, `expr`, `tags` and `group_by`.
 
     Raises:
         RuntimeError: The project has no semantic project of the system.
         hopsworks.client.exceptions.SemanticLayerException: The gateway refused, for example because no build is valid yet.
     """
     project = _semantic_project(app_name)
+    # One gateway call: two can reach replicas that serve different builds.
+    catalog = project.catalog()
     return {
         "project": project.name,
-        "build": project.serving().build_id,
-        "metrics": project.list_metrics(),
+        "build": catalog.get("buildId"),
+        "metrics": semantic_layer._metrics(catalog, None),
     }
 
 

@@ -57,7 +57,7 @@ JSON answers carry `buildId` and `stale`; a query answer's headers say `X-Semant
 ## Apps that query as the member
 
 An app normally queries as the member who started it, so every visitor sees what that member can read.
-An app created with `semantic_access=True` queries as the member who sends each request instead:
+An app created with `semantic_access=True` queries as the member who sends each request instead; only a Data owner of the project can turn it on:
 
 ```python
 apps = project.get_app_api()
@@ -79,17 +79,17 @@ server = Flask(__name__)
 @server.get("/revenue")
 def revenue():
     token = request.headers.get("X-Hopsworks-User-Token")
-    if token is None:
+    if not token:
         abort(403)                         # a public-link visitor: no member to query as
-    return sales.query(
+    return sales.for_member(token).query(
         "SELECT customer.country AS country, AGG(revenue) AS revenue FROM orders GROUP BY 1",
         dataframe_type="python",
-        as_member=token,
     )
 ```
 
 - The Hopsworks proxy adds `X-Hopsworks-User-Token` to every member's request and drops a value a client sent under that name; a public-link visitor's request carries none.
 - The token is the member's, valid for 5 minutes and only for the semantic layer of the app's project: read it on every request, never keep it.
-- `catalog`, `list_metrics`, `list_saved_queries`, `search`, `get_objects`, `sql`, `query` and `execute` take `as_member`; the call is sent with the token instead of the app's own login, and the token is not stored.
+- `for_member(token)` returns the semantic project bound to the member: its `catalog`, `list_metrics`, `list_saved_queries`, `search`, `get_objects`, `sql`, `query` and `execute` are sent with the token instead of the app's own login, and it raises `ValueError` for an empty token.
+- The same calls on the project itself take the token as `as_member`; `as_member=None` sends the call as the app's own login, so an app that serves several members binds each request with `for_member`.
 - A refused token raises with status 401, and is never retried with the app's own login.
 - Compiling, exports, files and tags take no member token: the app does those with its own login.

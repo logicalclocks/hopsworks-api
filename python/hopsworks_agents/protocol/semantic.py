@@ -322,7 +322,7 @@ def list_semantic_projects() -> str:
 
 @public
 def list_metrics(semantic_project: str, tag: list[str] | None = None) -> str:
-    """List the metrics a semantic project serves, as CSV with the columns table, metric, label, description, datatype, expr and tags.
+    """List the metrics a semantic project serves, as CSV with the columns table, metric, label, description, datatype, expr, group_by and tags.
 
     Call this first: a metric is read from its table with `SELECT AGG(<metric>) FROM <table>`, and get_semantic_catalog lists what that table can be grouped and filtered by.
 

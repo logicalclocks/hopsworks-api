@@ -78,6 +78,8 @@ _HINTS = {
     "SEMANTIC_LAYER_NO_VALID_BUILD": "Compile the semantic project and fix its errors: queries need one valid build.",
     "SEMANTIC_LAYER_FORBIDDEN": "The caller must be a member of the project, with an API key that has the FEATURESTORE and TRINO scopes.",
 }
+# The hints about the client's own credential, which a request sent with a member token does not carry.
+_LOGIN_HINTS = frozenset({"SEMANTIC_LAYER_FORBIDDEN"})
 # The units of an export's lookback, as a build accepts them.
 _LOOKBACK_UNITS = ("hour", "day", "week", "month")
 # Export statuses of a run that wrote nothing on purpose; any other failure is FAILED.
@@ -632,7 +634,7 @@ class SemanticLayerApi:
         accept: str = _JSON,
         as_member: str | None = None,
     ) -> requests.Response:
-        """Send a request to the gateway as the process login, or with `as_member` as the member that token names.
+        """Send a request to the gateway as the process login, or with `as_member`, when it is not `None`, as the member that token names.
 
         The member token goes on this one request and is held nowhere else: not on the client, whose own login later requests keep using.
         A 401 on a request sent with it is raised, never retried under the process login, which would answer with another member's access.
@@ -673,7 +675,7 @@ class SemanticLayerApi:
                 response.close()
                 response = send(_client._auth)
         if response.status_code // 100 != 2:
-            raise _semantic_layer_error(sp, response)
+            raise _semantic_layer_error(sp, response, as_member=as_member is not None)
         return response
 
     def _gateway_json(
@@ -897,8 +899,11 @@ def _warn_if_stale(
 
 
 def _semantic_layer_error(
-    sp: semantic_layer.SemanticProject, response: requests.Response
+    sp: semantic_layer.SemanticProject,
+    response: requests.Response,
+    as_member: bool = False,
 ) -> SemanticLayerException:
+    """The exception for a refusal; `as_member` is set when the request was sent with a member token."""
     try:
         body = response.json()
     except ValueError:
@@ -910,7 +915,8 @@ def _semantic_layer_error(
     usr_msg = body.get("usrMsg")
     status = f"HTTP {response.status_code}" + (f", {code}" if code else "")
     message = f"Semantic layer request on '{sp.name}' failed ({status}): {error_msg}"
-    for extra in (usr_msg, _HINTS.get(code)):
+    hint = None if as_member and code in _LOGIN_HINTS else _HINTS.get(code)
+    for extra in (usr_msg, hint):
         if extra:
             message += f" {extra}"
     return SemanticLayerException(

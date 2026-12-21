@@ -6,7 +6,7 @@ They act on the logged-in project and take the semantic project's name; the pare
 | Tool | Does |
 |---|---|
 | `list_semantic_projects` | name, root path, mode, serving build, stale |
-| `list_metrics` | CSV of table, metric, label, description, datatype, expr, tags; `tag` filters |
+| `list_metrics` | CSV of table, metric, label, description, datatype, expr, group_by, tags; `tag` filters |
 | `get_semantic_catalog` | CSV of table, type, field, kind, datatype, target, description: everything a statement can name; `table` narrows it |
 | `search_semantic_layer` | CSV of id, type, label, description, parent, score for some words; `types` (`Dataset`, `Calculation`, `Metric`, `Relationship`, `Page`, ...), `limit`, `offset` |
 | `get_semantic_objects` | JSON of the definitions behind ids, such as `dataset:orders` or `metric:engagement:orders_per_session` |

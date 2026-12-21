@@ -69,8 +69,9 @@ The app follows the project default model unless it is created with another,
 
 An app reads data as the member who started it, whoever opens it. One that queries the
 semantic layer can read as each visitor instead: create it with `--semantic-access` (SDK:
-`create_app(semantic_access=True)`) and pass the `X-Hopsworks-User-Token` header of each
-request on as `as_member`; see **hops-semantic**, `references/clients.md`.
+`create_app(semantic_access=True)`), which only a Data owner of the project can turn on, and
+bind the semantic project to the `X-Hopsworks-User-Token` header of each request with
+`for_member`; see **hops-semantic**, `references/clients.md`.
 
 ## Ask the user (only when state is ambiguous)
 

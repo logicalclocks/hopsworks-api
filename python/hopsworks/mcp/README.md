@@ -17,7 +17,7 @@ Hopsworks MCP Server provides the following tools for hopsworks-related function
 | get_feature_store | Get the feature store for the current project. | | The feature store information for the current project or an error message. |
 | get_feature_store_by_name | Get the feature store by its name. | name (str): The name of the feature store. | The feature store information or an error message. |
 | list_semantic_projects | List the semantic projects of the current project. | | Name, root path, mode, serving build and whether it is stale, per semantic project. |
-| list_metrics | List a semantic project's metrics. | semantic_project (str), tag (list[str], optional): only metrics carrying every tag | CSV: table, metric, label, description, datatype, expr, tags. |
+| list_metrics | List a semantic project's metrics. | semantic_project (str), tag (list[str], optional): only metrics carrying every tag | CSV: table, metric, label, description, datatype, expr, group_by, tags. |
 | list_saved_queries | List a semantic project's saved queries. | semantic_project (str) | CSV: name, label, description, columns, sql. |
 | list_exports | List the feature groups that jobs fill with saved queries' rows. | semantic_project (str) | CSV: name, saved_query, feature_group, version, primary_key, event_time, schedule, lookback, enabled, last_status, last_run, last_rows, last_message. |
 | list_query_history | List the newest queries run on a semantic project, over any API. | semantic_project (str), limit (int, 20), status (list[str], optional), user (str, optional): Data Owners only | CSV: started_at, user, surface, status, duration_ms, rows, cache, error, request, execution_id. |

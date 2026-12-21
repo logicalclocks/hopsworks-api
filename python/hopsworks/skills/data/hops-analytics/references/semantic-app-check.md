@@ -1,10 +1,11 @@
 # Checking a deployed semantic chat app
 
-The app phase of `/hops-semantic-layer` asks the deployed app as yourself, through the Hopsworks proxy, which adds your member token to each request:
+The app phase of `/hops-semantic-layer` asks the deployed app as yourself, through the Hopsworks proxy, which adds your member token to each request.
+The check uses the SDK's private proxy helpers in `ontology_api` on purpose: no public call of the SDK sends a request to an app through the proxy, and these reach any app of the project.
 
 ```python
 import hopsworks
-from hopsworks_common.core import ontology_api   # its requests reach any app of the project through the proxy
+from hopsworks_common.core import ontology_api
 
 APP = "<app.name>"
 hopsworks.login()

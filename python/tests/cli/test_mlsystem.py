@@ -2150,6 +2150,7 @@ def test_the_shared_environment_stays_while_anything_runs_in_it():
 def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
     from hopsworks.cli import teardown
     from hopsworks_common import client
+    from hopsworks_common.client.exceptions import SemanticLayerException
 
     files = {
         "files": [
@@ -2159,6 +2160,8 @@ def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
             {"path": "models/finance/margin.yml"},
             {"path": "models/saved/returns_by_month.sql"},
             {"path": "models/saved/orders_by_city.sql"},
+            {"path": "models/saved/orders_by_region.sql"},
+            {"path": "models/saved/deleted_since.sql"},
         ]
     }
     saved = {
@@ -2166,7 +2169,16 @@ def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
         "SELECT 1",
         "models/saved/orders_by_city.sql": "{{ config(metricflow=true, label='Orders', "
         "meta={'ontology': {'system': 'sales'}}) }}\nSELECT 1",
+        # Copied from the project of another system, whose compile does not replace it here.
+        "models/saved/orders_by_region.sql": "{{ config(metricflow=true, label='Orders', "
+        "meta={'ontology': {'system': 'sales-eu'}}) }}\nSELECT 1",
     }
+
+    def read_file(path):
+        if path not in saved:
+            raise SemanticLayerException(path, status_code=404)
+        return SimpleNamespace(content=saved[path])
+
     asked = []
 
     def send(method, path):
@@ -2183,7 +2195,7 @@ def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
             name="sales",
             id=4107,
             root_path="Resources/ontology/sales/semantic",
-            read_file=lambda path: SimpleNamespace(content=saved[path]),
+            read_file=read_file,
         )
     ]
     project = SimpleNamespace(get_semantic_layer_api=lambda: _layer(projects, []))
@@ -2193,15 +2205,18 @@ def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
         if a.kind == "semantic project"
     ]
 
-    assert teardown.authored_definitions(project, asset) == [
+    assert teardown.authored_definitions(project, asset, "sales") == [
         "models/finance/margin.yml",
         "models/returns.yml",
+        "models/saved/orders_by_region.sql",
         "models/saved/returns_by_month.sql",
     ]
     assert asked == [["project", 119, "semantic", "projects", 4107, "files"]]
     assert (
         teardown.authored_definitions(
-            project, teardown.Asset("semantic project", "sales_*", owned_by="sales")
+            project,
+            teardown.Asset("semantic project", "sales_*", owned_by="sales"),
+            "sales",
         )
         == []
     )

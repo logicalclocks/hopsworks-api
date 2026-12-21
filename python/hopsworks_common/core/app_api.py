@@ -232,8 +232,9 @@ class AppApi:
                 The app should refuse a request whose signature does not verify or whose time is more than a few minutes old.
                 An app created with `agent` is signed regardless.
             semantic_access: Let the app query the semantic layer as the project member who sends each request, instead of as the member who started the app.
+                Only a Data owner of the project can turn it on.
                 The proxy then adds `X-Hopsworks-User-Token` to every member's request, and drops a value a client sent under that name: a token for that member that is valid for five minutes and only for the semantic layer of the app's project.
-                The app passes it as `as_member` to [`SemanticProject.query`][hopsworks_common.semantic_layer.SemanticProject.query] and the other semantic layer calls, so each member gets the rows they may read.
+                The app binds the semantic project to it with [`SemanticProject.for_member`][hopsworks_common.semantic_layer.SemanticProject.for_member], so each member gets the rows they may read.
                 A public-link visitor's request carries no token, nor does a WebSocket's handshake, so a Streamlit app, which reads no other headers, gets none.
             overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
 

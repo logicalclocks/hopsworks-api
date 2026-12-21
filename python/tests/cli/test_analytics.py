@@ -2251,22 +2251,35 @@ class _MembersProject:
         payload = token.split(".")[1]
         return json.loads(base64.urlsafe_b64decode(payload + "=="))["sub"]
 
-    def catalog(self, as_member=None):
+    def for_member(self, token):
+        from hopsworks_common.semantic_layer import SemanticProject
+
+        return SemanticProject.for_member(self, token)
+
+    def catalog(self, table=None, as_member=None):
         self._member("catalog", as_member)
         return {**self.CATALOG, "buildId": self.catalog_build}
 
-    def sql(self, statement, as_member=None):
+    def sql(self, statement=None, *, saved_query=None, as_member=None):
         self._member("sql", as_member)
         return f"-- compiled\n{statement}"
 
-    def query(self, statement, dataframe_type="default", as_member=None):
+    def query(
+        self,
+        statement=None,
+        *,
+        saved_query=None,
+        cache=True,
+        dataframe_type="default",
+        as_member=None,
+    ):
         member = self._member("query", as_member)
         if statement.startswith("SELECT DISTINCT region"):
             return [{"region": r} for r in self.REGIONS[member]]
         return [{"revenue": self.REVENUE[member]}]
 
-    def execute(self, statement, dataframe_type="default", as_member=None):
-        rows = self.query(statement, dataframe_type, as_member)
+    def execute(self, statement=None, *, as_member=None, **options):
+        rows = self.query(statement, as_member=as_member, **options)
         return SimpleNamespace(rows=rows, build_id=self.query_build)
 
     def sampled(self, token):

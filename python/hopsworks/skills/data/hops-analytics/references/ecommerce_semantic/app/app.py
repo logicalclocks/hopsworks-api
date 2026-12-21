@@ -17,10 +17,10 @@ writes the SQL itself, with the plan's filter values as typed literals (translat
 
 Every read of data runs as the member who asks, so they see what they can read themselves, and never
 what the member who started the app can. The app is created with `semantic_access`: the Hopsworks proxy
-then puts a token of the member in the X-Hopsworks-User-Token header of each of their requests, which
-the app passes to the semantic layer as `as_member`. A request without one, such as a public-link
-visitor's, is answered 401. The sampled values are kept a few minutes, apart for each member and for
-each build of the semantic project; the token is neither kept nor logged.
+then puts a token of the member in the X-Hopsworks-User-Token header of each of their requests, to
+which the app binds the semantic project with `for_member`. A request without one, such as a
+public-link visitor's, is answered 401. The sampled values are kept a few minutes, apart for each
+member and for each build of the semantic project; the token is neither kept nor logged.
 
 The LLM is the model Hopsworks gives the app on the project's LLM gateway: the one picked for the app,
 or the project default model. The app calls it with its own serving key, so no endpoint and no API key
@@ -47,7 +47,7 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
@@ -55,6 +55,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import translator
+
+if TYPE_CHECKING:
+    from hopsworks_common.semantic_layer import MemberSemanticProject
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
@@ -109,35 +112,11 @@ def _semantic_project():
     return found
 
 
-class Member:
-    """The semantic project as the member of one request: every call carries their token."""
-
-    def __init__(self, project, token: str):
-        self._project = project
-        self._token = token
-
-    def catalog(self) -> dict[str, Any]:
-        return self._project.catalog(as_member=self._token)
-
-    def sql(self, statement: str) -> str:
-        return self._project.sql(statement, as_member=self._token)
-
-    def query(self, statement: str, dataframe_type: str = "python") -> Any:
-        return self._project.query(
-            statement, dataframe_type=dataframe_type, as_member=self._token
-        )
-
-    def execute(self, statement: str, dataframe_type: str = "python") -> Any:
-        return self._project.execute(
-            statement, dataframe_type=dataframe_type, as_member=self._token
-        )
-
-
 @dataclass
 class Visit:
     """One request's member, and what that member may name in a query."""
 
-    semantic: Member
+    semantic: MemberSemanticProject
     catalog: translator.Catalog
 
 
@@ -179,7 +158,7 @@ def visit(request: Request, response: Response) -> Visit:
     if not token:
         raise HTTPException(401, NO_TOKEN)
     response.headers["Cache-Control"] = "no-store"
-    semantic = Member(_semantic_project(), token)
+    semantic = _semantic_project().for_member(token)
     try:
         # Asked on every request: the gateway checks the token, and the values kept for the
         # member it names are read only after that.

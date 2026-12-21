@@ -313,8 +313,9 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     "--semantic-access",
     is_flag=True,
     help="Let the app query the semantic layer as the member who sends each request: "
-    "the proxy puts a token of theirs in the X-Hopsworks-User-Token header, which the "
-    "app passes on as as_member. A public-link visitor and a Streamlit app get none.",
+    "the proxy puts a token of theirs in the X-Hopsworks-User-Token header, to which the "
+    "app binds the semantic project with for_member. A public-link visitor and a "
+    "Streamlit app get none. Only a Data owner of the project can turn it on.",
 )
 @click.option(
     "--start",
@@ -384,7 +385,7 @@ def app_create(
         memory: Memory in MB.
         cores: CPU cores.
         llm: The model of the project's LLM gateway the app's code gets, or None to follow the project default.
-        semantic_access: Whether the app gets each member's semantic layer token with their requests.
+        semantic_access: Whether the app gets each member's semantic layer token with their requests; only a Data owner can turn it on.
         start: When True, start the app and wait for serving.
         overwrite: When True, replace the app or job of the same name
             instead of refusing to create the app.

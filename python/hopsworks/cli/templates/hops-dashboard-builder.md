@@ -38,8 +38,8 @@ one exists: look in `hops semantic list`, `hops semantic metrics <semantic proje
 `hops search <term> --type metric`, and load **hops-semantic** for the fields a metric's table can be
 grouped and filtered by (`hops semantic catalog <semantic project> --table <table>`). Try the semantic connection first: `hops semantic dashboard`, or a program's `SEMANTIC_DATASETS`
 entry (hops-superset's `references/semantic_layer.md`). Only code 600014
-(`SEMANTIC_LAYER_DASHBOARDS_DISABLED`) means there is none; then build the dataset over the metric's
-SQL. Any other failure, an authentication error, a 5xx or 600015 (`SEMANTIC_LAYER_SUPERSET_ERROR`),
+(`SEMANTIC_LAYER_DASHBOARDS_DISABLED`) means there is none; then build the dataset from compiled SQL,
+as **No semantic connection** below says. Any other failure, an authentication error, a 5xx or 600015 (`SEMANTIC_LAYER_SUPERSET_ERROR`),
 ends the run with that error; never look a database up by name.
 
 - **A semantic connection:** a dashboard that shows only metrics needs no program.

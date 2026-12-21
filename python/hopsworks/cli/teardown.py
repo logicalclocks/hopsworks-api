@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from hopsworks.cli import system_doc
+from hopsworks_common.client.exceptions import SemanticLayerException
 from hopsworks_common.core import ontology_api
 
 
@@ -159,7 +160,8 @@ _GENERATED = {"models/generated.yml"}
 _DRAFTED = "models/drafted/"
 # Compile writes the certified questions here as saved queries, beside any a member wrote; the first line of its own names the system.
 _SAVED = "models/saved/"
-_SAVED_MARK = "meta={'ontology': {'system': "
+# The system's name in that first line, as the ontology app writes it (semantic_bridge._mark).
+_SAVED_MARK = "meta={{'ontology': {{'system': {!r}}}}}"
 # The environment ontology systems share when the image does not ship the pinned app.
 _SHARED_ENV = "ontology-"
 
@@ -1706,14 +1708,16 @@ def _delete_around(
     )
 
 
-def authored_definitions(project: Any, asset: Asset) -> list[str]:
+def authored_definitions(project: Any, asset: Asset, system: str) -> list[str]:
     """The files under the recorded semantic project's root that neither the factory nor compile nor a confirmed draft wrote, which members wrote themselves.
 
     Deleting the system deletes them with the root, so the delete lists them before it asks.
+    A saved query counts as compile's only when its first line names `system`; a file deleted between the listing and its read is left out.
 
     Args:
         project: The project.
         asset: A semantic project recorded by id.
+        system: The slug of the ontology system being deleted.
 
     Returns:
         Their paths under the root; empty for a pattern, a project that is gone, or one that is no longer the recorded one.
@@ -1730,15 +1734,24 @@ def authored_definitions(project: Any, asset: Asset) -> list[str]:
         "GET", ["project", rest._project_id, "semantic", "projects", found.id, "files"]
     )
 
-    def generated(path: str) -> bool:
+    mark = _SAVED_MARK.format(system)
+
+    def generated(path: str) -> bool | None:
+        """Whether compile wrote `path`; None when the file is gone."""
         if path in _GENERATED or path.startswith(_DRAFTED):
             return True
         if not path.startswith(_SAVED):
             return False
-        return _SAVED_MARK in (found.read_file(path).content or "").split("\n", 1)[0]
+        try:
+            content = found.read_file(path).content
+        except SemanticLayerException as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return mark in (content or "").split("\n", 1)[0]
 
     paths = (str(f.get("path")) for f in (files or {}).get("files") or [])
-    return sorted(path for path in paths if not generated(path))
+    return sorted(path for path in paths if generated(path) is False)
 
 
 # region GitHub repository

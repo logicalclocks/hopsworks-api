@@ -578,6 +578,25 @@ class TestMetrics:
     def test_the_systems_metrics_come_from_its_semantic_project_found_by_root(
         self, mocker
     ):
+        catalog = {
+            "buildId": 6145,
+            "stale": False,
+            "tables": [
+                {
+                    "name": "orders",
+                    "type": "dataset",
+                    "fields": [
+                        {"name": "status", "kind": "column", "datatype": "varchar"},
+                        {
+                            "name": "order_count",
+                            "kind": "metric",
+                            "datatype": "bigint",
+                            "expr": "COUNT(*)",
+                        },
+                    ],
+                }
+            ],
+        }
         metric = {
             "name": "orders.order_count",
             "table": "orders",
@@ -587,27 +606,28 @@ class TestMetrics:
             "datatype": "bigint",
             "expr": "COUNT(*)",
             "tags": {},
+            "group_by": [],
         }
 
         def project(name, root):
             found = Mock()
             found.name = name
             found.root_path = root
-            found.serving.return_value = Mock(build_id=6145)
-            found.list_metrics.return_value = [metric]
+            found.catalog.return_value = catalog
             found.read_file.side_effect = SemanticLayerException(
                 "models/generated.yml", status_code=404
             )
             return found
 
+        served = project(
+            "sales_ontology",
+            "hdfs:///Projects/demo/Resources/ontology/sales/semantic/",
+        )
         mocker.patch(
             "hopsworks_common.core.ontology_api.semantic_layer_api.SemanticLayerApi"
         ).return_value.get_projects.return_value = [
             project("other", "/Projects/demo/Resources/ontology/sales-eu/semantic"),
-            project(
-                "sales_ontology",
-                "hdfs:///Projects/demo/Resources/ontology/sales/semantic/",
-            ),
+            served,
         ]
 
         assert ontology_api._metrics("sales") == {
@@ -615,6 +635,10 @@ class TestMetrics:
             "build": 6145,
             "metrics": [metric],
         }
+        # The build and the metrics are read from one answer.
+        served.catalog.assert_called_once_with()
+        served.serving.assert_not_called()
+        served.list_metrics.assert_not_called()
         with pytest.raises(RuntimeError, match="Resources/ontology/hr/semantic"):
             ontology_api._metrics("hr")
 

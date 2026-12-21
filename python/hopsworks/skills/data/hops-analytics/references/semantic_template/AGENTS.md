@@ -21,8 +21,8 @@ Never answer a metric question with SQL over the feature groups: query the metri
 
 The LLM writes a small JSON plan; `app/translator.py` checks every name in it against the semantic project's catalog, writes the MetricFlow SQL itself with the filter values as typed literals, and has the gateway compile the statement before it runs.
 Keep it that way: the model sees the question and the catalog, with the values of the small text fields, never a query's result or the engine's error text, and nothing it writes reaches the gateway as SQL.
-Every query runs as the member who asks: the app is created with `--semantic-access`, reads their token from `X-Hopsworks-User-Token` on each request and passes it on as `as_member`, and answers 401 without one, as to a public-link visitor.
-Never query with the app's own login, never keep or log the token, and never keep rows or sampled field values where another member's request, or the catalog of another build, can read them.
+Every query runs as the member who asks: the app is created with `--semantic-access`, which only a Data owner of the project can turn on, reads their token from `X-Hopsworks-User-Token` on each request and binds the semantic project to it with `for_member`, and answers 401 without one, as to a public-link visitor.
+Never query the semantic layer with the app's own login, never keep or log the token, and never keep rows or sampled field values where another member's request, or the catalog of another build, can read them.
 The LLM is the model Hopsworks gives the app on the project's LLM gateway, the one picked for the app (`app.llm` in `system.yaml`) or the project default model, which the app calls with its own serving key: no endpoint or API key is set in the account or in this directory.
 
 ## Incremental runs

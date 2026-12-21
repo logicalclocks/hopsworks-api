@@ -207,17 +207,20 @@ artifact = sales.get_artifact()   # the build's definitions, and the feature gro
 
 ## Apps that query as the member
 
-An app created with `semantic_access=True` gets each member's token in the `X-Hopsworks-User-Token` header of their requests; pass it as `as_member` and the query runs as that member, not as whoever started the app:
+An app created with `semantic_access=True`, which only a Data owner of the project can turn on, gets each member's token in the `X-Hopsworks-User-Token` header of their requests; bind the semantic project to it with `for_member` and the query runs as that member, not as whoever started the app:
 
 ```python
 app = project.get_app_api().create_app("sales-board", app_path="Resources/apps/board.py", app_kind="FLASK", semantic_access=True)
 
 # in the app, per request
-from flask import request
-rows = sales.query(sql, dataframe_type="python", as_member=request.headers["X-Hopsworks-User-Token"])
+from flask import abort, request
+token = request.headers.get("X-Hopsworks-User-Token")
+if not token:
+    abort(401)                     # a public-link visitor: no member to query as
+rows = sales.for_member(token).query(sql, dataframe_type="python")
 ```
 
-`catalog`, `list_metrics`, `list_saved_queries`, `search`, `get_objects`, `sql`, `query` and `execute` take `as_member`; the token lives 5 minutes and opens only the semantic layer of the app's project, so read it on every request: [references/clients.md](references/clients.md).
+The bound project has `catalog`, `list_metrics`, `list_saved_queries`, `search`, `get_objects`, `sql`, `query` and `execute`, each sent with the token; `for_member` refuses an empty token. The same calls on the project itself take the token as `as_member`, where `None` means the app's own login. The token lives 5 minutes and opens only the semantic layer of the app's project, so read it on every request: [references/clients.md](references/clients.md).
 
 ## Exports
 

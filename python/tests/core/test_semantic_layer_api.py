@@ -1390,6 +1390,95 @@ class TestMemberToken:
         http._read_jwt.assert_not_called()
         assert http._auth._token == "pod"
 
+    @pytest.mark.parametrize(
+        ("call", "sent"),
+        [
+            (lambda m: m.catalog(table="orders"), {"table": "orders"}),
+            (lambda m: m.list_metrics(tags="domain"), None),
+            (lambda m: m.list_saved_queries(), None),
+            (
+                lambda m: m.search("revenue", limit=5, offset=5, types="Metric"),
+                {"q": "revenue", "limit": 5, "offset": 5, "type": ["Metric"]},
+            ),
+            (lambda m: m.get_objects("dataset:orders"), {"id": ["dataset:orders"]}),
+            (lambda m: m.sql(saved_query="revenue_by_country"), None),
+            (lambda m: m.query(STATEMENT, cache=False, dataframe_type="python"), None),
+            (lambda m: m.execute(STATEMENT, dataframe_type="python"), None),
+        ],
+        ids=[
+            "catalog",
+            "list_metrics",
+            "list_saved_queries",
+            "search",
+            "get_objects",
+            "sql",
+            "query",
+            "execute",
+        ],
+    )
+    def test_a_project_bound_to_a_member_sends_their_token_on_every_call(
+        self, http, sales, call, sent
+    ):
+        login = http._auth
+        http._session.request.return_value = _response(body=self.ANSWER)
+        member = sales.for_member(self.TOKEN)
+
+        call(member)
+
+        _, _, kwargs = _gateway_call(http)
+        prepared = requests.Request("GET", "https://gw.example.com/").prepare()
+        kwargs["auth"](prepared)
+        assert prepared.headers["Authorization"] == f"Bearer {self.TOKEN}"
+        if sent is not None:
+            assert kwargs["params"] == sent
+        assert http._auth is login
+        # Binding leaves the semantic project itself on the process login.
+        sales.catalog()
+        assert _gateway_call(http)[2]["auth"] is login
+
+    def test_a_bound_query_passes_its_options_through(self, http, sales):
+        http._session.request.return_value = _response(body=self.ANSWER)
+
+        rows = sales.for_member(self.TOKEN).query(
+            saved_query="revenue_by_country", cache=False, dataframe_type="python"
+        )
+
+        assert json.loads(_gateway_call(http)[2]["data"]) == {
+            "savedQuery": "revenue_by_country",
+            "cache": False,
+        }
+        assert rows == [{"revenue": 1.0}]
+
+    @pytest.mark.parametrize("token", [None, ""])
+    def test_binding_without_a_token_raises_and_sends_nothing(self, http, sales, token):
+        with pytest.raises(ValueError, match="X-Hopsworks-User-Token"):
+            sales.for_member(token)
+
+        http._session.request.assert_not_called()
+
+    def test_a_bound_project_does_not_show_its_token(self, sales):
+        member = sales.for_member(self.TOKEN)
+
+        assert self.TOKEN not in repr(member)
+        assert "sales" in repr(member)
+
+    @pytest.mark.parametrize("as_member", [None, TOKEN])
+    def test_the_api_key_hint_is_only_on_a_refusal_of_the_process_login(
+        self, http, sales, as_member
+    ):
+        http._session.request.return_value = _response(
+            status=403,
+            reason="Forbidden",
+            body={"errorCode": "SEMANTIC_LAYER_FORBIDDEN", "errorMsg": "not a member"},
+        )
+
+        with pytest.raises(SemanticLayerException) as err:
+            sales.catalog(as_member=as_member)
+
+        assert err.value.status_code == 403
+        assert "not a member" in str(err.value)
+        assert ("API key" in str(err.value)) is (as_member is None)
+
 
 class TestSavedQueries:
     SAVED_QUERY = {
