@@ -263,7 +263,8 @@ def test_project_info_says_no_quota_for_an_unlimited_directory(authed_config):
     assert result.exit_code == 0, result.output
     rows = _info_rows(result.output)
     assert rows["Project files"] == "2 GiB used, no quota"
-    assert rows["Feature store files"] == "0 GiB used, no quota"
+    # Hopsworks sends no usage for a directory with no quota: it is not read as 0.
+    assert rows["Feature store files"] == "use unavailable, no quota"
     assert "Online store disk" not in rows
 
 
@@ -295,3 +296,17 @@ def test_project_info_says_storage_unavailable_when_the_quotas_cannot_be_read(
     assert rows["Storage quota"] == "unavailable"
     assert "Project files" not in rows
     assert rows["Project ID"]
+
+
+def test_project_info_says_unavailable_for_an_online_value_hopsworks_left_out(
+    authed_config,
+):
+    partial = dict(
+        STORAGE,
+        ronDb={"inMemorySizeMB": 1024, "diskSpaceUsageGB": 2.5, "quotaSet": True},
+    )
+    result = _run_info(partial)
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Online store memory"] == "use unavailable, quota 1024 MiB"
+    assert rows["Online store disk"] == "unavailable"

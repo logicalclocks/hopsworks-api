@@ -124,6 +124,18 @@ def _amount(value: float) -> str:
     return f"{round(value, 2):g}"
 
 
+def _usage(used: float | None, limit: float | None, unit: str, unlimited: bool) -> str:
+    """One storage row's text from what Hopsworks returned; a missing value reads unavailable."""
+    if limit is None:
+        return "unavailable"
+    use = f"{_amount(used)} {unit} used" if used is not None else "use unavailable"
+    if unlimited:
+        return f"{use}, no quota"
+    if used is None:
+        return f"use unavailable, quota {_amount(limit)} {unit}"
+    return f"{_amount(used)} of {_amount(limit)} {unit} used"
+
+
 def _storage_quota_rows() -> list[list[str]]:
     """Rows for the project's storage: used and quota of each HopsFS directory and of the online store.
 
@@ -140,14 +152,19 @@ def _storage_quota_rows() -> list[list[str]]:
         ("Project files", "hdfs"),
         ("Feature store files", "featurestore"),
     ):
-        quota, used = quotas.get(f"{prefix}Quota"), quotas.get(f"{prefix}Usage")
-        if quota is None:
-            rows.append([label, "unavailable"])
-        elif quota < 0:
-            # Hopsworks sends -1 for a directory with no quota.
-            rows.append([label, f"{_amount(used or 0)} GiB used, no quota"])
-        else:
-            rows.append([label, f"{_amount(used or 0)} of {_amount(quota)} GiB used"])
+        quota = quotas.get(f"{prefix}Quota")
+        # Hopsworks sends -1 and no usage for a directory with no quota.
+        rows.append(
+            [
+                label,
+                _usage(
+                    quotas.get(f"{prefix}Usage"),
+                    quota,
+                    "GiB",
+                    quota is not None and quota < 0,
+                ),
+            ]
+        )
     ron_db = quotas.get("ronDb")
     if ron_db:
         # RonDB reads a size of 0 as no quota on that resource.
@@ -155,13 +172,8 @@ def _storage_quota_rows() -> list[list[str]]:
             ("Online store memory", "inMemoryUsageMB", "inMemorySizeMB", "MiB"),
             ("Online store disk", "diskSpaceUsageGB", "diskSpaceSizeGB", "GiB"),
         ):
-            used, size = ron_db.get(used_key) or 0, ron_db.get(size_key) or 0
-            text = (
-                f"{_amount(used)} of {_amount(size)} {unit} used"
-                if size > 0
-                else f"{_amount(used)} {unit} used, no quota"
-            )
-            rows.append([label, text])
+            size = ron_db.get(size_key)
+            rows.append([label, _usage(ron_db.get(used_key), size, unit, size == 0)])
     return rows
 
 
