@@ -911,7 +911,7 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
    ```
 
 5. **The agent's chat app.**
-   The app's **Chat** page is the agent's chat app, a second Hopsworks app that runs the agent SDK's chat page (`@hopsworks/agent-chat`, in `python-app-pipeline`) with the ontology's page: the questions a conversation starts from, the chat's steps, and under each reply the answer's query, chart or table as the app shows them.
+   The app's **Chat** page is the agent's chat app, a second Hopsworks app that runs the agent SDK's chat page (`@hopsworks/agent-chat`, in `python-app-pipeline`) with the ontology's page: the questions a conversation starts from, the chat's steps, under each reply the answer's query, chart or table as the app shows them, and the session the app keeps the member's token under, which each question the page asks the agent carries.
    Its page goes into the chat app's folder first, with the app's name written into it, so that the chat app's first start from that folder builds it.
 
    ```bash
@@ -963,7 +963,7 @@ The later phases say what replaces a `hops ontology` command then: `checkpoint` 
 A Terminal refuses `kubectl port-forward` and `kubectl exec`, so nothing reaches the app around the proxy.
 A failed start: `hops app logs <slug>`, fix, `hops app start <slug>`, at most five times.
 The agent's state is `Running` once its pod answers; one that failed says why in `hops deployment logs <agent>`.
-The chat app's log (`hops app logs <agent>_chat`) says when its page did not build, in which case it serves the SDK's default page: the chat still answers, without the ontology's starting questions or the results under the replies.
+The chat app's log (`hops app logs <agent>_chat`) says when its page did not build, in which case it serves the SDK's default page, whose questions carry no session, so the app answers none of them: fix what the log names and run this step again.
 While the agent has no chat app that serves, the app's **Chat** page is the app's own chat, which asks the app directly and records no trace or feedback: when the agent or its chat app did not start, tell the user why, record `chat: app` in the `app` block, and go on.
 
 Record `app: {status: met, name: <slug>, url: /hopsworks-api/pythonapp/<project>/<slug>/, table_prefix: <prefix>, chat: agent, ui: {language: <code>, translated: <true or false>}}`: the phase's block is the app's; `ui` only with `ui` in `ontology.yaml`, and `translated` false with the run's error when it failed; `proxy_tokens: disabled` only on a cluster that mints none.
@@ -1287,13 +1287,13 @@ time hops ontology ask $SLUG "What does <one of those terms> mean?" --json
 
 The answer's `semantic_query.kind` is `document`, or a query's kind with `with_documents` true, and its `passages` hold at least one with a `number`, which its text cites as `[<number>]`, the `name` of one of the system's documents and the `quote`; `hops ontology documents list $SLUG` lists the documents.
 An answer without such a passage sets `verify` `unmet` with the question and the answer's kind.
-With `proxy_tokens: disabled` in the `app` block, `hops ontology ask` is refused, and so is a question through the chat agent, which runs as the member only while the app keeps the token the app proxy sent it for them.
+With `proxy_tokens: disabled` in the `app` block, `hops ontology ask` is refused, and so is a question through the chat agent, which runs as the member only with a session the app made from a request the app proxy sent it for them.
 Ask the user to ask these questions and the follow-up below on the app's **Chat** page, which does that, and to paste each answer with its kind and SQL; leave out the block below.
 Take the term to ask about from what the documents run reported, since `hops ontology documents items` is refused too.
 
 Then ask again through the chat agent, as the app's **Chat** page does, the first of these questions whose answer ran a query (its kind is `metric_query` or `listing`), and a follow-up in the same conversation.
 Never ask again a question that drafted a metric, which would draft it a second time under another name.
-The app answers the agent as the member who asks, with a token the app proxy sends it on the member's own requests, so `keep_token` has the app keep it, for four minutes, before each question.
+The app answers the agent as the member who asks, with the token the app proxy sends it on the member's own requests: `keep_token` has the app keep that token for four minutes under a session, a new one or the live one it is given, and returns the session, which each question then carries in its state under `ontology_session`, as the Chat page's questions do.
 
 ```python
 import os
@@ -1311,18 +1311,19 @@ from agent_deployment import name_for
 from hopsworks_common.core import ontology_api
 
 
-def keep_token():
-    ontology_api._post(SLUG, "api/agent-chat/turn", {})
+def keep_token(session=None):
+    kept = ontology_api._post(SLUG, "api/agent-chat/turn", {"session": session} if session else {})
+    return kept["session"]
 
 
 AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))
 member = pathlib.Path(os.environ["HOPSFS_USER_HOME_DIR"]).name   # the agent answers for a member of the project
 agent = hopsworks.login().get_agent_serving().get_agent(AGENT)
-keep_token()
-first = agent.chat("<the first question that ran a query>", subject=member, timeout=300)
+session = keep_token()
+first = agent.chat("<the first question that ran a query>", subject=member, state={"ontology_session": session}, timeout=300)
 print(first.text)
-keep_token()
-again = agent.chat("Show that as a table", conversation_id=first.conversation_id, subject=member, timeout=300)
+session = keep_token(session)
+again = agent.chat("Show that as a table", conversation_id=first.conversation_id, subject=member, state={"ontology_session": session}, timeout=300)
 print(again.text)
 ```
 

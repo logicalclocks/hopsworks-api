@@ -2789,6 +2789,22 @@ def test_the_chat_page_names_the_app_and_finds_the_answer_the_agent_links():
     assert "api/custom-analyses/suggestions" in page
 
 
+def test_the_chat_page_sends_the_session_the_app_keeps_in_each_runs_state():
+    page = (REF / "chat" / "web" / "main.jsx").read_text()
+    # The app's turn route, through the app proxy, which sends it the member's token.
+    assert "fetch(`${APP}api/agent-chat/turn`, {" in page
+    assert 'credentials: "same-origin"' in page
+    # Renewed well within the 240 s the app keeps a token for.
+    renew = re.search(r"const RENEW_MS = ([\d_]+);", page).group(1)
+    assert int(renew.replace("_", "")) < 240_000
+    # The state key the ontology agent reads (SESSION_STATE in auto_ontology/agent/app.py).
+    assert 'const SESSION_STATE = "ontology_session";' in page
+    assert "agent.setState({ ...agent.state, [SESSION_STATE]: session })" in page
+    assert "useAgentContext" not in page
+    # The question handed over from the app's search waits for the session.
+    assert "!agent.state?.[SESSION_STATE]" in page
+
+
 def test_the_agents_launcher_names_the_system_the_app_phase_writes_into_it():
     code = [
         line
@@ -2829,6 +2845,46 @@ def test_the_readme_records_the_agent_and_asks_through_it():
     read = 'AGENT = name_for(SLUG, yaml.safe_load(open("system.yaml")))'
     assert app.count(read) == 2 and read in verify
     assert "isalnum" not in readme
+
+
+def test_the_verify_phase_asks_the_agent_with_the_session_the_app_keeps(
+    monkeypatch, agent_deployment
+):
+    import hopsworks
+    from hopsworks_agents.eval.sdk.agent import Agent
+
+    kept = []
+
+    def post(app_name, path, body=None):
+        kept.append((app_name, path, body))
+        return {"session": f"s-{len(kept)}", "seconds": 240.0}
+
+    monkeypatch.setattr(ontology_api, "_post", post)
+    monkeypatch.setenv("HOPSFS_USER_HOME_DIR", "/hopsfs/Users/meb10000")
+    # Held to Agent.chat's signature: a keyword it does not take fails here.
+    agent = mock.create_autospec(Agent, instance=True)
+    agent.chat.return_value = SimpleNamespace(text="12.", conversation_id="c-1")
+    project = mock.Mock()
+    project.get_agent_serving.return_value.get_agent.return_value = agent
+    monkeypatch.setattr(hopsworks, "login", lambda *a, **k: project)
+    code = _readme_agent_block("Then ask again through the chat agent")
+
+    exec(compile(code, "README.md", "exec"), {})
+
+    # A session for the first question, renewed for the follow-up.
+    assert kept == [
+        ("sales-ontology", "api/agent-chat/turn", {}),
+        ("sales-ontology", "api/agent-chat/turn", {"session": "s-1"}),
+    ]
+    project.get_agent_serving.return_value.get_agent.assert_called_with(
+        "salesontologyagent5"
+    )
+    first, again = agent.chat.call_args_list
+    assert first.kwargs["state"] == {"ontology_session": "s-1"}
+    assert again.kwargs["state"] == {"ontology_session": "s-2"}
+    assert first.kwargs["subject"] == again.kwargs["subject"] == "meb10000"
+    assert again.kwargs["conversation_id"] == "c-1"
+    assert "context" not in first.kwargs and "context" not in again.kwargs
 
 
 @pytest.fixture
@@ -3364,7 +3420,7 @@ def test_the_readme_builds_on_a_cluster_that_mints_no_proxy_token():
     # A drafted metric asked for again is drafted twice.
     assert "Never ask again a question that drafted a metric" in verify
     block = verify[verify.index("```python") : verify.index("The first reply is")]
-    assert block.count("\nkeep_token()\n") == block.count("= agent.chat(") == 2
+    assert block.count("session = keep_token(") == block.count("= agent.chat(") == 2
 
 
 def test_the_readme_accepts_a_later_build_of_the_same_files():

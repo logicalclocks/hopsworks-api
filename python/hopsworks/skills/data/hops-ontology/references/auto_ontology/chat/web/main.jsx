@@ -6,10 +6,11 @@
 // system's app in place of <app>; the chat app builds it when it starts, and
 // the system's app frames it as its Chat page.
 //
-// Added here: the questions a conversation starts from, a question handed
-// over from the app's search, the steps of the app's chat by name, and,
-// under a reply whose answer the app kept, that answer's query, chart or
-// table as the app shows them.
+// Added here: the session the system's app keeps the member's token under
+// for the agent's questions, the questions a conversation starts from, a
+// question handed over from the app's search, the steps of the app's chat by
+// name, and, under a reply whose answer the app kept, that answer's query,
+// chart or table as the app shows them.
 
 import { useEffect, useRef, useState } from "react";
 import {
@@ -32,6 +33,12 @@ const STARTING = 6;
 const KEPT = /\n*\[[^\]\n]*\]\([^()\s]*#\/chat\?focus=([0-9a-f-]{36})&message=([0-9a-f-]{36})\)\s*$/;
 // What the answer's frame says of its height (the app's AnswerView).
 const ANSWER_HEIGHT = "ontology-answer-height";
+// Where each run carries the session to the agent: its state, which the
+// agent's trace does not record, unlike its context (SESSION_STATE in
+// auto_ontology/agent/app.py of the ontology app).
+const SESSION_STATE = "ontology_session";
+// The app keeps a token for four minutes after the session's last renewal.
+const RENEW_MS = 60_000;
 
 // Light or dark as Hopsworks shows the app around this page: its user menu
 // keeps the choice under these keys, and this page is on its origin.
@@ -50,6 +57,67 @@ function followTheme() {
     : read("chakra-ui-color-mode") === "dark";
   document.documentElement.classList.toggle("dark", Boolean(dark));
   document.documentElement.classList.toggle("light", !dark);
+}
+
+// The session the system's app keeps the member's token under, made by the
+// app's turn route, which the app proxy sends the token to: asked for when
+// the page opens, every RENEW_MS and when the page is shown again, whose
+// timers the browser may have slowed. The app renews the session it is
+// given while it lives and makes a new one otherwise. A request that fails
+// is not said here: the agent's reply says why the app refused its question.
+function useKeptSession() {
+  const [session, setSession] = useState(null);
+  useEffect(() => {
+    let current = true;
+    let held = null;
+    const keep = () =>
+      fetch(`${APP}api/agent-chat/turn`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(held ? { session: held } : {}),
+      })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((kept) => {
+          if (!current || typeof kept?.session !== "string") return;
+          held = kept.session;
+          setSession(kept.session);
+        })
+        .catch(() => {});
+    const shown = () => {
+      if (document.visibilityState === "visible") keep();
+    };
+    keep();
+    const timer = setInterval(keep, RENEW_MS);
+    document.addEventListener("visibilitychange", shown);
+    return () => {
+      current = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", shown);
+    };
+  }, []);
+  return session;
+}
+
+// The session in the agent's state, which every run sends: put back
+// whenever the state changes, since CopilotKit empties it when the chat
+// opens another conversation.
+function Session() {
+  const { config, threadId } = useChat();
+  const { agent } = useAgent({ agentId: config.agentId, updates: [] });
+  const session = useKeptSession();
+  useEffect(() => {
+    if (!session) return undefined;
+    const put = () => {
+      if (agent.state?.[SESSION_STATE] !== session) {
+        agent.setState({ ...agent.state, [SESSION_STATE]: session });
+      }
+    };
+    put();
+    const { unsubscribe } = agent.subscribe({ onStateChanged: put });
+    return unsubscribe;
+  }, [agent, session, threadId]);
+  return null;
 }
 
 // The questions the ontology suggested, the certified ones first, offered
@@ -98,9 +166,9 @@ function HandedOver() {
   useEffect(() => {
     const question = new URLSearchParams(location.search).get("ask")?.trim();
     if (!question || asked.current) return undefined;
-    // Once the chat has put the agent on this conversation.
+    // Once the chat has put the agent on this conversation, with the session.
     const waiting = setInterval(() => {
-      if (asked.current || agent.threadId !== threadId) return;
+      if (asked.current || agent.threadId !== threadId || !agent.state?.[SESSION_STATE]) return;
       asked.current = true;
       clearInterval(waiting);
       history.replaceState(null, "", location.pathname);
@@ -195,6 +263,7 @@ document.documentElement.classList.toggle("framed", window.parent !== window);
 
 mount(
   <HopsworksChat components={{ AssistantMessage: Reply }}>
+    <Session />
     <StartingQuestions />
     <HandedOver />
     <Steps />
