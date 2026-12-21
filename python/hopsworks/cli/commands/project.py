@@ -116,7 +116,53 @@ def project_info(ctx: click.Context) -> None:
         ["Feature store ID", str(_feature_store_id(project) or "?")],
         ["Mode", cfg.mode()],
     ]
+    rows.extend(_storage_quota_rows())
     output.print_table(["FIELD", "VALUE"], rows)
+
+
+def _amount(value: float) -> str:
+    return f"{round(value, 2):g}"
+
+
+def _storage_quota_rows() -> list[list[str]]:
+    """Rows for the project's storage: used and quota of each HopsFS directory and of the online store.
+
+    A value Hopsworks did not return is shown as unavailable, never as a value.
+    """
+    from hopsworks_common.core import rest  # noqa: PLC0415
+
+    try:
+        quotas = rest._send_request("GET", rest._project_path("quotas"))
+    except Exception:  # noqa: BLE001 - the rest of the info still prints
+        return [["Storage quota", "unavailable"]]
+    rows = []
+    for label, prefix in (
+        ("Project files", "hdfs"),
+        ("Feature store files", "featurestore"),
+    ):
+        quota, used = quotas.get(f"{prefix}Quota"), quotas.get(f"{prefix}Usage")
+        if quota is None:
+            rows.append([label, "unavailable"])
+        elif quota < 0:
+            # Hopsworks sends -1 for a directory with no quota.
+            rows.append([label, f"{_amount(used or 0)} GiB used, no quota"])
+        else:
+            rows.append([label, f"{_amount(used or 0)} of {_amount(quota)} GiB used"])
+    ron_db = quotas.get("ronDb")
+    if ron_db:
+        # RonDB reads a size of 0 as no quota on that resource.
+        for label, used_key, size_key, unit in (
+            ("Online store memory", "inMemoryUsageMB", "inMemorySizeMB", "MiB"),
+            ("Online store disk", "diskSpaceUsageGB", "diskSpaceSizeGB", "GiB"),
+        ):
+            used, size = ron_db.get(used_key) or 0, ron_db.get(size_key) or 0
+            text = (
+                f"{_amount(used)} of {_amount(size)} {unit} used"
+                if size > 0
+                else f"{_amount(used)} {unit} used, no quota"
+            )
+            rows.append([label, text])
+    return rows
 
 
 @project_group.command("costs")

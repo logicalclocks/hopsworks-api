@@ -46,6 +46,8 @@ list`, `hops search <term>`, `hops fg info <name>`, `hops fg features <name>`,
 offer the next step with `AskUserQuestion` (look deeper, a dashboard over it, an app over it, an ML
 system over it).
 
+A question on the project's storage quota: `hops project info`. Give the values its rows print; a row that reads `unavailable` means the quota is unknown, so say so and never estimate it from `df` or `du`.
+
 ## Status
 
 With a system listed above, run `python <slug>/status.py` and print its output verbatim. Without
