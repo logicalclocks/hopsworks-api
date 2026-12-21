@@ -7277,7 +7277,7 @@ class TestSpark:
             )
         )
         statistics_engine._save_transformation_fn_statistics.side_effect = (
-            lambda values, *_: mocker.Mock(feature_descriptive_statistics=values)
+            lambda values, *_, **__: mocker.Mock(feature_descriptive_statistics=values)
         )
 
         result = TransformationFunctionEngine._fit_transform_train(
