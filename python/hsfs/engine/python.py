@@ -1677,6 +1677,7 @@ class Engine:
             training_dataset_version=self._statistics_version(
                 training_dataset_obj, training_dataset_version
             ),
+            is_read=training_dataset_version is not None,
         )
 
     @staticmethod
@@ -1827,6 +1828,7 @@ class Engine:
             training_dataset_version=self._statistics_version(
                 training_dataset_obj, training_dataset_version
             ),
+            is_read=training_dataset_version is not None,
         )
 
     def _random_split(
