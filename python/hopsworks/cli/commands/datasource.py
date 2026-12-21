@@ -285,10 +285,14 @@ def _read_secret(
     # An empty value (``--password ""`` or an empty env var) is missing, not a secret.
     if not value and required:
         if _interactive():
-            value = click.prompt(flag.lstrip("-").replace("-", " "), hide_input=True)
+            value = _prompt_secret(flag)
         else:
             raise click.MissingParameter(ctx=ctx, param=param)
     return value
+
+
+def _prompt_secret(flag: str) -> str:
+    return click.prompt(flag.lstrip("-").replace("-", " "), hide_input=True)
 
 
 def _account_secret(ctx: click.Context, param: click.Parameter, name: str) -> str:
@@ -604,6 +608,10 @@ class _Spec:
     summary: str
     opts: tuple[_Opt, ...]
     check: Callable[[dict[str, Any]], str | None] | None = None
+    # The secret options that the other options make required, such as the secret
+    # of the chosen auth method: prompted for when missing on a terminal, before
+    # ``check``, which refuses them as missing otherwise.
+    secrets: Callable[[dict[str, Any]], tuple[str, ...]] | None = None
     epilog: str = ""
     # Completes the body from the options once they are checked, e.g. by
     # uploading a file or deriving a field; returns how to undo what it did
@@ -960,6 +968,12 @@ def _check_confluence(v: dict[str, Any]) -> str | None:
     return _needs(v, "--deployment DATA_CENTER", "--token") or _refuses(
         v, "--deployment DATA_CENTER", "--username"
     )
+
+
+def _confluence_secrets(v: dict[str, Any]) -> tuple[str, ...]:
+    if v.get("auth_method") == "SERVICE_ACCOUNT_OAUTH":
+        return ("--client-secret",)
+    return ("--token",)
 
 
 def _check_bigquery(v: dict[str, Any]) -> str | None:
@@ -2022,6 +2036,7 @@ _SPECS: dict[str, _Spec] = {
             ),
         ),
         check=_check_confluence,
+        secrets=_confluence_secrets,
     ),
     "bigquery": _Spec(
         "featurestoreBigqueryConnectorDTO",
@@ -2254,6 +2269,10 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
         test: bool = False,
         **values: Any,
     ) -> None:
+        if spec.secrets and _interactive():
+            for flag in spec.secrets(values):
+                if not _given(values, flag):
+                    values[_dest(flag)] = _prompt_secret(flag)
         problem = spec.check(values) if spec.check else None
         if problem:
             # A refused credential that arrived from the environment is invisible

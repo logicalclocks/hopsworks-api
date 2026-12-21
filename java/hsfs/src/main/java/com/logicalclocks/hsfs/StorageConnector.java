@@ -388,9 +388,13 @@ public abstract class StorageConnector {
       } else if (!Strings.isNullOrEmpty(clientId)) {
         options.put(Constants.SNOWFLAKE_AUTH, "oauth");
         options.put(Constants.SNOWFLAKE_TOKEN, storageConnectorApi.getSnowflakeBearer(getFeaturestoreId(), getName()));
-      } else {
+      } else if (!Strings.isNullOrEmpty(token)) {
         options.put(Constants.SNOWFLAKE_AUTH, "oauth");
         options.put(Constants.SNOWFLAKE_TOKEN, token);
+      } else {
+        // No credential of its own: the authentication its stored options carry, if any, stays.
+        options.putIfAbsent(Constants.SNOWFLAKE_AUTH, "oauth");
+        options.putIfAbsent(Constants.SNOWFLAKE_TOKEN, token);
       }
       return options;
     }

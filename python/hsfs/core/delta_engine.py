@@ -1464,6 +1464,19 @@ class DeltaEngine:
             ]
         )
 
+    def _replace_offline_only(self, write_options: dict[str, Any]) -> bool:
+        """`write_options["replace_offline_only"]`, `False` when absent.
+
+        Only a bool is taken, so that a forwarded setting such as the string `"false"` cannot lift the refusal of a replace on an online-enabled feature group.
+        """
+        offline_only = write_options.get(self.REPLACE_OFFLINE_ONLY, False)
+        if not isinstance(offline_only, bool):
+            raise FeatureStoreException(
+                "write_options['replace_offline_only'] must be True or False, "
+                f"got {offline_only!r}."
+            )
+        return offline_only
+
     def _replace_predicate(
         self, replace: Any, offline_only: bool = False
     ) -> str | None:
@@ -1550,7 +1563,7 @@ class DeltaEngine:
         replace = (write_options or {}).get(self.REPLACE)
         replace_predicate = (
             self._replace_predicate(
-                replace, bool((write_options or {}).get(self.REPLACE_OFFLINE_ONLY))
+                replace, self._replace_offline_only(write_options or {})
             )
             if replace
             else None

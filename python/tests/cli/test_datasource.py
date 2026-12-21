@@ -1705,6 +1705,79 @@ def test_confluence_service_account_options(argv, message):
     assert message in _refused(["confluence", "n", "--url", url, *argv])
 
 
+@pytest.mark.parametrize(
+    ("argv", "secret"),
+    [
+        (["--deployment", "CLOUD", "--username", "me@example.com"], "token"),
+        (["--deployment", "DATA_CENTER"], "token"),
+        (
+            [
+                "--deployment",
+                "CLOUD",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "cid",
+            ],
+            "clientSecret",
+        ),
+    ],
+    ids=["cloud_api_token", "data_center", "service_account"],
+)
+def test_confluence_prompts_on_a_terminal_for_the_secret_of_its_auth_method(
+    monkeypatch, argv, secret
+):
+    monkeypatch.setattr(ds, "_interactive", lambda: True)
+    url = (
+        "https://wiki.example.com"
+        if "DATA_CENTER" in argv
+        else "https://example.atlassian.net"
+    )
+    with mock.patch.object(ds, "_create_connector") as create:
+        result = CliRunner().invoke(
+            cli,
+            ["datasource", "create", "confluence", "n", "--url", url, *argv],
+            input="typed\n",
+        )
+
+    assert result.exit_code == 0, result.output
+    body = create.call_args.args[1]
+    assert body[secret] == "typed"
+    # one prompt, for the chosen method's secret only
+    assert ({"token", "clientSecret"} - {secret}).isdisjoint(body)
+    assert "typed" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--deployment", "CLOUD", "--username", "me@example.com"],
+            "--deployment CLOUD needs --token",
+        ),
+        (
+            [
+                "--deployment",
+                "CLOUD",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "cid",
+            ],
+            "--auth-method SERVICE_ACCOUNT_OAUTH needs --client-secret",
+        ),
+    ],
+)
+def test_confluence_without_a_terminal_refuses_a_missing_secret(
+    monkeypatch, argv, message
+):
+    monkeypatch.setattr(ds, "_interactive", lambda: False)
+
+    assert message in _refused(
+        ["confluence", "n", "--url", "https://example.atlassian.net", *argv]
+    )
+
+
 def test_snowflake_client_credentials_send_the_token_url_and_secret():
     body = _create(
         [

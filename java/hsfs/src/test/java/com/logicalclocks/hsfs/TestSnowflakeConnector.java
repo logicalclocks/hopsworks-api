@@ -66,4 +66,33 @@ class TestSnowflakeConnector {
     assertEquals("minted", options.get(Constants.SNOWFLAKE_TOKEN));
     assertEquals("me", options.get("keep"));
   }
+
+  @Test
+  void testStoredAuthenticationOptionsStayWithoutACredentialOfTheConnector() throws Exception {
+    SnowflakeConnector connector = new SnowflakeConnector();
+    connector.setName("sf");
+    connector.setFeaturestoreId(67);
+    connector.setSfOptions(java.util.List.of(
+        new com.logicalclocks.hsfs.metadata.Option(Constants.SNOWFLAKE_AUTH, "externalbrowser"),
+        new com.logicalclocks.hsfs.metadata.Option(Constants.SNOWFLAKE_TOKEN, "stored")));
+    connector.storageConnectorApi = Mockito.mock(StorageConnectorApi.class);
+
+    Map<String, String> options = connector.sparkOptions(null);
+
+    assertEquals("externalbrowser", options.get(Constants.SNOWFLAKE_AUTH));
+    assertEquals("stored", options.get(Constants.SNOWFLAKE_TOKEN));
+  }
+
+  @Test
+  void testTheConnectorTokenIsSentWithTheOauthAuthenticator() throws Exception {
+    SnowflakeConnector connector = new SnowflakeConnector();
+    connector.setToken("legacy");
+    connector.setSfOptions(java.util.List.of(
+        new com.logicalclocks.hsfs.metadata.Option(Constants.SNOWFLAKE_TOKEN, "stale")));
+
+    Map<String, String> options = connector.sparkOptions(null);
+
+    assertEquals("oauth", options.get(Constants.SNOWFLAKE_AUTH));
+    assertEquals("legacy", options.get(Constants.SNOWFLAKE_TOKEN));
+  }
 }

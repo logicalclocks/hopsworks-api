@@ -137,7 +137,7 @@ Its tables are `issues`, `issue_comments`, `issue_changelogs`, `worklogs`, `issu
 `--jql` selects the issues, and with them their comments and changelogs, such as `project = KAN`; it must not contain `ORDER BY`, and left out every issue the account can see is selected.
 It is at most 2,000 characters, and each run writes it to the job's log.
 `--period` picks the issues and worklogs by when they were last updated: `LAST_30_DAYS`, `LAST_90_DAYS`, `LAST_180_DAYS`, `LAST_1_YEAR` (the default), `PREVIOUS_YEAR`, `THIS_AND_PREVIOUS_YEAR`, `LAST_2_YEARS`, `LAST_5_YEARS` or `LAST_10_YEARS`; worklogs are loaded for the whole site, whatever the JQL selects, and the other five tables are loaded whole.
-An issue has typed columns for Jira's single-valued system fields, JSON text for objects and lists such as `status`, `assignee` and `labels`, every custom field in one JSON column `custom_fields` keyed by field id (`customfield_10016`; the `issue_fields` table names them), and any other system field in `other_fields`.
+An issue has typed columns for Jira's single-valued system fields, JSON text for objects and lists such as `status`, `assignee` and `labels`, every custom field in one JSON column `custom_fields` keyed by field id (`customfield_10016`; the `issue_fields` table names them), and any other system field in `other_fields`, except `attachment`, `issuelinks`, `votes` and `watches`, which the import leaves out.
 
 Zendesk, ServiceNow, Stripe, Slack, Notion and Jira load in full, like the other CRM sources: each run reads every selected resource from the start.
 

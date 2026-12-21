@@ -977,7 +977,12 @@ class FeatureStore:
                 A SQL data source names either a table or a SQL query to ingest, not both.
                 With `online_enabled=True` the job writes every row to the online and the offline store; to write the online store only, pass a `sink_job_conf` with `storage="ONLINE"`.
                 Online rows are removed once they are `ttl` older than their `event_time`.
-                A full load replaces the offline table and upserts the online rows by primary key, so a row the source no longer has stays online until `ttl` removes it.
+                An incremental load upserts the online rows by primary key, so a row the source no longer has stays online until `ttl` removes it.
+                A full load into the online and the offline store replaces the offline table and empties the online table before its first write.
+                A full load into the online store alone empties the online table before its first write and leaves the offline table empty.
+                Either way a row the source no longer has is gone from the online table after the next successful full load, also without a `ttl`, and a full load of a source that returns no rows leaves the online table empty.
+                A full load that fails after its first write leaves the rows written before it failed, until a full load succeeds.
+                Since it deletes online rows, a full load that writes online storage runs only for a Data owner of the project: Hopsworks refuses to start it for any other member.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
                 Accepts either a job configuration object or a dictionary.
@@ -1273,7 +1278,12 @@ class FeatureStore:
                 A SQL data source names either a table or a SQL query to ingest, not both.
                 With `online_enabled=True` the job writes every row to the online and the offline store; to write the online store only, pass a `sink_job_conf` with `storage="ONLINE"`.
                 Online rows are removed once they are `ttl` older than their `event_time`.
-                A full load replaces the offline table and upserts the online rows by primary key, so a row the source no longer has stays online until `ttl` removes it.
+                An incremental load upserts the online rows by primary key, so a row the source no longer has stays online until `ttl` removes it.
+                A full load into the online and the offline store replaces the offline table and empties the online table before its first write.
+                A full load into the online store alone empties the online table before its first write and leaves the offline table empty.
+                Either way a row the source no longer has is gone from the online table after the next successful full load, also without a `ttl`, and a full load of a source that returns no rows leaves the online table empty.
+                A full load that fails after its first write leaves the rows written before it failed, until a full load succeeds.
+                Since it deletes online rows, a full load that writes online storage runs only for a Data owner of the project: Hopsworks refuses to start it for any other member.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
                 Its [`storage`][hopsworks_common.core.sink_job_configuration.SinkJobConfiguration.storage] chooses the store the job writes to.

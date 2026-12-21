@@ -810,7 +810,10 @@ class TestSnowflakeConnector:
 
         assert spark_options["dbtable"] == "test"
 
-    def test_client_credentials_fetch_a_fresh_token_for_every_read(self, mocker):
+    @pytest.mark.parametrize("schema", ["PUBLIC", None], ids=["schema", "no_schema"])
+    def test_client_credentials_fetch_a_fresh_token_for_every_read(
+        self, mocker, schema
+    ):
         bearer = mocker.patch(
             "hsfs.core.storage_connector_api.StorageConnectorApi._get_snowflake_bearer",
             side_effect=[
@@ -824,8 +827,8 @@ class TestSnowflakeConnector:
             featurestore_id=67,
             url="https://acme.snowflakecomputing.com",
             user="svc",
-            database="db",
-            schema="public",
+            database="SALES",
+            schema=schema,
             role="ANALYST",
             token_url="https://login.example.com/token",
             client_id="client",
@@ -839,6 +842,9 @@ class TestSnowflakeConnector:
         assert spark_options["sfToken"] == "minted-1"
         assert connector_options["authenticator"] == "oauth"
         assert connector_options["token"] == "minted-2"
+        # snowflake.connector.connect takes them as separate keyword arguments
+        assert connector_options["database"] == "SALES"
+        assert connector_options.get("schema") == schema
         bearer.assert_called_with(67, "sf")
         assert sc.token is None
         assert sc.options == {"keep": "me"}
