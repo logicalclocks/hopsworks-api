@@ -117,6 +117,9 @@ class Query:
         # Set by the backend on a training dataset's query: the TTL in seconds of
         # the history behind collect() or aggregate(). Sent back unchanged.
         self._history_ttl: int | None = None
+        # Epoch milliseconds from which a collect() or aggregate() root returns rows.
+        # A filter would also remove the earlier events from the history of those rows.
+        self._history_start: int | None = None
         # Lookback configuration for the feature view's joins; set only on the
         # root Query and emitted as the top-level `lookback` field on the wire.
         self._lookback: Lookback | None = None
@@ -624,13 +627,22 @@ class Query:
         event_time_feature = self._left_feature_group.get_feature(
             self._left_feature_group.event_time
         )
+        original_start = self._history_start
+        if not online and (self._collect is not None or self._aggregate):
+            start = util._convert_event_time_to_timestamp(start_time)
+            if start is not None:
+                self._history_start = start
+                start_time = None
         time_filter = util._build_time_filter(event_time_feature, start_time, end_time)
-        filtered_query = self.filter(time_filter)
-        return filtered_query.read(
-            online=online,
-            dataframe_type=dataframe_type,
-            read_options=read_options,
-        )
+        try:
+            query = self if time_filter is None else self.filter(time_filter)
+            return query.read(
+                online=online,
+                dataframe_type=dataframe_type,
+                read_options=read_options,
+            )
+        finally:
+            self._history_start = original_start
 
     @public
     def show(self, n: int, online: bool = False) -> list[list[Any]]:
@@ -1184,6 +1196,8 @@ class Query:
             )
         if self._history_ttl is not None:
             payload["historyTtl"] = self._history_ttl
+        if self._history_start is not None:
+            payload["historyStart"] = self._history_start
         if self._lookback is not None:
             payload["lookback"] = self._lookback.to_dict()
         if self._inference_spine is not None:
@@ -1238,6 +1252,7 @@ class Query:
             "left_feature_group_end_commit_id", None
         )
         q._history_ttl = json_decamelized.get("history_ttl", None)
+        q._history_start = json_decamelized.get("history_start", None)
         # Restore Lookback from the wire payload so cross-process consumers
         # that reconstruct a Query from JSON keep the lookback. Local-process
         # callers attach `_lookback` themselves after this method returns.

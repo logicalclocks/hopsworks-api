@@ -152,9 +152,12 @@ def _spark_session(tmp_path, app_name):
     )
 
 
-def _spark_run_golden(spark, resource, source_rows, spine_rows):
+def _spark_run_golden(spark, resource, source_rows, spine_rows, literals=None):
     with open(f"{RESOURCES}/{resource}") as f:
         sql = f.read().strip()
+    for literal, value in (literals or {}).items():
+        assert literal in sql
+        sql = sql.replace(literal, value)
     spark.sql("CREATE DATABASE IF NOT EXISTS fs1")
     spark.createDataFrame(source_rows, "pk long, sec double, amount double").selectExpr(
         "pk", "timestamp_seconds(sec) AS ts", "amount"
@@ -167,11 +170,14 @@ def _spark_run_golden(spark, resource, source_rows, spine_rows):
     return spark.sql(sql).collect()
 
 
-def _duckdb_run_golden(resource, source_rows, spine_rows):
+def _duckdb_run_golden(resource, source_rows, spine_rows, literals=None):
     duckdb = pytest.importorskip("duckdb")
 
     with open(f"{RESOURCES}/{resource}") as f:
         sql = f.read().strip()
+    for literal, value in (literals or {}).items():
+        assert literal in sql
+        sql = sql.replace(literal, value)
     con = duckdb.connect()
     con.execute("CREATE SCHEMA fs1")
     con.execute("CREATE TABLE fs1.fg1_1 (pk BIGINT, ts TIMESTAMP, amount DOUBLE)")

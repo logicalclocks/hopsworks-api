@@ -21,6 +21,10 @@ backend test TestConstructorControllerCollect (hopsworks-ee,
 src/test/resources/x2/) generates for a TTL of one hour and a collect of two
 events. They run unchanged here, on fixtures from 1970, so a bound relative to
 the current time would leave every history empty.
+
+The pit_start_*.sql statements, from the same test, put the start time of the
+training data on a collect or aggregate root: it selects the returned rows and
+leaves the earlier events in their history.
 """
 
 from __future__ import annotations
@@ -120,7 +124,11 @@ def _normalized_aggregate(rows):
 def spark(tmp_path_factory):
     pytest.importorskip("pyspark")
     session = _spark_session(tmp_path_factory.mktemp("warehouse"), "pit-history-ttl")
+    # the generated literals are in UTC, and an earlier test can have left any time zone
+    timezone = session.conf.get("spark.sql.session.timeZone")
+    session.conf.set("spark.sql.session.timeZone", "UTC")
     yield session
+    session.conf.set("spark.sql.session.timeZone", timezone)
     session.stop()
 
 
@@ -153,3 +161,64 @@ class TestAggregateWithoutWindow:
     def test_spark(self, spark):
         rows = _spark_run_golden(spark, "pit_ttl_aggregate_spark.sql", SOURCE, SPINE)
         assert _normalized_aggregate(rows) == _expected_aggregate()
+
+
+START = 2000.0
+# DuckDB's fixtures hold naive local timestamps; the generated literal is in UTC
+START_LITERAL = {
+    "1970-01-01 00:33:20": datetime.fromtimestamp(START).strftime("%Y-%m-%d %H:%M:%S")
+}
+
+
+class TestStartTimeOnTheRoot:
+    def _assert_collect(self, rows):
+        got = sorted((r[0], _seconds(r[1]), _collected(r[2])) for r in rows)
+        expected = []
+        for entity, at, _ in SOURCE:
+            if at >= START:
+                history = [(s, v) for e, s, v in SOURCE if e == entity and s <= at]
+                expected.append((entity, at, sorted(history, reverse=True)[:COLLECT_N]))
+        assert got == sorted(expected)
+        assert got[0] == (1, 2000.0, [(2000.0, 2.0), (1000.0, 1.0)])
+
+    def _assert_aggregate(self, rows):
+        got = sorted((r[0], r[1]) for r in rows)
+        # both ends of the one-hour window are inclusive
+        expected = []
+        for entity, at, _ in SOURCE:
+            if at >= START:
+                window = [
+                    v for e, s, v in SOURCE if e == entity and at - 3600 <= s <= at
+                ]
+                expected.append((sum(window), len(window)))
+        assert got == sorted(expected)
+        assert (3.0, 2) in got
+
+    def test_collect_duckdb(self):
+        self._assert_collect(
+            _duckdb_run_golden(
+                "pit_start_collect_root_duckdb.sql", SOURCE, SPINE, START_LITERAL
+            )
+        )
+
+    def test_collect_spark(self, spark):
+        self._assert_collect(
+            _spark_run_golden(spark, "pit_start_collect_root_spark.sql", SOURCE, SPINE)
+        )
+
+    def test_aggregate_duckdb(self):
+        self._assert_aggregate(
+            _duckdb_run_golden(
+                "pit_start_aggregate_root_duckdb.sql", SOURCE, SPINE, START_LITERAL
+            )
+        )
+
+    def test_aggregate_spark(self, spark):
+        self._assert_aggregate(
+            _spark_run_golden(
+                spark,
+                "pit_start_aggregate_root_spark.sql",
+                SOURCE,
+                SPINE,
+            )
+        )

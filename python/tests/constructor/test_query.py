@@ -1043,6 +1043,35 @@ class TestQuery:
         assert restored["joins"][0]["query"]["historyTtl"] == 3600
         assert "historyTtl" not in restored
 
+    @pytest.mark.parametrize("online", [False, True])
+    def test_start_time_of_a_history_root(self, mocker, online):
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        q = query.Query.from_response_json(
+            json.loads(TestQuery.fg2.select_all().collect(3, order_by="id").json())
+        )
+        q._left_feature_group._event_time = "id"
+        sent = []
+        original = query.Query.read
+
+        def read(self, *args, **kwargs):
+            if kwargs.get("start_time") or kwargs.get("end_time"):
+                return original(self, *args, **kwargs)
+            return sent.append(json.loads(self.json()))
+
+        mocker.patch.object(query.Query, "read", read)
+        q.read(online=online, start_time=2000, end_time=3000)
+
+        conditions = json.dumps(sent[0]["filter"])
+        assert ("GREATER_THAN_OR_EQUAL" in conditions) == online
+        assert "LESS_THAN" in conditions
+        assert ("historyStart" in sent[0]) == (not online)
+        assert "historyStart" not in json.loads(q.json())
+
+        restored = query.Query.from_response_json(sent[0])
+        assert json.loads(restored.json()).get("historyStart") == sent[0].get(
+            "historyStart"
+        )
+
 
 class TestQueryReadLimit:
     def _read(
