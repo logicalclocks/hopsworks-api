@@ -21,11 +21,17 @@ from hsml.deployment_tracing_config import DeploymentTracingConfig
 
 
 class TestDeploymentTracingConfig:
-    def test_defaults_to_online(self):
+    def test_the_store_is_left_to_hopsworks_unless_chosen(self):
+        # an agent's traces go online and offline, a model's online: Hopsworks knows which it is
         config = DeploymentTracingConfig()
 
         assert config.enabled is None
-        assert config.otel_tracing_storage == DeploymentTracingConfig.STORAGE_ONLINE
+        assert config.otel_tracing_storage is None
+        assert config.to_dict() == {}
+
+    def test_a_chosen_store_is_sent(self):
+        config = DeploymentTracingConfig(otel_tracing_storage="online")
+
         assert config.to_dict() == {"otelTracingStorage": "online"}
 
     def test_round_trip(self):

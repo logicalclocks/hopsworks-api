@@ -1872,8 +1872,9 @@ def test_a_factory_can_require_platform_intelligence():
 
 
 NO_DEFAULT = (
-    "No LLM is configured for this project: ask a cluster admin to set the project "
-    "default model."
+    "No LLM is configured for this project: ask a Data Owner of the project to set the "
+    "project default model in Project settings > LLM Gateway, or a cluster admin to set "
+    "the cluster default model."
 )
 
 
