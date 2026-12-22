@@ -183,8 +183,8 @@ class TestVectorServer:
 
         assert server.default_client == VectorServer.DEFAULT_REST_CLIENT
         assert server._init_rest_client is True
-        # brought along so a statement that fails the RonSQL EXPLAIN gate has a client
-        # to reclassify onto
+        # brought along so a read the REST client refuses has a client
+        # to fall back to
         assert server._init_sql_client is True
 
     def test_default_client_rest_respects_an_explicitly_declined_sql_client(self):

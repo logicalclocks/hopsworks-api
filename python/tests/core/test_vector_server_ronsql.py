@@ -14,7 +14,6 @@
 #   limitations under the License.
 #
 import decimal
-import json
 import threading
 import time
 from datetime import datetime
@@ -23,14 +22,6 @@ import pytest
 from hsfs.client.exceptions import FeatureStoreException
 from hsfs.constructor.serving_prepared_statement import ServingPreparedStatement
 from hsfs.core.vector_server import VectorServer
-
-
-@pytest.fixture(autouse=True)
-def _isolate_process_explain_cache():
-    """The process-wide EXPLAIN verdict cache (SQL-PERF-9) must not leak between tests."""
-    VectorServer._RONSQL_EXPLAIN_PROCESS_CACHE.clear()
-    yield
-    VectorServer._RONSQL_EXPLAIN_PROCESS_CACHE.clear()
 
 
 TEMPLATE = (
@@ -52,7 +43,6 @@ def make_statement(**overrides):
         "collect_feature_name": "transactions_collect",
         "collect_order_by": "event_time",
         "collect_ascending": False,
-        "collect_filter_applied": False,
     }
     kwargs.update(overrides)
     return ServingPreparedStatement(**kwargs)
@@ -94,13 +84,19 @@ class TestRonsqlLiteral:
     def test_string_quote_doubling(self):
         assert VectorServer._ronsql_literal("o'brien") == "'o''brien'"
 
-    def test_string_control_chars_rejected(self):
-        with pytest.raises(FeatureStoreException):
-            VectorServer._ronsql_literal("x\x01y")
-
-    def test_string_backslash_rejected(self):
-        with pytest.raises(FeatureStoreException):
-            VectorServer._ronsql_literal("a\\b")
+    @pytest.mark.parametrize(
+        ("value", "literal"),
+        [
+            ("DOMAIN\\user", r"'DOMAIN\\user'"),
+            # an escaped backslash cannot take the quote after it out of the literal
+            ("\\' OR 1=1 -- ", r"'\\'' OR 1=1 -- '"),
+            ("ends in \\", r"'ends in \\'"),
+            ("a\nb", "'a\nb'"),
+            ("a\0b", r"'a\0b'"),
+        ],
+    )
+    def test_string_escapes(self, value, literal):
+        assert VectorServer._ronsql_literal(value) == literal
 
     def test_datetime(self):
         assert (
@@ -141,16 +137,6 @@ class TestRonsqlLiteral:
 
         aware = datetime(2026, 6, 21, 12, 0, 0, tzinfo=tz(timedelta(hours=2)))
         assert VectorServer._ronsql_literal(aware) == "'2026-06-21 10:00:00'"
-
-    def test_scan_wire_value_conversions(self):
-        import decimal
-        from datetime import timedelta
-        from datetime import timezone as tz
-
-        assert VectorServer._scan_wire_value(decimal.Decimal("1.50")) == "1.50"
-        aware = datetime(2026, 6, 21, 12, 0, 0, tzinfo=tz(timedelta(hours=2)))
-        assert VectorServer._scan_wire_value(aware) == "2026-06-21 10:00:00"
-        assert VectorServer._scan_wire_value(7) == 7
 
 
 class TestCollectStructDecode:
@@ -373,11 +359,11 @@ class TestOverlaidRestReads:
         server, _ = self._server()
         release = threading.Event()
 
-        def slow_fetch(*_args):
+        def slow_fetch(*_args, **_kwargs):
             release.wait(5)
             return []
 
-        server._run_overlay_fetch = slow_fetch
+        server._execute_ronsql_statement = slow_fetch
         # no grouped statements: every entry goes through the per-entry wave
         server._ronsql_batch_statements = []
         started = time.monotonic()
@@ -433,7 +419,7 @@ class TestEntityKeysByJoin:
 
         assert server._ronsql_feature_type(right, "id") is None
 
-    def test_placeholders_follow_renamed_composite_keys(self):
+    def test_literals_follow_renamed_composite_keys(self):
         # right.stamp joins left.id and right.id joins left.stamp
         server = make_server()
         server._serving_keys = [_Key("stamp", "id", 1), _Key("id", "stamp", 1)]
@@ -452,10 +438,10 @@ class TestEntityKeysByJoin:
         )
 
         query = server._substitute_ronsql_template(
-            statement, server._ronsql_placeholder_entry(statement)
+            statement, {"id": 7, "stamp": datetime(2026, 1, 2)}
         )
 
-        assert "`stamp` = 0 AND `id` = '" in query
+        assert query.endswith("`stamp` = 7 AND `id` = '2026-01-02 00:00:00';")
 
     def test_a_statement_whose_key_is_absent_is_skipped(self):
         server = make_server()
@@ -673,183 +659,6 @@ class TestSortCollectRows:
         ]
 
 
-class TestRonsqlTemplateValidation:
-    """EXPLAIN classification, exercised on statements that still need a probe.
-
-    A collect whose filters are /scan-expressible skips the EXPLAIN entirely
-    (designed /scan routing, see the dedicated tests below), so these use a
-    filtered collect without structured filters: /scan cannot serve it, and the
-    EXPLAIN is its last chance at /ronsql.
-    """
-
-    def make_validating_server(self, monkeypatch, outcome):
-        from hsfs.core import online_store_rest_client_api
-
-        server = make_server()
-        server._features = [_Feature("user_id", "bigint")]
-        calls = []
-
-        def fake_execute(api_self, query, database, explain_mode="REMOVE"):
-            calls.append(
-                {
-                    "query": query,
-                    "database": database,
-                    "explain_mode": explain_mode,
-                }
-            )
-            if isinstance(outcome, Exception):
-                raise outcome
-            return outcome
-
-        monkeypatch.setattr(
-            online_store_rest_client_api.OnlineStoreRestClientApi,
-            "_execute_ronsql",
-            fake_execute,
-        )
-        return server, calls
-
-    @staticmethod
-    def probed_statement(**overrides):
-        return make_statement(collect_filter_applied=True, **overrides)
-
-    def test_valid_template_kept_and_planned_with_force(self, monkeypatch):
-        server, calls = self.make_validating_server(monkeypatch, [])
-        statements = server._validate_ronsql_templates([self.probed_statement()], [])
-        assert len(statements) == 1
-        assert len(calls) == 1
-        assert calls[0]["explain_mode"] == "FORCE"
-        assert calls[0]["database"] == "proj_featurestore"
-        assert "?" not in calls[0]["query"]
-        assert "`user_id` = 0 " in calls[0]["query"]
-
-    def test_scan_servable_collect_skips_explain(self, monkeypatch):
-        # an unfiltered (or structured-filter) collect routes straight to the /scan
-        # index read: this RonDB generation refuses row-returning CTEs, so the
-        # EXPLAIN round trip is dead weight — and the routing is designed, not a
-        # degradation, so there is no warning
-        import warnings as warnings_module
-
-        server, calls = self.make_validating_server(monkeypatch, [])
-        rejected = []
-        with warnings_module.catch_warnings():
-            warnings_module.simplefilter("error")
-            statements = server._validate_ronsql_templates([make_statement()], rejected)
-        assert statements == []
-        assert len(rejected) == 1
-        assert calls == []
-
-    def test_identical_probes_explained_once(self, monkeypatch):
-        # the verdict cache dedups identical (database, statement) probes across
-        # validations — e.g. the single and batch statement sets
-        server, calls = self.make_validating_server(monkeypatch, [])
-        first = server._validate_ronsql_templates([self.probed_statement()], [])
-        second = server._validate_ronsql_templates([self.probed_statement()], [])
-        assert len(first) == len(second) == 1
-        assert len(calls) == 1
-
-    def test_rejected_template_dropped_with_warning(self, monkeypatch):
-        # a definitive planner refusal (4xx) rejects the template
-        server, _ = self.make_validating_server(monkeypatch, _rest_error(400))
-        rejected = []
-        with pytest.warns(UserWarning, match="conformance check"):
-            statements = server._validate_ronsql_templates(
-                [self.probed_statement()], rejected
-            )
-        assert statements == []
-        assert len(rejected) == 1
-
-    def test_auth_error_raises_instead_of_rejecting(self, monkeypatch):
-        from hsfs.client.exceptions import RestAPIError
-
-        for status in (401, 403):
-            server, _ = self.make_validating_server(monkeypatch, _rest_error(status))
-            with pytest.raises(RestAPIError):
-                server._validate_ronsql_templates([self.probed_statement()], [])
-
-    def test_server_error_keeps_template_unvalidated(self, monkeypatch):
-        # a 5xx proves nothing about conformance: the template stays servable
-        server, _ = self.make_validating_server(monkeypatch, _rest_error(503))
-        rejected = []
-        statements = server._validate_ronsql_templates(
-            [self.probed_statement()], rejected
-        )
-        assert len(statements) == 1
-        assert rejected == []
-
-    def test_transient_verdicts_are_not_cached(self, monkeypatch):
-        # a transient failure proves nothing, so the next validation re-probes
-        server, calls = self.make_validating_server(monkeypatch, _rest_error(503))
-        server._validate_ronsql_templates([self.probed_statement()], [])
-        server._validate_ronsql_templates([self.probed_statement()], [])
-        assert len(calls) == 2
-
-    def test_statusless_rest_error_keeps_template(self, monkeypatch):
-        from hsfs.client.exceptions import RestAPIError
-
-        error = RestAPIError.__new__(RestAPIError)
-        server, _ = self.make_validating_server(monkeypatch, error)
-        statements = server._validate_ronsql_templates([self.probed_statement()], [])
-        assert len(statements) == 1
-
-    def test_transport_error_keeps_template(self, monkeypatch):
-        server, _ = self.make_validating_server(monkeypatch, ConnectionError("down"))
-        statements = server._validate_ronsql_templates([self.probed_statement()], [])
-        assert len(statements) == 1
-
-    def test_planner_refusal_wrapped_as_500_rejects_template(self, monkeypatch):
-        # the live RDRS wraps RonSQL planner refusals as 500s; the body signature
-        # makes them definitive conformance verdicts, unlike a plain 5xx
-        error = _rest_error(500)
-        error.response.text = (
-            "CTE 't' must contain at least one aggregate function.\n"
-            "Error handling: RPE\n"
-            "Caught exception: CTE without aggregate function.\n"
-        )
-        server, _ = self.make_validating_server(monkeypatch, error)
-        rejected = []
-        with pytest.warns(UserWarning, match="conformance check"):
-            statements = server._validate_ronsql_templates(
-                [self.probed_statement()], rejected
-            )
-        assert statements == []
-        assert len(rejected) == 1
-
-    def test_placeholder_values_follow_schema_types(self):
-        server = make_server()
-        server._features = [_Feature("user_id", "string")]
-        entry = server._ronsql_placeholder_entry(make_statement())
-        assert entry == {"user_id": "0"}
-
-    def test_explain_requests_text_output_and_skips_json_parsing(self, monkeypatch):
-        # the server refuses JSON output for EXPLAIN plans; sending JSON turned every
-        # valid template into a false planner refusal
-        from hsfs.client import online_store_rest_client
-        from hsfs.core import online_store_rest_client_api
-
-        sent = []
-
-        class _Client:
-            def _send_request(self, method, path_params, headers, data):
-                sent.append(json.loads(data))
-
-                class _Resp:
-                    status_code = 200
-
-                    @staticmethod
-                    def json():
-                        raise AssertionError("EXPLAIN plan body must not be parsed")
-
-                return _Resp()
-
-        monkeypatch.setattr(
-            online_store_rest_client, "_get_instance", lambda: _Client()
-        )
-        api = online_store_rest_client_api.OnlineStoreRestClientApi()
-        assert api._execute_ronsql("SELECT 1;", "db", explain_mode="FORCE") == []
-        assert sent[0]["outputFormat"] == "TEXT"
-        assert sent[0]["explainMode"] == "FORCE"
-
-
 class TestServingPreparedStatementWireParsing:
     def test_camelized_wire_payload_round_trips(self):
         # The REAL wire shape: humps decamelizes "collectN" to "collectn" (trailing
@@ -868,15 +677,6 @@ class TestServingPreparedStatementWireParsing:
                     "collectFeatureName": "transactions_collect",
                     "collectOrderBy": "event_time",
                     "collectAscending": True,
-                    "collectFilterApplied": True,
-                    "collectSourceFeatures": ["user_id", "event_time", "amount"],
-                    "collectFilters": [
-                        {
-                            "feature": "amount",
-                            "condition": "GREATER_THAN",
-                            "value": "0",
-                        }
-                    ],
                     "aggregateWindow": 3600,
                 }
             ],
@@ -890,11 +690,6 @@ class TestServingPreparedStatementWireParsing:
         assert statement.collect_feature_name == "transactions_collect"
         assert statement.collect_order_by == "event_time"
         assert statement.collect_ascending is True
-        assert statement.collect_filter_applied is True
-        assert statement.collect_source_features == ["user_id", "event_time", "amount"]
-        assert statement.collect_filters == [
-            {"feature": "amount", "condition": "GREATER_THAN", "value": "0"}
-        ]
         assert statement.aggregate_window == 3600
         assert statement.query_ronsql == TEMPLATE
 
@@ -925,213 +720,6 @@ class TestComplexDecoderSkipsSchemalessFeatures:
         server._features = [_StubComplexFeature()]
         server._skip_feature_decoding_fg_ids = set()
         assert server._build_complex_feature_decoders() == {}
-
-
-class _ScanFeatureGroup:
-    id = 1
-    name = "transactions"
-    version = 1
-
-
-class _ScanFeature:
-    feature_group = _ScanFeatureGroup()
-    name = "user_id"
-    type = "bigint"
-
-
-class TestScanFallback:
-    def make_scan_server(self, monkeypatch, rows):
-        from hsfs.core import online_store_rest_client_api
-
-        server = make_server()
-        server._features = [_ScanFeature()]
-        calls = []
-
-        def fake_scan(api_self, database, table, body):
-            calls.append({"database": database, "table": table, "body": body})
-            return rows
-
-        monkeypatch.setattr(
-            online_store_rest_client_api.OnlineStoreRestClientApi,
-            "_execute_scan",
-            fake_scan,
-        )
-        return server, calls
-
-    def test_scan_request_shape(self, monkeypatch):
-        server, calls = self.make_scan_server(monkeypatch, [])
-        server._scan_rows_rest_scan(make_statement(), {"user_id": 7})
-        assert calls[0]["database"] == "proj_featurestore"
-        assert calls[0]["table"] == "transactions_1"
-        body = calls[0]["body"]
-        assert body["limit"] == 100
-        index = body["index"]
-        assert index["name"] == "PRIMARY"
-        assert index["key_columns"] == ["user_id", "event_time"]
-        assert index["order"] == "desc"
-        assert index["ranges"] == [
-            {
-                "lower": {"values": [7], "inclusive": True},
-                "upper": {"values": [7], "inclusive": True},
-            }
-        ]
-        # no collect_source_features on the statement: scan all columns, as before
-        assert "readColumns" not in body
-
-    def test_scan_projects_only_source_columns(self, monkeypatch):
-        server, calls = self.make_scan_server(monkeypatch, [])
-        statement = make_statement(
-            collect_source_features=["user_id", "event_time", "amount", "category"]
-        )
-        server._scan_rows_rest_scan(statement, {"user_id": 7})
-        assert calls[0]["body"]["readColumns"] == [
-            {"column": "user_id"},
-            {"column": "event_time"},
-            {"column": "amount"},
-            {"column": "category"},
-        ]
-
-    def test_scan_projection_always_includes_key_columns(self, monkeypatch):
-        server, calls = self.make_scan_server(monkeypatch, [])
-        statement = make_statement(collect_source_features=["amount"])
-        server._scan_rows_rest_scan(statement, {"user_id": 7})
-        assert calls[0]["body"]["readColumns"] == [
-            {"column": "amount"},
-            {"column": "user_id"},
-            {"column": "event_time"},
-        ]
-
-    def test_rejected_unfiltered_collect_falls_back_to_scan(self, monkeypatch):
-        # the ordered index scan returns newest-first; the client trusts that
-        # order instead of re-sorting
-        rows = [
-            {"amount": 3.0, "event_time": "t3"},
-            {"amount": 1.0, "event_time": "t1"},
-        ]
-        server, calls = self.make_scan_server(monkeypatch, rows)
-        server._ronsql_statements = []
-        server._ronsql_rejected = [make_statement()]
-        result = server._scan_rows_ronsql({"user_id": 7})
-        assert len(calls) == 1
-        assert [r["event_time"] for r in result] == ["t3", "t1"]
-
-    def test_scan_limit_narrows_the_request(self, monkeypatch):
-        # scan_vectors(limit=k) pushes min(k, collect_n) into the scan body instead
-        # of reading collect_n rows and slicing client-side
-        server, calls = self.make_scan_server(monkeypatch, [])
-        server._ronsql_statements = []
-        server._ronsql_rejected = [make_statement()]
-        server._scan_rows_ronsql({"user_id": 7}, limit=5)
-        assert calls[0]["body"]["limit"] == 5
-
-    def test_scan_limit_never_widens_beyond_collect_n(self, monkeypatch):
-        server, calls = self.make_scan_server(monkeypatch, [])
-        server._scan_rows_rest_scan(make_statement(), {"user_id": 7}, limit=500)
-        assert calls[0]["body"]["limit"] == 100
-
-    def test_ascending_scan_rows_reverse_without_sorting(self):
-        # ascending output is a single reversal of the desc-ordered scan
-        rows = [
-            {"amount": 3.0, "event_time": "t3"},
-            {"amount": 1.0, "event_time": "t1"},
-        ]
-        ordered = VectorServer._order_scan_rows(
-            rows, make_statement(collect_ascending=True)
-        )
-        assert [r["event_time"] for r in ordered] == ["t1", "t3"]
-
-    def test_scan_rows_without_order_column_fall_back_to_sort(self):
-        # a backend predating collect_order_by: no order column, arrival order kept
-        rows = [{"amount": 1.0}, {"amount": 3.0}]
-        ordered = VectorServer._order_scan_rows(
-            rows, make_statement(collect_order_by=None)
-        )
-        assert ordered == rows
-
-    def test_filtered_collect_refuses_scan_fallback(self, monkeypatch):
-        server, calls = self.make_scan_server(monkeypatch, [])
-        server._ronsql_statements = []
-        server._ronsql_rejected = [make_statement(collect_filter_applied=True)]
-        with pytest.raises(FeatureStoreException, match="filters"):
-            server._scan_rows_ronsql({"user_id": 7})
-        assert calls == []
-
-    def test_multiple_collect_sources_refused(self, monkeypatch):
-        # a flat row list over several collect sources is ambiguous and a global
-        # limit would silently drop later sources
-        server, calls = self.make_scan_server(monkeypatch, [])
-        server._ronsql_statements = []
-        server._ronsql_rejected = [
-            make_statement(),
-            make_statement(feature_group_id=2, prepared_statement_index=1),
-        ]
-        with pytest.raises(FeatureStoreException, match="multiple"):
-            server._scan_rows_ronsql({"user_id": 7}, limit=5)
-        assert calls == []
-
-
-class TestRejectedStatementVectorOverlay:
-    """Vectors must never silently omit features after a RonSQL rejection.
-
-    Unfiltered collects fold via /scan; everything else fails loudly.
-    """
-
-    def make_rejected_server(self, monkeypatch, rows, rejected):
-        from hsfs.core import online_store_rest_client_api
-
-        server = make_server()
-        server._features = [_ScanFeature()]
-        server._ronsql_statements = []
-        server._ronsql_rejected = rejected
-        server._rest_client_engine = _StubRestEngine({1: ["user_id", "amount"]})
-        calls = []
-
-        def fake_scan(api_self, database, table, body):
-            calls.append({"database": database, "table": table, "body": body})
-            return rows
-
-        monkeypatch.setattr(
-            online_store_rest_client_api.OnlineStoreRestClientApi,
-            "_execute_scan",
-            fake_scan,
-        )
-        return server, calls
-
-    def test_rejected_unfiltered_collect_folds_via_scan(self, monkeypatch):
-        # the ordered index scan returns newest-first; the fold trusts that order
-        rows = [
-            {"user_id": 7, "amount": 3.0, "event_time": "t3"},
-            {"user_id": 7, "amount": 1.0, "event_time": "t1"},
-        ]
-        server, calls = self.make_rejected_server(monkeypatch, rows, [make_statement()])
-        vector = server._overlay_ronsql_collect({"tier": "gold"}, {"user_id": 7})
-        assert len(calls) == 1
-        # folded newest-first, entity keys excluded from the structs
-        assert vector["transactions_collect"] == [
-            {"amount": 3.0, "event_time": "t3"},
-            {"amount": 1.0, "event_time": "t1"},
-        ]
-        assert vector["tier"] == "gold"
-
-    def test_rejected_filtered_collect_raises(self, monkeypatch):
-        server, calls = self.make_rejected_server(
-            monkeypatch, [], [make_statement(collect_filter_applied=True)]
-        )
-        with pytest.raises(FeatureStoreException, match="filters"):
-            server._overlay_ronsql_collect({}, {"user_id": 7})
-        assert calls == []
-
-    def test_rejected_aggregate_raises(self, monkeypatch):
-        aggregate = make_statement(
-            collect_n=None,
-            collect_feature_name=None,
-            collect_order_by=None,
-            aggregate_window=3600,
-        )
-        server, calls = self.make_rejected_server(monkeypatch, [], [aggregate])
-        with pytest.raises(FeatureStoreException, match="aggregation"):
-            server._overlay_ronsql_collect({}, {"user_id": 7})
-        assert calls == []
 
 
 class TestCollectUnservableMetadataGuidance:
@@ -1167,7 +755,7 @@ class TestCollectUnservableMetadataGuidance:
         server._raise_if_collect_metadata_known_unservable()
 
     def test_verdict_is_remembered_and_fails_fast(self):
-        # a loop of vector calls on stock RonDB must not keep submitting overlay
+        # a loop of vector calls must not keep submitting overlay
         # work whose results are discarded when /feature_store fails first
         server = make_server()
         err = self._error_with_body(
@@ -1183,16 +771,15 @@ class TestCollectUnservableMetadataGuidance:
 
         futures = [concurrent.futures.Future() for _ in range(3)]
         VectorServer._cancel_ronsql_overlay(
-            [(("live", None, None), future) for future in futures]
+            [((None, None), future) for future in futures]
         )
         assert all(future.cancelled() for future in futures)
 
     def test_collect_views_defer_overlays_until_one_base_read_succeeds(self):
-        # the first point read is the capability probe on stock RonDB: overlay
+        # the first point read is the capability probe: overlay
         # work submitted before it would be wasted on the guidance path
         server = make_server()
-        server._ronsql_statements = []
-        server._ronsql_rejected = [make_statement()]
+        server._ronsql_statements = [make_statement()]
         assert server._defer_overlays_until_base_proven() is True
         server._collect_base_read_proven = True
         assert server._defer_overlays_until_base_proven() is False
@@ -1200,7 +787,6 @@ class TestCollectUnservableMetadataGuidance:
     def test_views_without_collect_never_defer_overlays(self):
         server = make_server()
         server._ronsql_statements = [make_snowflake_statement()]
-        server._ronsql_rejected = []
         assert server._defer_overlays_until_base_proven() is False
 
 
@@ -1227,7 +813,6 @@ def make_snowflake_statement(**overrides):
         "collect_n": None,
         "collect_feature_name": None,
         "collect_order_by": None,
-        "collect_filter_applied": None,
         "snowflake_template": True,
         "prefix": "r_",
         "query_ronsql": None,
@@ -1248,7 +833,6 @@ class TestSnowflakeOverlay:
         server._ronsql_statements = [
             make_snowflake_statement(snowflake_templates=list(rows_by_template.keys()))
         ]
-        server._ronsql_rejected = []
         server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: (
             rows_by_template[template]
         )
@@ -1292,19 +876,11 @@ class TestSnowflakeOverlay:
                 snowflake_templates=None, query_ronsql=SNOWFLAKE_TEMPLATE
             )
         ]
-        server._ronsql_rejected = []
         server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: [
             {"r_region_name": "emea"}
         ]
         vector = server._overlay_ronsql_collect({}, {"user_id": 1})
         assert vector["r_region_name"] == "emea"
-
-    def test_rejected_snowflake_statement_raises_guidance(self):
-        server = make_server()
-        server._ronsql_statements = []
-        server._ronsql_rejected = [make_snowflake_statement()]
-        with pytest.raises(FeatureStoreException, match="snowflake"):
-            server._overlay_ronsql_collect({}, {"user_id": 1})
 
     def test_batch_snowflake_rows_map_without_prefixing(self, monkeypatch):
         from hsfs.core import online_store_rest_client_api
@@ -1312,7 +888,6 @@ class TestSnowflakeOverlay:
         server = make_server()
         server._features = [_Feature("user_id", "bigint")]
         server._ronsql_statements = []
-        server._ronsql_rejected = []
         server._ronsql_batch_statements = [
             make_snowflake_statement(
                 snowflake_templates=[
@@ -1328,7 +903,7 @@ class TestSnowflakeOverlay:
             {"user_id": 2, "r_region_name": "apac"},
         ]
 
-        def fake_execute(api_self, query, database, explain_mode="REMOVE"):
+        def fake_execute(api_self, query, database):
             assert "IN (1, 2)" in query
             return rows
 
@@ -1352,12 +927,11 @@ class TestSnowflakeOverlay:
         server = make_server()
         server._features = [_Feature("user_id", "bigint")]
         server._ronsql_statements = []
-        server._ronsql_rejected = []
         server._ronsql_batch_statements = [make_batch_aggregate_statement()]
         monkeypatch.setattr(VectorServer, "_RONSQL_IN_CHUNK", 2)
         queries = []
 
-        def fake_execute(api_self, query, database, explain_mode="REMOVE"):
+        def fake_execute(api_self, query, database):
             queries.append(query)
             if "IN (1, 2)" in query:
                 return [
@@ -1391,11 +965,10 @@ class TestSnowflakeOverlay:
         server = make_server()
         server._features = [_Feature("user_id", "bigint")]
         server._ronsql_statements = []
-        server._ronsql_rejected = []
         server._ronsql_batch_statements = [make_batch_aggregate_statement()]
         queries = []
 
-        def fake_execute(api_self, query, database, explain_mode="REMOVE"):
+        def fake_execute(api_self, query, database):
             queries.append(query)
             return [{"user_id": 1, "amount_sum": 10.0}]
 
@@ -1490,7 +1063,6 @@ class TestBatchAggregateGrouping:
         server = make_server()
         server._features = [_Feature("user_id", "bigint")]
         server._ronsql_statements = []
-        server._ronsql_rejected = []
         server._ronsql_batch_statements = [
             batch_statement
             if batch_statement is not None
@@ -1498,7 +1070,7 @@ class TestBatchAggregateGrouping:
         ]
         calls = []
 
-        def fake_execute(api_self, query, database, explain_mode="REMOVE"):
+        def fake_execute(api_self, query, database):
             calls.append(query)
             if isinstance(rows, Exception):
                 raise rows
@@ -1673,13 +1245,6 @@ class TestBatchAggregateGrouping:
         server2._overlay_batch_aggregates(direct_results, entries)
         assert split_results == direct_results
 
-    def test_planner_refusal_falls_back_to_per_entry(self, monkeypatch):
-        error = _rest_error(500)
-        error.response.text = "Error handling: RPE\nCaught exception: nope\n"
-        server, _ = self.make_grouping_server(monkeypatch, error)
-        served = server._overlay_batch_aggregates([{}], [{"user_id": 1}])
-        assert served == {}
-
     def test_composite_key_statement_stays_per_entry(self, monkeypatch):
         statement = make_batch_aggregate_statement(
             prepared_statement_parameters=[
@@ -1693,7 +1258,7 @@ class TestBatchAggregateGrouping:
         assert calls == []
 
 
-class TestRejectedAggregatePrefix:
+class TestAggregatePrefix:
     def test_single_entity_aggregate_outputs_carry_prefix(self):
         statement = make_statement(
             collect_n=None,
@@ -1707,7 +1272,6 @@ class TestRejectedAggregatePrefix:
         )
         server = make_server()
         server._ronsql_statements = [statement]
-        server._ronsql_rejected = []
         server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: [
             {"amount_sum": 5.0}
         ]
@@ -1716,180 +1280,83 @@ class TestRejectedAggregatePrefix:
         assert "amount_sum" not in vector
 
 
-class TestScanFilterTree:
-    def test_single_condition_is_a_bare_cmp_node(self):
-        # the statement carries the column type (struct sources are not FV features)
-        statement = make_statement(
-            collect_filter_applied=True,
-            collect_filters=[
-                {
-                    "feature": "amount",
-                    "condition": "GREATER_THAN",
-                    "value": "0",
-                    "feature_type": "double",
-                }
-            ],
+class TestScanRowsRonsql:
+    ROWS = [
+        {"user_id": 7, "event_time": f"2026-01-0{day}", "amount": day}
+        for day in (3, 2, 1)
+    ]
+
+    @pytest.mark.parametrize(
+        ("ascending", "amounts"), [(False, [3, 2]), (True, [2, 3])]
+    )
+    def test_a_limit_keeps_the_most_recent_rows(self, ascending, amounts):
+        server = _overlay_server(
+            [make_statement(collect_ascending=ascending)], {0: self.ROWS}
         )
-        server = make_server()
-        server._features = []
-        tree = server._scan_filter_tree(statement)
-        assert tree == {"op": "CMP", "column": "amount", "cond": "GT", "value": 0.0}
+        rows = server._scan_rows_ronsql({"user_id": 7}, limit=2)
+        assert [row["amount"] for row in rows] == amounts
 
-    def test_untyped_condition_falls_back_to_fv_schema(self):
-        # older backends omit feature_type; the FV schema types what it can
-        statement = make_statement(
-            collect_filter_applied=True,
-            collect_filters=[
-                {"feature": "amount", "condition": "GREATER_THAN", "value": "0"}
+    def test_multiple_collect_sources_are_refused(self):
+        # a flat row list over several collect sources is ambiguous and a global
+        # limit would silently drop later sources
+        server = _overlay_server(
+            [
+                make_statement(),
+                make_statement(feature_group_id=2, prepared_statement_index=1),
             ],
+            {0: self.ROWS, 1: self.ROWS},
         )
+        with pytest.raises(FeatureStoreException, match="multiple"):
+            server._scan_rows_ronsql({"user_id": 7}, limit=5)
+
+    def test_a_view_without_a_collect_is_refused(self):
+        with pytest.raises(FeatureStoreException, match="no collect feature group"):
+            _overlay_server([], {})._scan_rows_ronsql({"user_id": 7})
+
+
+class TestStatementFetch:
+    def test_every_statement_with_a_template_is_served_without_a_probe(
+        self, monkeypatch
+    ):
+        from hsfs.core import feature_view_api, online_store_rest_client_api
+
         server = make_server()
-        server._features = [_Feature("amount", "double")]
-        tree = server._scan_filter_tree(statement)
-        assert tree["value"] == 0.0
-
-    def test_decimal_literal_stays_an_exact_string(self):
-        # a decimal filter must not lose precision through a binary float; it is
-        # validated and sent as a decimal string
-        value = VectorServer._scan_filter_value("1234567890.123456789", "decimal(19,9)")
-        assert value == "1234567890.123456789"
-
-    def test_invalid_decimal_literal_refused(self):
-        with pytest.raises(FeatureStoreException, match="decimal"):
-            VectorServer._scan_filter_value("not-a-number", "decimal(10,2)")
-
-    def test_multiple_conditions_fold_into_binary_and_tree(self):
-        statement = make_statement(
-            collect_filter_applied=True,
-            collect_filters=[
-                {
-                    "feature": "amount",
-                    "condition": "GREATER_THAN",
-                    "value": "0",
-                    "feature_type": "bigint",
-                },
-                {"feature": "category", "condition": "EQUALS", "value": "atm"},
-                {
-                    "feature": "amount",
-                    "condition": "LESS_THAN_OR_EQUAL",
-                    "value": "10",
-                    "feature_type": "bigint",
-                },
-            ],
+        server._feature_store_id = 1
+        server._feature_view_name = "fv"
+        server._feature_view_version = 1
+        collect = make_statement()
+        snowflake = make_snowflake_statement(prepared_statement_index=1)
+        regular = make_statement(
+            prepared_statement_index=2, collect_n=None, query_ronsql=None
         )
-        server = make_server()
-        server._features = []
-        tree = server._scan_filter_tree(statement)
-        assert tree["op"] == "AND"
-        assert tree["args"][1] == {
-            "op": "CMP",
-            "column": "amount",
-            "cond": "LE",
-            "value": 10,
-        }
-        inner = tree["args"][0]
-        assert inner["op"] == "AND"
-        assert inner["args"][0]["cond"] == "GT"
-        assert inner["args"][0]["value"] == 0
-        # untyped (non-numeric) columns keep the string literal
-        assert inner["args"][1]["value"] == "atm"
-
-    def test_scan_request_carries_the_filter_tree(self, monkeypatch):
-        from hsfs.core import online_store_rest_client_api
-
-        server = make_server()
-        server._features = [_ScanFeature()]
-        calls = []
-
-        def fake_scan(api_self, database, table, body):
-            calls.append(body)
-            return []
-
         monkeypatch.setattr(
-            online_store_rest_client_api.OnlineStoreRestClientApi,
-            "_execute_scan",
-            fake_scan,
+            feature_view_api.FeatureViewApi,
+            "_get_serving_prepared_statement",
+            lambda self, *args, **kwargs: [collect, snowflake, regular],
         )
-        statement = make_statement(
-            collect_filter_applied=True,
-            collect_filters=[
-                {"feature": "amount", "condition": "GREATER_THAN", "value": "0"}
-            ],
-        )
-        server._scan_rows_rest_scan(statement, {"user_id": 7})
-        assert calls[0]["filters"]["op"] == "CMP"
-
-    def test_filtered_collect_with_structured_filters_is_scan_servable(self):
-        with_filters = make_statement(
-            collect_filter_applied=True,
-            collect_filters=[
-                {"feature": "amount", "condition": "GREATER_THAN", "value": "0"}
-            ],
-        )
-        without = make_statement(collect_filter_applied=True)
-        assert VectorServer._scan_can_serve(with_filters) is True
-        assert VectorServer._scan_can_serve(without) is False
-        assert VectorServer._scan_can_serve(make_statement()) is True
-
-    def test_a_statement_without_an_order_column_is_not_scan_servable(self):
-        # The scan indexes on (entity..., order_col). A statement from a backend
-        # predating collect_order_by has none, and serving it anyway appended None
-        # to the scan's key_columns and sent a malformed request.
-        assert (
-            VectorServer._scan_can_serve(make_statement(collect_order_by=None)) is False
-        )
-
-
-class TestReadTimeReclassification:
-    def test_planner_refusal_at_read_time_reroutes_to_scan(self, monkeypatch):
-        from hsfs.core import online_store_rest_client_api
-
-        server = make_server()
-        server._features = [_ScanFeature()]
-        statement = make_statement()
-        server._ronsql_statements = [statement]
-        server._ronsql_rejected = []
-        scan_rows = [{"amount": 1.0, "event_time": "t1"}]
-        scan_calls = []
-
-        error = _rest_error(500)
-        error.response.text = "Error handling: RPE\nCaught exception: nope\n"
-
-        def fake_ronsql(api_self, query, database, explain_mode="REMOVE"):
-            raise error
-
-        def fake_scan(api_self, database, table, body):
-            scan_calls.append(body)
-            return scan_rows
-
+        sent = []
         monkeypatch.setattr(
             online_store_rest_client_api.OnlineStoreRestClientApi,
             "_execute_ronsql",
-            fake_ronsql,
+            lambda self, *args: sent.append(args),
         )
-        monkeypatch.setattr(
-            online_store_rest_client_api.OnlineStoreRestClientApi,
-            "_execute_scan",
-            fake_scan,
-        )
-        with pytest.warns(UserWarning, match="reclassified"):
-            vector = server._overlay_ronsql_collect({}, {"user_id": 7})
-        assert vector["transactions_collect"] == [{"amount": 1.0, "event_time": "t1"}]
-        assert server._ronsql_statements == []
-        assert server._ronsql_rejected == [statement]
-        assert len(scan_calls) == 1
 
-    def test_non_planner_read_error_propagates(self, monkeypatch):
+        assert server._get_ronsql_statements() == [collect, snowflake]
+        assert server._get_ronsql_batch_statements() == [snowflake]
+        assert sent == []
+
+
+class TestReadErrors:
+    def test_a_read_error_propagates(self, monkeypatch):
         from hsfs.client.exceptions import RestAPIError
         from hsfs.core import online_store_rest_client_api
 
         server = make_server()
         statement = make_statement()
         server._ronsql_statements = [statement]
-        server._ronsql_rejected = []
         error = _rest_error(503)
 
-        def fake_ronsql(api_self, query, database, explain_mode="REMOVE"):
+        def fake_ronsql(api_self, query, database):
             raise error
 
         monkeypatch.setattr(
@@ -2176,83 +1643,11 @@ class TestRonsqlProcessWideAdmission:
         assert server._RONSQL_INFLIGHT_SLOTS._value == before
 
 
-class TestProcessWideExplainCache:
-    """SQL-PERF-9: EXPLAIN verdicts are shared across VectorServer instances."""
-
-    def test_verdicts_shared_across_instances(self, monkeypatch):
-        validation = TestRonsqlTemplateValidation()
-        server1, calls1 = validation.make_validating_server(monkeypatch, [])
-        first = server1._validate_ronsql_templates([validation.probed_statement()], [])
-        assert len(first) == 1
-        assert len(calls1) == 1
-
-        server2, calls2 = validation.make_validating_server(monkeypatch, [])
-        second = server2._validate_ronsql_templates([validation.probed_statement()], [])
-        assert len(second) == 1
-        assert calls2 == []  # planned once per process, not per instance
-
-    def test_windowed_template_reuses_its_verdict(self, monkeypatch):
-        # PERF-2026-08-9: the trailing window bound is `now - window`. Substituting the
-        # real clock put a fresh microsecond in the cache key, so a windowed template
-        # was re-planned on every validation.
-        validation = TestRonsqlTemplateValidation()
-        windowed = validation.probed_statement(
-            query_ronsql=TEMPLATE + " AND `event_time` >= ?",
-            aggregate_window=3600,
-        )
-
-        server1, calls1 = validation.make_validating_server(monkeypatch, [])
-        assert len(server1._validate_ronsql_templates([windowed], [])) == 1
-        assert len(calls1) == 1
-
-        server2, calls2 = validation.make_validating_server(monkeypatch, [])
-        assert len(server2._validate_ronsql_templates([windowed], [])) == 1
-        assert calls2 == []
-
-    def test_rest_setup_keeps_verdicts_and_a_reset_drops_them(self, monkeypatch):
-        # PERF-2026-08-9: the cache was cleared by _setup_rest_client_and_engine on
-        # every call, so a second feature-view object discarded the first's proofs even
-        # though the endpoint had not changed. Only a real reset may clear it.
-        from hsfs.client import online_store_rest_client
-
-        validation = TestRonsqlTemplateValidation()
-        server, calls = validation.make_validating_server(monkeypatch, [])
-        assert len(
-            server._validate_ronsql_templates([validation.probed_statement()], [])
-        )
-        assert len(calls) == 1
-
-        monkeypatch.setattr(
-            online_store_rest_client,
-            "_init_or_reset_online_store_rest_client",
-            lambda **kwargs: None,
-        )
-
-        class _Entity:
-            name = "fv"
-            version = 1
-            features = []
-
-        setup_server = make_server()
-        setup_server._feature_store_name = "proj_featurestore"
-
-        setup_server._setup_rest_client_and_engine(_Entity())
-        assert VectorServer._RONSQL_EXPLAIN_PROCESS_CACHE, (
-            "an ordinary REST setup must not discard other feature views' proofs"
-        )
-
-        setup_server._setup_rest_client_and_engine(_Entity(), reset_rest_client=True)
-        assert not VectorServer._RONSQL_EXPLAIN_PROCESS_CACHE, (
-            "a real reset must drop verdicts describing the previous server"
-        )
-
-
 def _overlay_server(statements, rows, features=()):
     """A REST server whose RonSQL statements return `rows[statement index]`."""
     server = make_server()
     server._features = list(features)
     server._ronsql_statements = statements
-    server._ronsql_rejected = []
     server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: (
         rows[stmt.prepared_statement_index]
     )
@@ -2396,18 +1791,6 @@ class TestScanVectorsRows:
                 "amount": decimal.Decimal("1.5"),
             }
         ]
-
-
-class TestScanFilterValue:
-    def test_a_whole_number_in_any_spelling_is_an_integer(self):
-        assert VectorServer._scan_filter_value("100.0", "bigint") == 100
-        assert VectorServer._scan_filter_value("12345678901234567", "bigint") == (
-            12345678901234567
-        )
-
-    def test_a_fraction_is_left_to_the_sql_client(self):
-        with pytest.raises(FeatureStoreException, match="force_sql_client=True"):
-            VectorServer._scan_filter_value("100.5", "bigint")
 
 
 class TestNumpyOfCollectedFeatures:

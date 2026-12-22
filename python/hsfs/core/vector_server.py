@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import asyncio
-import collections
 import concurrent.futures
 import decimal
 import itertools
@@ -366,24 +365,19 @@ class VectorServer:
                 config_rest_client=config_rest_client,
                 reset_rest_client=reset_rest_client,
             )
-            # Eager RonSQL conformance check: surface configuration problems (auth
-            # failures and unservable snowflake subtrees raise, unservable templates
-            # warn) at init instead of on the first read. The batch shapes validate
-            # here too when relevant: their probes share the EXPLAIN verdict cache
-            # and run concurrently, so a batch read never pays a validation pause.
+            # Fetch the RonSQL statements now, so that a feature view the REST client
+            # cannot serve is refused at init instead of on the first read.
             # A transient fetch failure retries lazily on the first read.
             try:
-                if self._get_ronsql_statements() or getattr(
-                    self, "_ronsql_rejected", []
-                ):
+                if self._get_ronsql_statements():
                     self._get_ronsql_batch_statements()
             except exceptions.RestAPIError as err:
                 status = getattr(getattr(err, "response", None), "status_code", None)
                 if status in (401, 403):
                     raise
                 _logger.warning(
-                    "Could not validate RonSQL statements at init (%s); validation "
-                    "will retry on the first read.",
+                    "Could not fetch the RonSQL statements at init (%s); the first "
+                    "read will retry.",
                     err,
                 )
 
@@ -557,28 +551,16 @@ class VectorServer:
         # Prepared against the engine's view of the row, so it belongs to the engine that was just built.
         self.__rest_projections = {}
         self.__native_reads = {}
-        # server-dependent verdict state must not survive a client reset (review X13):
-        # EXPLAIN outcomes, rejected templates, and the collect-metadata refusal all
-        # describe the PREVIOUS server (a reset can point at an upgraded or different
-        # RonDB whose planner accepts what the old one refused, and vice versa)
+        # The statements are fetched again, and what a read proved about the previous
+        # server does not hold for the one a reset can point at.
         for stale in (
             "_ronsql_statements",
             "_ronsql_batch_statements",
-            "_ronsql_rejected",
-            "_ronsql_explain_cache",
             "_collect_metadata_unservable",
             "_collect_base_read_proven",
         ):
             if hasattr(self, stale):
                 delattr(self, stale)
-        # The process-wide verdict cache describes the previous server too, but only a
-        # real reset can repoint at a different one. Clearing it on every setup threw
-        # away the proofs of every other feature view in the process, so a second
-        # feature-view object re-planned templates the first had already proven
-        # (review PERF-2026-08-9).
-        if reset_rest_client:
-            with VectorServer._RONSQL_EXPLAIN_PROCESS_CACHE_LOCK:
-                VectorServer._RONSQL_EXPLAIN_PROCESS_CACHE.clear()
         # This logic needs to move to the above engine init
         online_store_rest_client._init_or_reset_online_store_rest_client(
             optional_config=config_rest_client,
@@ -670,13 +652,8 @@ class VectorServer:
         return online_client_choice == self.DEFAULT_REST_CLIENT
 
     def _serves_ronsql_overlay(self) -> bool:
-        """Whether collect, aggregate or snowflake features complete this view's REST reads.
-
-        Rejected statements count too: the overlay serves them via /scan or fails loudly instead of silently omitting their features.
-        """
-        return bool(
-            self._get_ronsql_statements() or getattr(self, "_ronsql_rejected", [])
-        )
+        """Whether collect, aggregate or snowflake features complete this view's REST reads."""
+        return bool(self._get_ronsql_statements())
 
     def _read_rest_vector(
         self,
@@ -688,7 +665,7 @@ class VectorServer:
     ) -> Any:
         """One vector from the REST client, blocking; the async driver runs it on a worker thread.
 
-        The /feature_store point read cannot serve a collect feature group (its full primary key includes the order column, which is not a serving key), so those features come from RonSQL and /scan overlays.
+        The /feature_store point read cannot serve a collect feature group (its full primary key includes the order column, which is not a serving key), so those features come from RonSQL overlays.
         Their fetches are submitted before the point read so they run concurrently with it.
         They are not in the response row, so such a view is never read by position.
 
@@ -2142,7 +2119,6 @@ class VectorServer:
             force_rest_client=force_rest_client, force_sql_client=force_sql_client
         )
         if online_client_choice == self.DEFAULT_REST_CLIENT:
-            # v3 online path: serve the scan via RonSQL against RDRS /ronsql.
             rows = self._scan_rows_ronsql(entry, limit=limit)
         else:
             rows = self.sql_client._get_scan_rows(entry, limit=limit)
@@ -2200,17 +2176,13 @@ class VectorServer:
 
     def _overlay_specs(
         self, skip: frozenset[int] = frozenset()
-    ) -> list[tuple[str, Any, str | None]]:
-        """The (kind, statement, template) fetches serving one entry's overlays.
+    ) -> list[tuple[Any, str | None]]:
+        """The (statement, template) fetches serving one entry's overlays.
 
-        One spec per (statement, template): a snowflake statement contributes one
-        spec per chain template, everything else one spec. Statements rejected by
-        the EXPLAIN conformance check (or routed to /scan) must not silently omit
-        their features, so they contribute a "rejected" spec that reads /scan or
-        fails with SQL-client guidance.
+        A snowflake statement contributes one fetch per chain template, everything else one fetch.
         """
-        specs: list[tuple[str, Any, str | None]] = []
-        for statement in list(self._get_ronsql_statements()):
+        specs: list[tuple[Any, str | None]] = []
+        for statement in self._get_ronsql_statements():
             if statement.prepared_statement_index in skip:
                 continue
             if getattr(statement, "snowflake_template", None):
@@ -2221,15 +2193,11 @@ class VectorServer:
                 # miss, that chain's features stay missing while other chains'
                 # features are unaffected (LEFT reachability).
                 specs.extend(
-                    ("snowflake", statement, template)
+                    (statement, template)
                     for template in self._snowflake_statement_templates(statement)
                 )
             else:
-                specs.append(("live", statement, None))
-        for statement in getattr(self, "_ronsql_rejected", []):
-            if statement.prepared_statement_index in skip:
-                continue
-            specs.append(("rejected", statement, None))
+                specs.append((statement, None))
         return specs
 
     def _begin_ronsql_overlay(
@@ -2246,14 +2214,23 @@ class VectorServer:
         specs = [
             spec
             for spec in self._overlay_specs(skip)
-            if self._has_entity_keys(spec[1], entry)
+            if self._has_entity_keys(spec[0], entry)
         ]
         if not specs:
             return []
         now = datetime.now(timezone.utc)
         pool = self._ronsql_pool()
         return [
-            (spec, pool.submit(self._run_overlay_fetch, spec, entry, now))
+            (
+                spec,
+                pool.submit(
+                    self._execute_ronsql_statement,
+                    spec[0],
+                    entry,
+                    template=spec[1],
+                    now=now,
+                ),
+            )
             for spec in specs
         ]
 
@@ -2283,50 +2260,20 @@ class VectorServer:
             raise
         return self._apply_overlay_outcomes(serving_vector, entry, outcomes)
 
-    def _run_overlay_fetch(
-        self, spec: tuple[str, Any, str | None], entry: dict[str, Any], now: datetime
-    ) -> list[dict[str, Any]] | None:
-        """One overlay fetch: rows for a (statement, template), or None if reclassified."""
-        kind, statement, template = spec
-        if kind == "rejected":
-            return self._fetch_rejected_rows(statement, entry)
-        return self._rows_or_reclassify(statement, entry, template=template, now=now)
-
     def _apply_overlay_outcomes(
         self,
         serving_vector: dict[str, Any],
         entry: dict[str, Any],
-        outcomes: list[tuple[tuple, list[dict[str, Any]] | None]],
+        outcomes: list[tuple[tuple[Any, str | None], list[dict[str, Any]]]],
     ) -> dict[str, Any]:
-        """Apply fetched overlay rows to the vector.
-
-        A None result means a read-time planner refusal reclassified the statement
-        while its fetches were in flight: the whole statement is then served once
-        through the rejected paths (/scan or guidance) instead, regardless of what
-        its other templates returned.
-        """
-        reclassified = {
-            id(spec[1])
-            for spec, rows in outcomes
-            if rows is None and spec[0] != "rejected"
-        }
-        served_rejected: set[int] = set()
-        for spec, rows in outcomes:
-            kind, statement, _ = spec
-            if kind != "snowflake":
-                serving_vector.update(self._history_keys(statement, entry))
-            if id(statement) in reclassified:
-                if id(statement) not in served_rejected:
-                    served_rejected.add(id(statement))
-                    self._serve_rejected_statement(serving_vector, statement, entry)
-                continue
-            if kind == "snowflake":
+        """Apply fetched overlay rows to the vector."""
+        for (statement, _), rows in outcomes:
+            if getattr(statement, "snowflake_template", None):
                 if rows:
                     serving_vector.update(self._decode_features(rows[0]))
                 continue
-            if kind == "rejected":
-                self._fold_collect_feature(serving_vector, statement, rows)
-            elif statement.collect_n is not None:
+            serving_vector.update(self._history_keys(statement, entry))
+            if statement.collect_n is not None:
                 self._fold_collect_feature(
                     serving_vector, statement, self._sort_collect_rows(rows, statement)
                 )
@@ -2365,54 +2312,6 @@ class VectorServer:
             for name, value in row.items()
         }
 
-    def _serve_rejected_statement(
-        self, serving_vector: dict[str, Any], statement, entry: dict[str, Any]
-    ) -> None:
-        """Serve a RonSQL-rejected statement via /scan, or fail with guidance."""
-        self._fold_collect_feature(
-            serving_vector, statement, self._fetch_rejected_rows(statement, entry)
-        )
-
-    def _fetch_rejected_rows(
-        self, statement, entry: dict[str, Any]
-    ) -> list[dict[str, Any]]:
-        """Rows for a statement served outside /ronsql: the /scan index read, or guidance.
-
-        Collects whose feature-view filters are /scan-expressible (carried structured on
-        the statement) read through the /scan ordered index scan, returned already in
-        output order; collects with inexpressible filters, snowflake subtrees, and
-        aggregations have no REST equivalent and raise with SQL-client guidance.
-        """
-        if statement.collect_n is not None and self._scan_can_serve(statement):
-            return self._order_scan_rows(
-                self._scan_rows_rest_scan(statement, entry), statement
-            )
-        if statement.collect_n is not None:
-            raise exceptions.FeatureStoreException(
-                "The collect feature of feature group "
-                f"{statement.feature_group_id} cannot be served by the REST "
-                "client on this RonDB version: its RonSQL statement failed the "
-                "EXPLAIN conformance check and the feature view's filters are not "
-                "expressible as /scan filters. Use the SQL client "
-                "(init_serving(default_client='sql') or force_sql_client=True)."
-            )
-        if getattr(statement, "snowflake_template", None):
-            raise exceptions.FeatureStoreException(
-                "The nested (snowflake) features of the subtree rooted at feature "
-                f"group {statement.feature_group_id} cannot be served by the REST "
-                "client on this RonDB version: their RonSQL statement failed the "
-                "EXPLAIN conformance check. Use the SQL client "
-                "(init_serving(default_client='sql') or force_sql_client=True)."
-            )
-        raise exceptions.FeatureStoreException(
-            "The aggregation features of feature group "
-            f"{statement.feature_group_id} cannot be served by the REST "
-            "client on this RonDB version: their RonSQL statement failed "
-            "the EXPLAIN conformance check and aggregations have no /scan "
-            "fallback. Use the SQL client "
-            "(init_serving(default_client='sql') or force_sql_client=True)."
-        )
-
     @staticmethod
     def _snowflake_statement_templates(statement) -> list[str]:
         """The statement's snowflake templates, tolerating older single-field backends."""
@@ -2420,65 +2319,6 @@ class VectorServer:
         if templates:
             return templates
         return [statement.query_ronsql] if statement.query_ronsql else []
-
-    @staticmethod
-    def _scan_can_serve(statement) -> bool:
-        """Whether the /scan fallback can serve this statement at all.
-
-        The scan indexes on `(entity..., order_col)`, so a statement carrying no order
-        column -- one from a backend predating collect_order_by -- cannot be expressed as
-        a scan, and building the request anyway sends a null key column. Those fall
-        through to the SQL path instead.
-
-        Beyond that the gate is about filter semantics: unfiltered collects always
-        qualify; filtered collects qualify only when the backend carried every condition
-        structured on the statement (all conditions /scan-expressible).
-        """
-        if not getattr(statement, "collect_order_by", None):
-            return False
-        return not statement.collect_filter_applied or bool(
-            getattr(statement, "collect_filters", None)
-        )
-
-    def _rows_or_reclassify(
-        self,
-        statement,
-        entry: dict[str, Any],
-        template: str | None = None,
-        now: datetime | None = None,
-    ) -> list[dict[str, Any]] | None:
-        """Execute a statement via /ronsql; reclassify it as rejected on a planner refusal.
-
-        The EXPLAIN gate keeps a statement when its conformance could not be proven
-        (transient failures); if the read itself then returns a definitive planner
-        refusal, the statement moves to the rejected set and None is returned so the
-        caller serves it through the rejected paths instead of failing the read.
-        """
-        try:
-            return self._execute_ronsql_statement(
-                statement, entry, template=template, now=now
-            )
-        except exceptions.RestAPIError as err:
-            if not self._is_ronsql_planner_error(err):
-                raise
-            warnings.warn(
-                f"The RonSQL statement for feature group {statement.feature_group_id} "
-                f"was refused by the planner at read time and is reclassified as "
-                f"unservable via /ronsql: {err}",
-                stacklevel=2,
-            )
-            # concurrent chain fetches of one statement may reclassify it together;
-            # register it once, before it leaves the accepted list, so that a concurrent
-            # read always finds it in one of the two
-            with VectorServer._RONSQL_STATEMENTS_LOCK:
-                rejected = getattr(self, "_ronsql_rejected", [])
-                if not any(s is statement for s in rejected):
-                    self._ronsql_rejected = [*rejected, statement]
-                if hasattr(self, "_ronsql_statements"):
-                    self._ronsql_statements = [
-                        s for s in self._ronsql_statements if s is not statement
-                    ]
-            return None
 
     # Guidance raised once the REST server has proven it cannot serve collect
     # vectors; remembered so later calls fail fast without re-submitting work.
@@ -2501,7 +2341,7 @@ class VectorServer:
         refuses the whole read ("Cannot find schema for feature <fg>_collect").
         Feature vectors of collect feature views therefore need the SQL client until
         the REST server tolerates synthesized features; `scan_vectors` and pushdown
-        aggregations stay on the REST client (they use /ronsql and /scan directly).
+        aggregations stay on the REST client (they use /ronsql directly).
         The verdict is remembered: later vector calls raise the guidance before
         submitting any overlay work.
         """
@@ -2517,7 +2357,7 @@ class VectorServer:
 
         Raising before overlay futures are submitted (single) or the base batch
         read executes keeps a failing call loop from sending background /ronsql
-        and /scan requests whose results would be discarded.
+        requests whose results would be discarded.
         """
         if getattr(self, "_collect_metadata_unservable", False):
             raise exceptions.FeatureStoreException(self._COLLECT_METADATA_GUIDANCE)
@@ -2526,7 +2366,7 @@ class VectorServer:
         """Whether overlay submission waits for this call's base point read.
 
         A collect feature view's FIRST point read doubles as the capability
-        probe: stock RonDB refuses the typed read over synthesized collect
+        probe: RonDB refuses the typed read over synthesized collect
         metadata, and overlay work submitted beforehand would be wasted on a
         path that only raises guidance. Once one base read succeeds, later
         calls overlap overlays with the base read again. Views without collect
@@ -2536,10 +2376,7 @@ class VectorServer:
             return False
         has_collect = any(
             statement.collect_n is not None
-            for statement in [
-                *self._get_ronsql_statements(),
-                *getattr(self, "_ronsql_rejected", []),
-            ]
+            for statement in self._get_ronsql_statements()
         )
         if not has_collect:
             self._collect_base_read_proven = True
@@ -2651,28 +2488,19 @@ class VectorServer:
     ) -> list[dict[str, Any]]:
         """Serve a collect scan through RonSQL against the RDRS /ronsql endpoint.
 
-        The backend generates a RonSQL statement template per collect feature view
-        (a CTE with `ORDER BY <order_col> DESC LIMIT N`, executed as a pushdown query
-        on the RonDB data nodes).
-        This substitutes the entity-key values into the template and executes it.
-        Requires RonDB >= 26.04 (RonSQL CTE support).
+        The backend generates a RonSQL statement template per collect feature view, a CTE with `ORDER BY <order_col> DESC LIMIT N`, which RonDB runs as an ordered index scan that stops at the limit.
 
         Parameters:
             entry: Entity-key values, e.g. {"user_id": 123}.
             limit: Optional client-side narrowing cap; never widens beyond the collect N.
 
         Returns:
-            The collected rows, newest-first, as a list of row dictionaries.
+            The most recent rows in the collect's order, as a list of row dictionaries.
         """
-        collect_statements = [
-            s
-            for s in [
-                *self._get_ronsql_statements(),
-                *getattr(self, "_ronsql_rejected", []),
-            ]
-            if s.collect_n is not None
+        statements = [
+            s for s in self._get_ronsql_statements() if s.collect_n is not None
         ]
-        if len(collect_statements) > 1:
+        if len(statements) > 1:
             # a flat row list over several collect sources is ambiguous, and a
             # global limit would silently drop later sources; the SQL client
             # refuses identically
@@ -2681,123 +2509,22 @@ class VectorServer:
                 "collect feature groups; read each feature group's rows "
                 "directly, or use get_feature_vector for the folded features."
             )
-        statement = self._get_ronsql_scan_statement()
-        if statement is not None:
-            rows = self._rows_or_reclassify(statement, entry)
-            if rows is not None:
-                rows = self._sort_collect_rows(rows, statement)
-                return self._decode_scan_rows(rows[:limit], statement)
-        # RonSQL has no row-returning reads (its CTE bodies must aggregate), so a collect
-        # template that failed its conformance check falls back to RDRS /scan — the native
-        # ordered-index-scan + limit primitive. Feature-view filters ride along only when
-        # every condition is /scan-expressible (structured on the statement).
-        fallback = next(
-            (
-                s
-                for s in getattr(self, "_ronsql_rejected", [])
-                if s.collect_n is not None
-            ),
-            None,
-        )
-        if fallback is not None and self._scan_can_serve(fallback):
-            rows = self._order_scan_rows(
-                self._scan_rows_rest_scan(fallback, entry, limit=limit), fallback
+        if not statements:
+            raise exceptions.FeatureStoreException(
+                "This feature view has no collect feature group, which scan_vectors requires."
             )
-            return self._decode_scan_rows(rows[:limit], fallback)
-        raise exceptions.FeatureStoreException(
-            "This feature view's collect cannot be served by the REST client: RonSQL has "
-            "no row-returning reads, and the feature view's filters are not expressible "
-            "as /scan filters. Call scan_vectors(..., force_sql_client=True)."
-            if fallback is not None
-            else "This feature view has no RonSQL collect statement. scan_vectors via "
-            "the REST client requires a collect feature view and RonDB >= 26.04; "
-            "alternatively call scan_vectors(..., force_sql_client=True)."
+        statement = statements[0]
+        rows = self._sort_collect_rows(
+            self._execute_ronsql_statement(statement, entry), statement
         )
-
-    def _scan_rows_rest_scan(
-        self, statement, entry: dict[str, Any], limit: int | None = None
-    ) -> list[dict[str, Any]]:
-        """Serve collect rows through the RDRS /scan ordered-index-scan endpoint.
-
-        The scan is bounded by the entity-key values on the primary index and ordered by
-        the trailing order column (v2 C0 requires the primary key `(entity..., order_col)`),
-        capped at the collect N — RDRS's native row-returning LIMIT operation — or at
-        `limit` when the caller needs fewer rows (selection is always newest-first, v2
-        C2, so a narrower limit selects the same newest rows; the caller applies the
-        output order).
-        The feature view's filters ride along as the scan's CMP filter tree when the
-        backend carried them structured on the statement; callers must not route other
-        filtered collect statements to this path (see `_scan_can_serve`).
-        """
-        key_columns = []
-        entity_values = []
-        for param in statement.prepared_statement_parameters:
-            value = self._entry_value(entry, param.name, statement)
-            if value is None:
-                raise exceptions.FeatureStoreException(
-                    f"Missing entity key '{param.name}' in entry for the collect scan."
-                )
-            key_columns.append(param.name)
-            entity_values.append(self._scan_wire_value(value))
-        key_columns.append(statement.collect_order_by)
-        body = {
-            "limit": statement.collect_n
-            if limit is None
-            else min(statement.collect_n, limit),
-            "index": {
-                "name": "PRIMARY",
-                "key_columns": key_columns,
-                "ranges": [
-                    {
-                        "lower": {"values": entity_values, "inclusive": True},
-                        "upper": {"values": entity_values, "inclusive": True},
-                    }
-                ],
-                "order": "desc",
-            },
-        }
-        # Project exactly the statement's source columns (PKs + struct fields) so the
-        # scan never reads columns the feature view did not select (RDRS wants the
-        # pk-read element shape, one {"column": name} per column). A statement from a
-        # backend predating the field scans all columns, as before.
-        read_columns = list(statement.collect_source_features or [])
-        for name in key_columns:
-            if name not in read_columns:
-                read_columns.append(name)
-        if statement.collect_source_features:
-            body["readColumns"] = [{"column": name} for name in read_columns]
-        filters = self._scan_filter_tree(statement)
-        if filters is not None:
-            body["filters"] = filters
-        return online_store_rest_client_api.OnlineStoreRestClientApi()._execute_scan(
-            statement.ronsql_database,
-            self._statement_feature_group_table(statement),
-            body,
-        )
-
-    @staticmethod
-    def _scan_wire_value(value: Any) -> Any:
-        """A /scan key value in a JSON-encodable, wire-exact form (review X15).
-
-        Decimals render as exact strings (RDRS parses numeric strings for typed
-        columns; a float round trip could query the wrong high-precision key),
-        numpy scalars convert to native int/float, and timezone-aware datetimes
-        normalize to UTC before dropping the offset.
-        """
-        if isinstance(value, decimal.Decimal):
-            return format(value, "f")
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, numbers.Integral) and not isinstance(value, int):
-            return int(value)
-        if isinstance(value, numbers.Real) and not isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, datetime) and value.tzinfo is not None:
-            naive = value.astimezone(timezone.utc).replace(tzinfo=None)
-            return naive.strftime(
-                "%Y-%m-%d %H:%M:%S.%f" if naive.microsecond else "%Y-%m-%d %H:%M:%S"
+        if limit is not None:
+            # the limit keeps the most recent rows in either order
+            rows = (
+                rows[-limit:]
+                if getattr(statement, "collect_ascending", False)
+                else rows[:limit]
             )
-        return value
+        return self._decode_scan_rows(rows, statement)
 
     _SCAN_FILTER_CONDS = {
         "EQUALS": "EQ",
@@ -2807,101 +2534,6 @@ class VectorServer:
         "LESS_THAN": "LT",
         "LESS_THAN_OR_EQUAL": "LE",
     }
-
-    def _scan_filter_tree(self, statement) -> dict[str, Any] | None:
-        """The statement's structured feature-view filters as an RDRS /scan filter tree.
-
-        Conditions become CMP leaves ({op, column, cond, value}) combined into a
-        left-deep binary AND tree (the scan grammar's logic nodes take exactly two
-        children). Values are typed against the feature-view schema so numeric columns
-        compare numerically. None when the statement carries no structured filters.
-        """
-        conditions = getattr(statement, "collect_filters", None)
-        if not conditions:
-            return None
-        leaves = []
-        for condition in conditions:
-            cond = self._SCAN_FILTER_CONDS.get(condition.get("condition"))
-            if cond is None:
-                raise exceptions.FeatureStoreException(
-                    "The feature view's filter condition "
-                    f"'{condition.get('condition')}' is not expressible as a /scan "
-                    "filter. Use the SQL client (force_sql_client=True)."
-                )
-            feature = condition.get("feature")
-            # struct source columns are not feature-view features, so the statement
-            # carries the column type; older backends fall back to the FV schema
-            feature_type = condition.get("feature_type") or self._ronsql_feature_type(
-                statement, feature
-            )
-            leaves.append(
-                {
-                    "op": "CMP",
-                    "column": feature,
-                    "cond": cond,
-                    "value": self._scan_filter_value(
-                        condition.get("value"), feature_type
-                    ),
-                }
-            )
-        tree = leaves[0]
-        for leaf in leaves[1:]:
-            tree = {"op": "AND", "args": [tree, leaf]}
-        return tree
-
-    @staticmethod
-    def _scan_filter_value(value: str, feature_type: str | None) -> Any:
-        """Type a persisted filter literal against the feature schema for the scan wire.
-
-        The scan filter value is a raw JSON scalar, so numeric columns need numbers and
-        everything else stays a string. Non-numeric literals on numeric columns are
-        refused rather than sent as strings (RDRS would reject or, worse, coerce them).
-        DECIMAL literals stay exact: they are validated and sent as decimal strings
-        instead of being squeezed through a binary float.
-        """
-        base_type = (feature_type or "").split("(")[0].strip().lower()
-        if base_type in ("tinyint", "smallint", "int", "bigint"):
-            try:
-                number = decimal.Decimal(value)
-                if number == number.to_integral_value():
-                    return int(number)
-            except (TypeError, ValueError, decimal.InvalidOperation) as err:
-                raise exceptions.FeatureStoreException(
-                    f"Filter literal {value!r} is not valid for the {base_type} column."
-                ) from err
-            raise exceptions.FeatureStoreException(
-                f"The filter literal {value!r} on a {base_type} column is not expressible "
-                "as a /scan filter. Use the SQL client (force_sql_client=True)."
-            )
-        if base_type == "decimal":
-            try:
-                return str(decimal.Decimal(value))
-            except (TypeError, ValueError, decimal.InvalidOperation) as err:
-                raise exceptions.FeatureStoreException(
-                    f"Filter literal {value!r} is not valid for the {base_type} column."
-                ) from err
-        if base_type in ("float", "double"):
-            try:
-                return float(value)
-            except (TypeError, ValueError) as err:
-                raise exceptions.FeatureStoreException(
-                    f"Filter literal {value!r} is not valid for the {base_type} column."
-                ) from err
-        return value
-
-    def _statement_feature_group_table(self, statement) -> str:
-        """The online table name (`<feature_group>_<version>`) of a statement's feature group."""
-        for feature in getattr(self, "_features", None) or []:
-            feature_group = feature.feature_group
-            if (
-                feature_group is not None
-                and feature_group.id == statement.feature_group_id
-            ):
-                return f"{feature_group.name}_{feature_group.version}"
-        raise exceptions.FeatureStoreException(
-            "Cannot resolve the online table for the collect statement of feature group "
-            f"{statement.feature_group_id}."
-        )
 
     def _execute_ronsql_statement(
         self,
@@ -2987,15 +2619,17 @@ class VectorServer:
         )
         # the grouped wave's clock, so every window of the batch has the same bound
         now = begun["now"]
-        tasks: list[tuple[int, tuple[str, Any, str | None]]] = []
+        tasks: list[tuple[int, tuple[Any, str | None]]] = []
         for idx in range(len(entries)):
             for spec in self._overlay_specs(covered.get(idx, frozenset())):
-                if self._has_entity_keys(spec[1], entries[idx]):
+                if self._has_entity_keys(spec[0], entries[idx]):
                     tasks.append((idx, spec))
         if not tasks:
             return results
         raw = self._run_ronsql_tasks(
-            lambda task: self._run_overlay_fetch(task[1], entries[task[0]], now),
+            lambda task: self._execute_ronsql_statement(
+                task[1][0], entries[task[0]], template=task[1][1], now=now
+            ),
             tasks,
             deadline=deadline,
         )
@@ -3073,7 +2707,6 @@ class VectorServer:
                 "indices_by_literal": indices_by_literal,
                 "indices_by_text": indices_by_text,
                 "rows": [],
-                "refused": False,
             }
             contexts.append(context)
             templates = (
@@ -3110,8 +2743,6 @@ class VectorServer:
         through the per-entry pass. Snowflake misses are legitimate hop misses (the
         per-entry chain would miss identically), so snowflake statements cover
         every entry.
-        A read-time planner refusal quietly drops the statement's grouped templates
-        for the call; the per-entry singles cover its feature group.
         Consistency contract: every chunk is a separate committed read; a large
         batch can observe different versions of the same tables across chunks (no
         cross-chunk snapshot), which matches online-serving expectations but
@@ -3120,15 +2751,10 @@ class VectorServer:
         if not contexts:
             return {}
         for (context, _, _), rows in zip(tasks, raw, strict=True):
-            if rows is None:
-                context["refused"] = True
-            else:
-                context["rows"].extend(rows)
+            context["rows"].extend(rows)
         covered: dict[int, frozenset[int]] = {}
         covered_sets: dict[int, set[int]] = {}
         for context in contexts:
-            if context["refused"]:
-                continue
             statement = context["statement"]
             key_name = context["key_name"]
             prefix = context["prefix"]
@@ -3189,30 +2815,16 @@ class VectorServer:
 
     def _run_batch_chunk(
         self, task: tuple[dict[str, Any], str, list[str]], now: datetime
-    ) -> list[dict[str, Any]] | None:
-        """Execute one grouped chunk; None on a definitive planner refusal."""
+    ) -> list[dict[str, Any]]:
+        """Execute one grouped chunk."""
         context, template, chunk = task
         statement = context["statement"]
         query = self._substitute_ronsql_batch_literals(
             statement, template, ", ".join(chunk), now=now
         )
-        try:
-            return (
-                online_store_rest_client_api.OnlineStoreRestClientApi()._execute_ronsql(
-                    query, statement.ronsql_database
-                )
-            )
-        except exceptions.RestAPIError as err:
-            if not self._is_ronsql_planner_error(err):
-                raise
-            _logger.warning(
-                "The grouped batch RonSQL statement for feature group "
-                "%s was refused by the planner (%s); serving it per "
-                "entry instead.",
-                statement.feature_group_id,
-                err,
-            )
-            return None
+        return online_store_rest_client_api.OnlineStoreRestClientApi()._execute_ronsql(
+            query, statement.ronsql_database
+        )
 
     @classmethod
     def _chunk_ronsql_literals(cls, literals: list[str]) -> list[list[str]]:
@@ -3347,17 +2959,10 @@ class VectorServer:
         """
         return bool(getattr(self, "_inference_helper_col_name", None))
 
-    # Guards the accepted and rejected statement lists of every server; held for the swap only.
-    _RONSQL_STATEMENTS_LOCK = threading.Lock()
-
     def _get_ronsql_statements(self) -> list[Any]:
         """Fetch and cache the feature view's single-entity statements carrying RonSQL templates.
 
-        On the first fetch every template is conformance-checked against the server with
-        an EXPLAIN round trip, so an unservable template surfaces here instead of as an
-        opaque error on the read path. A snowflake subtree without servable templates
-        fails here with SQL-client guidance: the typed REST read cannot serve its nested
-        features, and silently returning wrong vectors is worse than failing init.
+        A collect, an aggregation or a snowflake subtree without a template fails here with SQL-client guidance: the typed REST read cannot serve its features, and silently returning wrong vectors is worse than failing init.
         """
         if not hasattr(self, "_ronsql_statements"):
             statements = feature_view_api.FeatureViewApi(
@@ -3371,31 +2976,18 @@ class VectorServer:
             )
             self._raise_if_unservable_snowflake(statements)
             self._raise_if_unservable_history(statements)
-            rejected: list[Any] = []
-            accepted = self._validate_ronsql_templates(
-                [
-                    s
-                    for s in statements
-                    if s.query_ronsql is not None
-                    or getattr(s, "snowflake_templates", None)
-                ],
-                rejected,
-            )
-            with VectorServer._RONSQL_STATEMENTS_LOCK:
-                # A concurrent first read can have published already, and reclassified since.
-                if not hasattr(self, "_ronsql_statements"):
-                    # The accepted list is what marks the fetch as done, so it is published last: a concurrent read must not find it without the statements the overlay has to serve another way.
-                    self._ronsql_rejected = rejected
-                    self._ronsql_statements = accepted
+            self._ronsql_statements = [
+                s
+                for s in statements
+                if s.query_ronsql is not None or getattr(s, "snowflake_templates", None)
+            ]
         return self._ronsql_statements
 
     def _get_ronsql_batch_statements(self) -> list[Any]:
         """Fetch and cache the feature view's BATCH statements carrying RonSQL templates.
 
-        Batch aggregation templates group a whole batch's entities into one `IN (...)
-        GROUP BY` statement. A batch template that is absent (a snowflake subtree whose root
-        has a composite key) or fails validation needs no user-facing state: the per-entry
-        single statements cover those feature groups instead.
+        Batch templates group a whole batch's entities into one `IN (...) GROUP BY` statement.
+        The per-entry single statements cover the feature groups without one, such as a snowflake subtree whose root has a composite key.
         """
         if not hasattr(self, "_ronsql_batch_statements"):
             statements = feature_view_api.FeatureViewApi(
@@ -3407,18 +2999,15 @@ class VectorServer:
                 inference_helper_columns=False,
                 feature_vector_with_inference_helpers=self._overlays_helpers(),
             )
-            self._ronsql_batch_statements = self._validate_ronsql_templates(
-                [
-                    s
-                    for s in statements
-                    if s.collect_n is None
-                    and (
-                        s.query_ronsql is not None
-                        or getattr(s, "snowflake_templates", None)
-                    )
-                ],
-                [],
-            )
+            self._ronsql_batch_statements = [
+                s
+                for s in statements
+                if s.collect_n is None
+                and (
+                    s.query_ronsql is not None
+                    or getattr(s, "snowflake_templates", None)
+                )
+            ]
         return self._ronsql_batch_statements
 
     @staticmethod
@@ -3464,209 +3053,6 @@ class VectorServer:
                     "force_sql_client=True)."
                 )
 
-    def _validate_ronsql_templates(
-        self, statements: list[Any], rejected: list[Any]
-    ) -> list[Any]:
-        """Conformance-check generated RonSQL templates with EXPLAIN round trips (v3).
-
-        Each template is substituted with type-appropriate placeholder values and planned
-        via explainMode=FORCE, which validates it against the server's RonSQL subset and
-        index requirements without executing it.
-        Collect statements whose filters are /scan-expressible skip the EXPLAIN
-        entirely: this RonDB generation refuses row-returning CTEs (a CTE body must
-        aggregate), so they route straight to the /scan index read without paying a
-        per-statement probe; a collect that /scan cannot serve still gets its EXPLAIN
-        chance. The remaining probes run CONCURRENTLY on the shared pool, and
-        identical probes (same database and statement text) are planned once per
-        server (verdicts are cached on the instance, shared between the single and
-        batch validations).
-        A template the server rejects (unsupported construct, missing index, RonDB < 26.04)
-        is dropped with a warning into the caller's `rejected` sink: point reads and
-        `scan_vectors` then serve /scan-servable collects through the /scan index read,
-        and everything else fails loudly with SQL-client guidance.
-        Only a definitive planner refusal rejects a template: an authentication or
-        authorization failure raises (it would otherwise silently disable RonSQL), and a
-        transient failure (timeout, transport, a server error without a planner
-        signature) keeps the template, since it proves nothing about conformance.
-        The RonDB REST server wraps planner refusals as 500s, so 5xx bodies are
-        classified by their RonSQL error signature, not by status alone.
-        """
-        cache = getattr(self, "_ronsql_explain_cache", None)
-        if cache is None:
-            cache = self._ronsql_explain_cache = {}
-        specs: list[tuple[Any, str, list[str] | None, Exception | None]] = []
-        for statement in statements:
-            if statement.collect_n is not None:
-                kind = "collect"
-            elif getattr(statement, "snowflake_template", None):
-                kind = "snowflake"
-            else:
-                kind = "aggregation"
-            if kind == "collect" and self._scan_can_serve(statement):
-                # designed routing, not a degradation: served via /scan, no probe
-                rejected.append(statement)
-                continue
-            # snowflake statements carry one template per chain; all must conform
-            templates = (
-                self._snowflake_statement_templates(statement)
-                if kind == "snowflake"
-                else [statement.query_ronsql]
-            )
-            try:
-                probes = [
-                    self._substitute_ronsql_template(
-                        statement,
-                        self._ronsql_placeholder_entry(statement),
-                        template=template,
-                        now=self._RONSQL_VALIDATION_NOW,
-                    )
-                    for template in templates
-                ]
-            except exceptions.FeatureStoreException as err:
-                # template-level problem (e.g. literal substitution): a
-                # planner-equivalent refusal, unservable via /ronsql
-                specs.append((statement, kind, None, err))
-                continue
-            specs.append((statement, kind, probes, None))
-        to_probe: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
-        for statement, _, probes, _ in specs:
-            for probe in probes or []:
-                key = (statement.ronsql_database, probe)
-                if key not in cache:
-                    # another VectorServer instance may have planned this exact
-                    # template already (review SQL-PERF-9)
-                    found, verdict = self._process_explain_cache_get(key)
-                    if found:
-                        cache[key] = verdict
-                        continue
-                if key not in cache and key not in seen:
-                    seen.add(key)
-                    to_probe.append(key)
-        fresh = dict(
-            zip(
-                to_probe,
-                self._run_ronsql_tasks(self._explain_probe, to_probe),
-                strict=True,
-            )
-        )
-        for key, verdict in fresh.items():
-            status = getattr(getattr(verdict, "response", None), "status_code", None)
-            if status in (401, 403):
-                # not a conformance verdict: surface instead of degrading silently
-                raise verdict
-            if verdict is None or self._is_definitive_ronsql_refusal(verdict):
-                # only proofs are cached; transient failures retry next validation
-                cache[key] = verdict
-                self._process_explain_cache_put(key, verdict)
-        valid = []
-        for statement, kind, probes, rejected_by in specs:
-            transient = None
-            for probe in probes or []:
-                key = (statement.ronsql_database, probe)
-                verdict = cache.get(key, fresh.get(key))
-                if verdict is None:
-                    continue
-                if self._is_definitive_ronsql_refusal(verdict):
-                    rejected_by = verdict
-                    break
-                transient = verdict
-            if rejected_by is not None:
-                warnings.warn(
-                    f"The RonSQL {kind} statement for feature group "
-                    f"{statement.feature_group_id} failed its EXPLAIN conformance check "
-                    f"and will not be served through /ronsql (requires RonDB >= 26.04): "
-                    f"{rejected_by} Collects fall back to the /scan index read when "
-                    "their filters are /scan-expressible; anything else requires the "
-                    "SQL client (force_sql_client=True).",
-                    stacklevel=2,
-                )
-                rejected.append(statement)
-                continue
-            if transient is not None:
-                _logger.warning(
-                    "Could not conformance-check the RonSQL %s statement for "
-                    "feature group %s (%s); keeping it unvalidated.",
-                    kind,
-                    statement.feature_group_id,
-                    transient,
-                )
-            valid.append(statement)
-        return valid
-
-    @staticmethod
-    def _explain_probe(key: tuple[str, str]) -> Exception | None:
-        """Plan one probe via explainMode=FORCE; the raised error is the verdict."""
-        database, probe = key
-        try:
-            online_store_rest_client_api.OnlineStoreRestClientApi()._execute_ronsql(
-                probe, database, explain_mode="FORCE"
-            )
-            return None
-        except Exception as err:  # noqa: BLE001 - classified by the caller
-            return err
-
-    @classmethod
-    def _is_definitive_ronsql_refusal(cls, err: Exception) -> bool:
-        """Whether an EXPLAIN error proves the template unservable via /ronsql.
-
-        Definitive: a 4xx that is not a timeout/throttle, or any response carrying
-        the planner's refusal signature (the REST server wraps planner refusals as
-        500s). Everything else is transient and proves nothing.
-        """
-        if not isinstance(err, exceptions.RestAPIError):
-            return False
-        status = getattr(getattr(err, "response", None), "status_code", None)
-        return (
-            status is not None
-            and 400 <= status < 500
-            and status not in (408, 429)
-            or cls._is_ronsql_planner_error(err)
-        )
-
-    @staticmethod
-    def _is_ronsql_planner_error(err: exceptions.RestAPIError) -> bool:
-        """Whether a /ronsql error body carries the RonSQL planner's refusal signature.
-
-        The RonDB REST server reports planner refusals as 500s whose body is the
-        planner's own message (e.g. "CTE 't' must contain at least one aggregate
-        function." followed by "Error handling: RPE" and "Caught exception: ...").
-        These are definitive conformance verdicts; a 5xx without the signature is
-        treated as transient.
-        """
-        response = getattr(err, "response", None)
-        body = getattr(response, "text", "") or ""
-        if isinstance(body, bytes):
-            body = body.decode("utf-8", errors="replace")
-        return "Error handling:" in body or "Caught exception:" in body
-
-    def _ronsql_placeholder_entry(self, statement) -> dict[str, Any]:
-        """Type-appropriate placeholder entity-key values for template validation."""
-        return {
-            (
-                sk.required_serving_key
-                if (sk := self._statement_serving_key(statement, param.name))
-                else param.name
-            ): self._ronsql_placeholder_value(
-                self._ronsql_feature_type(statement, param.name)
-            )
-            for param in statement.prepared_statement_parameters
-        }
-
-    @staticmethod
-    def _ronsql_placeholder_value(feature_type: str | None) -> Any:
-        """A dummy value of the right kind for a serving-key column type."""
-        base_type = (feature_type or "").split("(")[0].strip().lower()
-        if base_type in ("float", "double", "decimal"):
-            return 0.0
-        if base_type in ("timestamp", "date", "datetime"):
-            return datetime(2026, 1, 1)
-        if base_type in ("string", "varchar", "char", "text"):
-            return "0"
-        if base_type == "boolean":
-            return False
-        return 0
-
     def _ronsql_feature_type(self, statement, feature_name: str) -> str | None:
         """The feature-view schema type of a serving-key column, if known."""
         prefixed = (getattr(statement, "prefix", None) or "") + feature_name
@@ -3702,22 +3088,6 @@ class VectorServer:
             reverse=not getattr(statement, "collect_ascending", False),
         )
 
-    @staticmethod
-    def _order_scan_rows(rows: list[dict[str, Any]], statement) -> list[dict[str, Any]]:
-        """Establish the output order of /scan rows without re-sorting them.
-
-        The scan reads the primary index descending with the entity keys fixed, so
-        rows already arrive newest-first; ascending output is a single reversal.
-        Sorting remains only as a fallback for rows missing the order column (a
-        backend predating collect_order_by).
-        """
-        order_by = getattr(statement, "collect_order_by", None)
-        if not order_by or not rows or order_by not in rows[0]:
-            return VectorServer._sort_collect_rows(rows, statement)
-        if getattr(statement, "collect_ascending", False):
-            return list(reversed(rows))
-        return rows
-
     def _decode_scan_rows(
         self, rows: list[dict[str, Any]], statement
     ) -> list[dict[str, Any]]:
@@ -3734,13 +3104,6 @@ class VectorServer:
             for row in rows
         ]
 
-    def _get_ronsql_scan_statement(self):
-        """The feature view's collect statement, or None when the FV has no collect."""
-        return next(
-            (s for s in self._get_ronsql_statements() if s.collect_n is not None),
-            None,
-        )
-
     def _substitute_ronsql_template(
         self,
         statement,
@@ -3754,8 +3117,8 @@ class VectorServer:
         Placeholders are located with a quote-aware scan up front, so a `?` inside the
         template's own string literals (for example a feature-view LIKE filter) or inside
         an already-substituted value is never treated as a marker.
-        Values are strictly typed: numbers inline bare, strings are quote-escaped,
-        length-capped, and control-character-rejected, anything else is rejected.
+        Values are strictly typed: numbers inline bare, strings are escaped and
+        length-capped, anything else is rejected.
         When the feature-view schema types the key, the literal follows the schema type
         rather than the Python runtime type (see `_ronsql_literal`).
         """
@@ -3832,8 +3195,8 @@ class VectorServer:
     _RONSQL_IN_CHUNK = 256
     # and by bytes, so long string keys cannot inflate a single statement
     _RONSQL_IN_MAX_BYTES = 65536
-    # One process-wide pool serves every RonSQL/scan fan-out (overlay statements,
-    # snowflake chains, batch chunks, EXPLAIN probes): a bounded worker count is the
+    # One process-wide pool serves every RonSQL fan-out (overlay statements,
+    # snowflake chains, batch chunks): a bounded worker count is the
     # admission control that caps concurrent REST calls no matter how many feature
     # views or batch entries are in flight. Tasks are always submitted FLAT from
     # caller threads — a pool task never blocks on another pool task — which is what
@@ -3865,42 +3228,6 @@ class VectorServer:
     # is not a fair scheduler, so it does not by itself bound another tenant's wait.
     _RONSQL_MAX_INFLIGHT = 128
     _RONSQL_INFLIGHT_SLOTS = threading.BoundedSemaphore(_RONSQL_MAX_INFLIGHT)
-
-    # A windowed template's trailing bound is `now - window`, so substituting the real
-    # clock put a fresh microsecond into the probe SQL and therefore into the cache key:
-    # two probes milliseconds apart never shared a verdict (review PERF-2026-08-9). The
-    # literal value is irrelevant to what a probe establishes (parse, index and plan
-    # conformance), so validation substitutes one fixed instant and the key becomes
-    # stable for a given template and parameter type vector.
-    _RONSQL_VALIDATION_NOW = datetime(2000, 1, 1, tzinfo=timezone.utc)
-
-    # process-wide EXPLAIN verdict cache shared by every VectorServer instance
-    # (review SQL-PERF-9): a new feature-view object re-validates identical templates
-    # without re-planning on the server. Only proofs are stored (a pass or a
-    # definitive planner refusal — never auth or transient failures); bounded LRU;
-    # cleared by a rest-client reset, which also covers repointing at another server.
-    _RONSQL_EXPLAIN_PROCESS_CACHE: collections.OrderedDict = collections.OrderedDict()
-    _RONSQL_EXPLAIN_PROCESS_CACHE_MAX = 512
-    _RONSQL_EXPLAIN_PROCESS_CACHE_LOCK = threading.Lock()
-
-    @classmethod
-    def _process_explain_cache_get(cls, key: tuple[str, str]) -> tuple[bool, Any]:
-        with cls._RONSQL_EXPLAIN_PROCESS_CACHE_LOCK:
-            if key in cls._RONSQL_EXPLAIN_PROCESS_CACHE:
-                cls._RONSQL_EXPLAIN_PROCESS_CACHE.move_to_end(key)
-                return True, cls._RONSQL_EXPLAIN_PROCESS_CACHE[key]
-        return False, None
-
-    @classmethod
-    def _process_explain_cache_put(cls, key: tuple[str, str], verdict: Any) -> None:
-        with cls._RONSQL_EXPLAIN_PROCESS_CACHE_LOCK:
-            cls._RONSQL_EXPLAIN_PROCESS_CACHE[key] = verdict
-            cls._RONSQL_EXPLAIN_PROCESS_CACHE.move_to_end(key)
-            while (
-                len(cls._RONSQL_EXPLAIN_PROCESS_CACHE)
-                > cls._RONSQL_EXPLAIN_PROCESS_CACHE_MAX
-            ):
-                cls._RONSQL_EXPLAIN_PROCESS_CACHE.popitem(last=False)
 
     def _run_ronsql_tasks(
         self, fn: Callable, items: list, deadline: float | None = None
@@ -4075,12 +3402,11 @@ class VectorServer:
                     f"{VectorServer._RONSQL_MAX_STRING_LITERAL} characters are not "
                     "allowed in a RonSQL statement."
                 )
-            if any(ord(c) < 0x20 for c in value) or "\\" in value:
-                raise exceptions.FeatureStoreException(
-                    "Entity-key strings with control characters or backslashes are not "
-                    "allowed in a RonSQL statement."
-                )
-            return "'" + value.replace("'", "''") + "'"
+            # RonSQL reads backslash escapes as MySQL does, and refuses a raw NUL
+            escaped = (
+                value.replace("\\", "\\\\").replace("'", "''").replace("\0", "\\0")
+            )
+            return f"'{escaped}'"
         raise exceptions.FeatureStoreException(
             f"Unsupported entity-key type for RonSQL: {type(value).__name__}."
         )
@@ -4101,15 +3427,18 @@ class VectorServer:
         tasks = [
             (idx, spec)
             for spec in self._overlay_specs()
-            if getattr(spec[1], "snowflake_template", None)
+            if getattr(spec[0], "snowflake_template", None)
             for idx, entry in enumerate(entries)
-            if results[idx] is not None and self._has_entity_keys(spec[1], entry)
+            if results[idx] is not None and self._has_entity_keys(spec[0], entry)
         ]
         if not tasks:
             return results
         now = datetime.now(timezone.utc)
         fetched = self._run_ronsql_tasks(
-            lambda task: self._run_overlay_fetch(task[1], entries[task[0]], now), tasks
+            lambda task: self._execute_ronsql_statement(
+                task[1][0], entries[task[0]], template=task[1][1], now=now
+            ),
+            tasks,
         )
         outcomes: dict[int, list] = {}
         for (idx, spec), rows in zip(tasks, fetched, strict=True):
@@ -4286,8 +3615,8 @@ class VectorServer:
         # Only the rest side needs this. A false `init_sql_client` is an explicit decline
         # (it defaults to None), while a false `init_rest_client` is just the default, so
         # there is no matching case to second-guess for "sql". The sql client is brought
-        # along unless it was declined, because a statement that fails the RonSQL EXPLAIN
-        # gate reclassifies onto the SQL client and needs one to land on.
+        # along unless it was declined, because a read the REST client refuses is told to
+        # use force_sql_client.
         if default_client == self.DEFAULT_REST_CLIENT:
             init_rest_client = True
             if init_sql_client is None:

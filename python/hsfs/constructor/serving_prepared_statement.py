@@ -38,9 +38,6 @@ class ServingPreparedStatement:
         collect_feature_name: str | None = None,
         collect_order_by: str | None = None,
         collect_ascending: bool | None = None,
-        collect_filter_applied: bool | None = None,
-        collect_source_features: list[str] | None = None,
-        collect_filters: list[dict[str, Any]] | None = None,
         snowflake_template: bool | None = None,
         snowflake_templates: list[str] | None = None,
         query_ronsql: str | None = None,
@@ -80,18 +77,6 @@ class ServingPreparedStatement:
         # newest-first by default, oldest-first when collect_ascending.
         self._collect_order_by = collect_order_by
         self._collect_ascending = collect_ascending
-        # True when the feature view's filters apply to this collect statement: the /scan
-        # fallback applies the structured collect_filters below, and refuses /scan only
-        # when they are absent (a condition is not /scan-expressible, e.g. LIKE).
-        self._collect_filter_applied = collect_filter_applied
-        # The statement's source columns (primary keys, then struct fields, order column
-        # first): the /scan fallback projects exactly these so it never reads columns the
-        # feature view did not select.
-        self._collect_source_features = collect_source_features
-        # The feature view's filters in structured form ({feature, condition, value}),
-        # present only when every condition is expressible as an RDRS /scan filter; the
-        # /scan fallback applies them so filtered collects stay correct on REST.
-        self._collect_filters = collect_filters
         # True when this statement serves a snowflake nested subtree (FSTORE-2060):
         # template outputs are already aliased to the prefixed feature-view names and
         # overlay verbatim into the vector.
@@ -144,9 +129,6 @@ class ServingPreparedStatement:
             "collectFeatureName": self._collect_feature_name,
             "collectOrderBy": self._collect_order_by,
             "collectAscending": self._collect_ascending,
-            "collectFilterApplied": self._collect_filter_applied,
-            "collectSourceFeatures": self._collect_source_features,
-            "collectFilters": self._collect_filters,
             "snowflakeTemplate": self._snowflake_template,
             "snowflakeTemplates": self._snowflake_templates,
             "queryRonsql": self._query_ronsql,
@@ -203,18 +185,6 @@ class ServingPreparedStatement:
     @property
     def collect_ascending(self) -> bool | None:
         return self._collect_ascending
-
-    @property
-    def collect_filter_applied(self) -> bool | None:
-        return self._collect_filter_applied
-
-    @property
-    def collect_source_features(self) -> list[str] | None:
-        return self._collect_source_features
-
-    @property
-    def collect_filters(self) -> list[dict[str, Any]] | None:
-        return self._collect_filters
 
     @property
     def snowflake_template(self) -> bool | None:
