@@ -70,6 +70,10 @@ class DatasetApi:
     # Backend error code for DatasetErrorCode.UPLOAD_NOT_ALLOWED (110000 + 56)
     DATASET_ERROR_CODE_UPLOAD_NOT_ALLOWED = 110056
 
+    # Backend error codes for a write a HopsFS quota or limit refuses (110000 + 58 to 60).
+    # They name the storage quota, the file quota and the directory's entry limit.
+    DATASET_ERROR_CODES_LIMIT_EXCEEDED = (110058, 110059, 110060)
+
     # alias for backwards-compatibility:
     DEFAULT_FLOW_CHUNK_SIZE = DEFAULT_DOWNLOAD_FLOW_CHUNK_SIZE
 
@@ -214,7 +218,7 @@ class DatasetApi:
 
         Raises:
             hopsworks.client.exceptions.DatasetException:
-                If the destination path already exists and overwrite is not set to `True`, if the upload fails because the HopsFS storage quota is exhausted, or if the cluster upload policy does not permit this user to upload.
+                If the destination path already exists and overwrite is not set to `True`, if the cluster upload policy does not permit this user to upload, if HopsFS has no disk space left, or, with the server's explanation, if a storage or file quota or the directory's entry limit of HopsFS refuses the upload.
                 With `overwrite=True` the policy is checked before the existing path is removed, so a refusal leaves it untouched.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
@@ -395,6 +399,10 @@ class DatasetApi:
                 break
             except RestAPIError as re:
                 chunk.retries += 1
+                if re.error_code in DatasetApi.DATASET_ERROR_CODES_LIMIT_EXCEEDED:
+                    # A retry of the chunk meets the same quota or limit.
+                    chunk.status = "failed"
+                    raise DatasetException(f"Upload failed: {re.user_message}") from re
                 if (
                     re.response.status_code in DatasetApi.FLOW_PERMANENT_ERRORS
                     or chunk.retries > max_chunk_retries
