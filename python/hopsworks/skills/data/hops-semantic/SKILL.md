@@ -186,6 +186,7 @@ df = sales.query(
     dataframe_type="pandas",                                  # or polars, pyarrow, python
 )
 df = sales.query(saved_query="revenue_by_country")
+df = sales.query(saved_query="revenue_by_country", max_rows=500)   # at most 500 rows come back
 sql = sales.sql("SELECT AGG(revenue) FROM orders")            # the compiled Trino SQL, nothing runs
 
 result = sales.execute("SELECT status, AGG(revenue) FROM orders GROUP BY 1")   # the same query, with how it was answered

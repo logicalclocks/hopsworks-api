@@ -283,6 +283,40 @@ class TestScaffoldNames:
     def test_a_name_that_is_not_a_plain_column_is_quoted(self, raw, identifier):
         assert semantic._column(raw) == identifier
 
+    # The names sqlglot 30.40's Trino dialect reads as a function without parentheses
+    # (its parser's NO_PAREN_FUNCTIONS and NO_PAREN_FUNCTION_PARSERS) or refuses as a bare
+    # column, which the UI's catalog quotes too. sqlglot is not a dependency of the
+    # client, so the list is fixed here.
+    NOT_A_BARE_COLUMN = [
+        "connect_by_root",
+        "current_catalog",
+        "current_date",
+        "current_path",
+        "current_schema",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "glob",
+        "ilike",
+        "localtime",
+        "localtimestamp",
+        "lock",
+        "notnull",
+        "partitioned_by",
+        "regexp",
+        "returning",
+        "rlike",
+        "uncache",
+        "xor",
+        "any",
+        "case",
+    ]
+
+    @pytest.mark.parametrize("name", NOT_A_BARE_COLUMN)
+    def test_a_name_trino_reads_as_no_column_is_quoted(self, name):
+        assert semantic._column(name) == f'"{name}"'
+        assert semantic._element_name(name) == f"{name}_value"
+
     @pytest.mark.parametrize(
         "feature_groups",
         [

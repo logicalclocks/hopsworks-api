@@ -133,7 +133,10 @@ def test_delete_declined_keeps_the_project(sl):
 @pytest.mark.parametrize(
     ("serving", "expected"),
     [
-        (SemanticServing(build_id=12), {"build_id": 12, "stale": False}),
+        (
+            SemanticServing(build_id=12, session_seconds=60),
+            {"build_id": 12, "stale": False, "session_seconds": 60},
+        ),
         (SemanticLayerException("no build"), None),
     ],
 )

@@ -19,6 +19,7 @@ from hopsworks_common.semantic_layer import (
     SemanticExport,
     SemanticIssue,
     SemanticProject,
+    SemanticServing,
 )
 
 
@@ -1029,17 +1030,35 @@ class TestTest:
         sales.query.assert_not_called()
         assert "hops semantic promote sales 13" in result.output
 
-    def test_refuses_while_the_gateway_serves_another_build(self, sales, mocker):
-        mocker.patch("hopsworks.cli.commands.semantic.time.sleep")
-        mocker.patch("hopsworks.cli.commands.semantic._SERVING_WAIT_SECONDS", 0)
+    @pytest.mark.parametrize(
+        ("session_seconds", "waited"),
+        [(None, 90), (300, 330)],
+        ids=["default", "advertised"],
+    )
+    def test_refuses_while_the_gateway_serves_another_build(
+        self, sales, mocker, session_seconds, waited
+    ):
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        # Only the command's clock: patching time.sleep would also count the sleeps of other threads.
+        mocker.patch(
+            "hopsworks.cli.commands.semantic.time",
+            mock.Mock(monotonic=lambda: clock[0], sleep=sleep),
+        )
         sales.compile.return_value = SemanticBuild(id=12, status="VALID")
-        sales.serving.return_value = mock.MagicMock(build_id=11)
+        sales.serving.return_value = SemanticServing(
+            build_id=11, session_seconds=session_seconds
+        )
 
         result = _run("test", "sales")
 
         assert result.exit_code == 1
         sales.query.assert_not_called()
-        assert "still serves build 11, not build 12" in result.output
+        assert f"still serves build 11, not build 12, after {waited} s" in result.output
+        assert waited <= clock[0] < waited + 5
 
     def test_stops_at_an_invalid_build(self, sales):
         sales.compile.side_effect = SemanticBuildException("sales", _invalid_build())

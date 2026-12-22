@@ -269,20 +269,23 @@ def _run_query(
         _frame_csv,
     )
 
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise _Refused(f"limit must be a whole number of 1 or more, not {limit!r}.")
     sp = _semantic_project(semantic_project)
     with _query_span(semantic_project) as record:
-        result = sp.execute(sql, saved_query=saved_query, dataframe_type="pandas")
+        result = sp.execute(
+            sql, saved_query=saved_query, dataframe_type="pandas", max_rows=limit
+        )
         record(result)
     notes = []
     rows = result.rows
-    if len(rows) > limit:
+    # A result that exactly fills the limit is flagged too, so the flag is not proof of more.
+    if result.truncated and len(rows) >= limit:
         notes.append(
-            f"the query returned {len(rows)} rows and these are the first {limit}. "
+            f"these are the first {limit} rows, and the query may have more. "
             "Add a LIMIT, a WHERE clause or group by less to see the rest."
         )
-        rows = rows.head(limit)
-    if result.truncated:
-        # A result that exactly fills the limit is flagged too, so the flag is not proof of more.
+    elif result.truncated:
         notes.append(
             "the result reached the semantic layer's row limit, so there may be more "
             "rows than it returned. Narrow the query with a WHERE clause, a LIMIT or "
@@ -453,7 +456,7 @@ def query_semantic_layer(semantic_project: str, sql: str, limit: int = 100) -> s
     Args:
         semantic_project: name of the semantic project.
         sql: one SELECT statement over the tables and fields of get_semantic_catalog.
-        limit: maximum number of rows returned to you; the statement's own LIMIT bounds what is computed.
+        limit: maximum number of rows returned to you, 1 or more; the statement's own LIMIT bounds what is computed.
     """
     return _answer(lambda: _run_query(semantic_project, limit, sql=sql))
 
@@ -467,7 +470,7 @@ def run_saved_query(semantic_project: str, name: str, limit: int = 100) -> str:
     Args:
         semantic_project: name of the semantic project.
         name: name of the saved query, from list_saved_queries.
-        limit: maximum number of rows returned to you.
+        limit: maximum number of rows returned to you, 1 or more.
     """
     return _answer(lambda: _run_query(semantic_project, limit, saved_query=name))
 

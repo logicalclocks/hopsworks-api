@@ -11,8 +11,8 @@ They act on the logged-in project and take the semantic project's name; the pare
 | `search_semantic_layer` | CSV of id, type, label, description, parent, score for some words; `types` (`Dataset`, `Calculation`, `Metric`, `Relationship`, `Page`, ...), `limit`, `offset` |
 | `get_semantic_objects` | JSON of the definitions behind ids, such as `dataset:orders` or `metric:engagement:orders_per_session` |
 | `list_saved_queries` | CSV of name, label, description, columns, sql |
-| `query_semantic_layer` | CSV rows of one MetricFlow SQL statement, `limit` 100 by default, cut at 50,000 characters |
-| `run_saved_query` | CSV rows of a saved query by name, `limit` 100 by default |
+| `query_semantic_layer` | CSV rows of one MetricFlow SQL statement, at most `limit` (100 by default, 1 or more) as the gateway returns them, cut at 50,000 characters |
+| `run_saved_query` | CSV rows of a saved query by name, at most `limit` (100 by default, 1 or more) |
 | `get_compiled_sql` | the Trino SQL a statement compiles to, without running it: to check a statement or explain an answer |
 | `list_exports` | CSV of each export's feature group, keys, schedule, lookback and last run (status, rows, message) |
 | `list_query_history` | CSV of the newest queries run on the semantic project over any API: surface, status, duration, rows, cache, error, request |

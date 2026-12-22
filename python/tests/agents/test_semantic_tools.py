@@ -137,7 +137,7 @@ def test_a_bound_query_runs_the_statement_and_returns_csv(project, sales):
 
     assert text == "country,revenue\nSE,10.5\n,2.0\n"
     sales.execute.assert_called_once_with(
-        STATEMENT, saved_query=None, dataframe_type="pandas"
+        STATEMENT, saved_query=None, dataframe_type="pandas", max_rows=100
     )
 
 
@@ -150,19 +150,32 @@ def test_a_saved_query_runs_by_name(project, sales):
 
     assert text == "revenue\n1.0\n"
     sales.execute.assert_called_once_with(
-        None, saved_query="revenue_by_country", dataframe_type="pandas"
+        None, saved_query="revenue_by_country", dataframe_type="pandas", max_rows=100
     )
 
 
-def test_more_rows_than_the_limit_are_cut_and_say_so(project, sales):
-    sales.execute.return_value = SemanticQueryResult(rows=pd.DataFrame({"n": range(5)}))
+def test_the_limit_bounds_the_rows_the_gateway_returns_and_a_cut_says_so(
+    project, sales
+):
+    sales.execute.return_value = SemanticQueryResult(
+        rows=pd.DataFrame({"n": range(2)}), truncated=True
+    )
 
     rows, notes = semantic.split_notes(
         semantic.query_semantic_layer("sales", STATEMENT, limit=2)
     )
 
+    assert sales.execute.call_args.kwargs["max_rows"] == 2
     assert rows == "n\n0\n1\n"
-    assert len(notes) == 1 and "returned 5 rows" in notes[0]
+    assert len(notes) == 1 and "first 2 rows" in notes[0]
+
+
+@pytest.mark.parametrize("limit", [0, -5, 1.5, True])
+def test_a_limit_below_one_is_refused_before_the_query(project, sales, limit):
+    text = semantic.query_semantic_layer("sales", STATEMENT, limit=limit)
+
+    assert "limit must be a whole number of 1 or more" in text
+    sales.execute.assert_not_called()
 
 
 def test_an_answer_from_an_older_build_says_so(project, sales):

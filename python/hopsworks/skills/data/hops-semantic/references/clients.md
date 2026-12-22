@@ -50,7 +50,7 @@ curl -s -H "Authorization: ApiKey $HOPSWORKS_API_KEY" -H "Accept: text/csv" \
 | `GET search` | `q`, `limit` (1 to 100), `offset`, `type` (repeat) | `{results, total, next_offset}` |
 | `GET objects` | `id` (repeat, 1 to 100) | `{objects: {<id>: {...} or null}}` |
 | `POST sql` | `{sql}` or `{savedQuery}` | `{sql, columns, featureGroupIds}`: the compiled statement |
-| `POST query` | `{sql}` or `{savedQuery}`, `cache` (default true) | JSON `{columns, rows, rowCount, truncated, sql}`; Arrow IPC with `Accept: application/vnd.apache.arrow.stream`; CSV with `Accept: text/csv` |
+| `POST query` | `{sql}` or `{savedQuery}`, `cache` (default true), `maxRows` (optional, 1 or more: the most rows answered, below the gateway's own cap) | JSON `{columns, rows, rowCount, truncated, sql}`; Arrow IPC with `Accept: application/vnd.apache.arrow.stream`; CSV with `Accept: text/csv` |
 
 JSON answers carry `buildId` and `stale`; a query answer's headers say `X-Semantic-Cache`, `X-Semantic-Truncated`, `X-Semantic-Build` and `X-Semantic-Stale`.
 

@@ -413,17 +413,33 @@ def test_query_semantic_layer_runs_the_statement_and_returns_csv(tools, sl, sale
 
     assert _rows(text) == [["country", "revenue"], ["SE", "100.5"]]
     sales.execute.assert_called_once_with(
-        STATEMENT, saved_query=None, dataframe_type="pandas"
+        STATEMENT, saved_query=None, dataframe_type="pandas", max_rows=100
     )
 
 
-def test_more_rows_than_the_limit_are_cut_and_say_so(tools, sl, sales):
-    sales.execute.return_value = _ran({"n": range(5)})
+def test_the_limit_bounds_the_rows_the_gateway_returns_and_a_cut_says_so(
+    tools, sl, sales
+):
+    sales.execute.return_value = _ran({"n": range(2)}, truncated=True)
 
     text = _call(tools.query_semantic_layer("sales", STATEMENT, limit=2))
 
-    assert text.splitlines()[:3] == ["n", "0", "1"]
-    assert text.splitlines()[-1].startswith("... the first 2 of 5 rows")
+    assert sales.execute.call_args.kwargs["max_rows"] == 2
+    assert text.splitlines() == [
+        "n",
+        "0",
+        "1",
+        "... the first 2 rows, and there may be more: add a LIMIT, a WHERE clause "
+        "or group by less to see the rest.",
+    ]
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_limit_below_one_is_refused_before_the_query(tools, sl, sales, limit):
+    with pytest.raises(ValueError, match="limit must be a whole number of 1 or more"):
+        _call(tools.query_semantic_layer("sales", STATEMENT, limit=limit))
+
+    sales.execute.assert_not_called()
 
 
 @pytest.mark.parametrize("call", ["statement", "saved_query"])
@@ -446,15 +462,6 @@ def test_a_complete_result_has_no_notice(tools, sl, sales):
     assert _call(tools.query_semantic_layer("sales", STATEMENT)) == "n\n0\n1\n2\n"
 
 
-def test_a_cut_result_past_the_tools_limit_says_both(tools, sl, sales):
-    sales.execute.return_value = _ran({"n": range(3)}, truncated=True)
-
-    lines = _call(tools.query_semantic_layer("sales", STATEMENT, limit=2)).splitlines()
-
-    assert lines[3].startswith("... the first 2 of 3 rows")
-    assert "row limit, 3 rows" in lines[4]
-
-
 def test_run_saved_query_runs_it_off_the_event_loop_and_returns_csv(tools, sl, sales):
     callers = []
 
@@ -468,7 +475,7 @@ def test_run_saved_query_runs_it_off_the_event_loop_and_returns_csv(tools, sl, s
 
     assert _rows(text) == [["country", "revenue"], ["SE", "10.0"]]
     sales.execute.assert_called_once_with(
-        None, saved_query="revenue_by_country", dataframe_type="pandas"
+        None, saved_query="revenue_by_country", dataframe_type="pandas", max_rows=100
     )
     assert callers[0] is not threading.main_thread()
 

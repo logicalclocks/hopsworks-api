@@ -229,10 +229,12 @@ class SemanticServing:
 
     `build_id` is that build.
     `stale` is set while it is older than the project's newest compile, because that compile is invalid or still running.
+    `session_seconds` is how long the gateway keeps each caller's view of the project, which a newly served build can take to show; `None` when the gateway does not say.
     """
 
     build_id: int | None = None
     stale: bool = False
+    session_seconds: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1072,7 +1074,7 @@ class SemanticProject:
     def serving(self) -> SemanticServing:
         """The build the gateway answers this project's queries from, and whether a newer compile is pending or invalid.
 
-        The gateway keeps each caller's view of the project for up to a minute, so a newly served build can take that long to show.
+        The gateway keeps each caller's view of the project for up to `session_seconds` of the answer, a minute by default, so a newly served build can take that long to show.
 
         Returns:
             The serving build.
@@ -1132,11 +1134,13 @@ class SemanticProject:
             "default", "pandas", "polars", "pyarrow", "python"
         ] = "default",
         as_member: str | None = None,
+        max_rows: int | None = None,
     ) -> pd.DataFrame | pl.DataFrame | pa.Table | list[dict[str, Any]]:
         """Run a MetricFlow SQL statement or a saved query on the query engine, as the caller, and return its rows.
 
         Results come back as an Arrow stream when `pyarrow` is installed, which keeps column types, and as JSON otherwise.
         The gateway caps the number of rows it returns, and a result that may have been cut by the cap logs a warning.
+        `max_rows` lowers that cap for one query, without a warning when the result reaches it.
         The gateway may answer a repeated query from its result cache, which drops a result once a feature group the query reads has a new commit; a change of the caller's access reaches the cache within a minute.
         [`execute`][hopsworks_common.semantic_layer.SemanticProject.execute] runs the same query and also returns its compiled SQL, the build that answered and whether the result was cut or came from the cache.
 
@@ -1165,16 +1169,22 @@ class SemanticProject:
             as_member:
                 A member token to run the query as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
                 The rows are then what that member may read.
+            max_rows:
+                The most rows the gateway returns, 1 or more, below its own cap; `None` for the gateway's cap alone.
+                It bounds what the gateway sends back, keeping the statement's order; a `LIMIT` in the statement also bounds what the query engine computes.
+                [`execute`][hopsworks_common.semantic_layer.SemanticProject.execute] says whether the result was cut.
 
         Returns:
             The rows, one column per expression the statement selects.
 
         Raises:
-            ValueError: For an unknown `dataframe_type`, or unless exactly one of `sql` and `saved_query` is given.
+            ValueError: For an unknown `dataframe_type`, a `max_rows` below 1, or unless exactly one of `sql` and `saved_query` is given.
             ModuleNotFoundError: When `dataframe_type` is `polars` or `pyarrow` and that package is not installed.
             hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the statement, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again; with status 401 when the gateway does not accept `as_member`.
         """
-        return self._run(sql, saved_query, cache, dataframe_type, as_member).rows
+        return self._run(
+            sql, saved_query, cache, dataframe_type, as_member, max_rows
+        ).rows
 
     @public
     @usage._method_logger
@@ -1188,6 +1198,7 @@ class SemanticProject:
             "default", "pandas", "polars", "pyarrow", "python"
         ] = "default",
         as_member: str | None = None,
+        max_rows: int | None = None,
     ) -> SemanticQueryResult:
         """Run a query as [`query`][hopsworks_common.semantic_layer.SemanticProject.query] does, and return its rows together with what the gateway says about the run.
 
@@ -1209,16 +1220,17 @@ class SemanticProject:
             cache: Whether the gateway may answer from its result cache; `False` always runs the query on the engine.
             dataframe_type: `pandas`, which `default` means too, `polars`, `pyarrow`, or `python` for a list of rows, each a dict keyed by column name.
             as_member: A member token to run the query as, as for [`catalog`][hopsworks_common.semantic_layer.SemanticProject.catalog].
+            max_rows: The most rows the gateway returns, 1 or more, as for `query`; `truncated` is set when the result had more, and also when it has exactly that many from an Arrow answer.
 
         Returns:
             The rows, and the compiled SQL, build, staleness, truncation and cache outcome of the run.
 
         Raises:
-            ValueError: For an unknown `dataframe_type`, or unless exactly one of `sql` and `saved_query` is given.
+            ValueError: For an unknown `dataframe_type`, a `max_rows` below 1, or unless exactly one of `sql` and `saved_query` is given.
             ModuleNotFoundError: When `dataframe_type` is `polars` or `pyarrow` and that package is not installed.
             hopsworks.client.exceptions.SemanticLayerException: If the gateway refuses the statement, the query engine fails to run it, or the result stops before its end, in which case no rows are returned and the query can be run again; with status 401 when the gateway does not accept `as_member`.
         """
-        return self._run(sql, saved_query, cache, dataframe_type, as_member)
+        return self._run(sql, saved_query, cache, dataframe_type, as_member, max_rows)
 
     def _run(
         self,
@@ -1227,14 +1239,23 @@ class SemanticProject:
         cache: bool,
         dataframe_type: str,
         as_member: str | None,
+        max_rows: int | None = None,
     ) -> SemanticQueryResult:
         if dataframe_type not in _DATAFRAME_TYPES:
             raise ValueError(
                 f"dataframe_type {dataframe_type!r} is not one of {', '.join(_DATAFRAME_TYPES)}."
             )
+        if max_rows is not None and (
+            isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1
+        ):
+            raise ValueError(
+                f"max_rows must be a whole number of 1 or more, not {max_rows!r}."
+            )
         request = _statement(sql, saved_query)
         if not cache:
             request["cache"] = False
+        if max_rows is not None:
+            request["maxRows"] = max_rows
         result, answered = self._semantic_layer_api._execute(
             self, request, arrow=HAS_PYARROW, as_member=as_member
         )
@@ -1596,6 +1617,7 @@ class MemberSemanticProject:
         dataframe_type: Literal[
             "default", "pandas", "polars", "pyarrow", "python"
         ] = "default",
+        max_rows: int | None = None,
     ) -> pd.DataFrame | pl.DataFrame | pa.Table | list[dict[str, Any]]:
         """[`SemanticProject.query`][hopsworks_common.semantic_layer.SemanticProject.query] as the bound member: the rows are those the member may read.
 
@@ -1604,6 +1626,7 @@ class MemberSemanticProject:
             saved_query: Name of a saved query, instead of `sql`.
             cache: Whether the gateway may answer from its result cache.
             dataframe_type: `pandas`, which `default` means too, `polars`, `pyarrow`, or `python` for a list of rows.
+            max_rows: The most rows the gateway returns, 1 or more; `None` for the gateway's own cap.
 
         Returns:
             The rows, one column per expression the statement selects.
@@ -1614,6 +1637,7 @@ class MemberSemanticProject:
             cache=cache,
             dataframe_type=dataframe_type,
             as_member=self._token,
+            max_rows=max_rows,
         )
 
     @public
@@ -1626,6 +1650,7 @@ class MemberSemanticProject:
         dataframe_type: Literal[
             "default", "pandas", "polars", "pyarrow", "python"
         ] = "default",
+        max_rows: int | None = None,
     ) -> SemanticQueryResult:
         """[`SemanticProject.execute`][hopsworks_common.semantic_layer.SemanticProject.execute] as the bound member.
 
@@ -1634,6 +1659,7 @@ class MemberSemanticProject:
             saved_query: Name of a saved query, instead of `sql`.
             cache: Whether the gateway may answer from its result cache.
             dataframe_type: `pandas`, which `default` means too, `polars`, `pyarrow`, or `python` for a list of rows.
+            max_rows: The most rows the gateway returns, 1 or more; `None` for the gateway's own cap.
 
         Returns:
             The rows, and the compiled SQL, build, staleness, truncation and cache outcome of the run.
@@ -1644,6 +1670,7 @@ class MemberSemanticProject:
             cache=cache,
             dataframe_type=dataframe_type,
             as_member=self._token,
+            max_rows=max_rows,
         )
 
 

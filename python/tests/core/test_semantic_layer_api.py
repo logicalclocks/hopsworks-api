@@ -16,6 +16,7 @@
 
 import copy
 import datetime
+import io
 import json
 import logging
 import threading
@@ -1160,6 +1161,127 @@ class TestGateway:
         assert http._session.request.call_count == 2
         assert http._auth._token == "new"
 
+    def test_the_query_timeout_a_gateway_advertises_sizes_later_reads(
+        self, http, sales
+    ):
+        http._session.request.return_value = _response(
+            body=CATALOG_JSON,
+            headers={
+                "X-Semantic-Query-Timeout-Seconds": "900",
+                "X-Semantic-Session-Seconds": "180",
+            },
+        )
+
+        sales.catalog()
+        first = _gateway_call(http)[2]["timeout"]
+        serving = sales.serving()
+        second = _gateway_call(http)[2]["timeout"]
+
+        assert first[1] == semantic_layer_api._QUERY_TIMEOUT_SECONDS + 120
+        assert second == (first[0], 900 + 120)
+        assert serving.session_seconds == 180
+        assert sales._semantic_layer_api._session_seconds() == 180
+
+    @pytest.mark.parametrize("value", ["", "soon", "-5", "0"])
+    def test_a_missing_or_malformed_advertised_setting_keeps_the_default(
+        self, http, sales, value
+    ):
+        http._session.request.return_value = _response(
+            body=CATALOG_JSON, headers={"X-Semantic-Query-Timeout-Seconds": value}
+        )
+
+        sales.catalog()
+        sales.catalog()
+
+        assert _gateway_call(http)[2]["timeout"][1] == 300 + 120
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            requests.exceptions.ReadTimeout("read timed out"),
+            requests.exceptions.ConnectionError("connection refused"),
+        ],
+        ids=["read_timeout", "connection_error"],
+    )
+    def test_a_request_without_an_answer_is_a_semantic_layer_error(
+        self, http, sales, failure
+    ):
+        http._session.request.side_effect = failure
+
+        with pytest.raises(SemanticLayerException) as err:
+            sales.catalog()
+
+        assert err.value.__cause__ is failure
+        message = str(err.value)
+        assert "https://hopsworks.example.com:443" in message
+        assert "'sales'" in message
+        assert "30 s to connect and 420 s" in message
+
+
+class TestBusyGateway:
+    BUSY = {"errorCode": "SEMANTIC_LAYER_BUSY", "errorMsg": "retry shortly"}
+
+    @pytest.fixture
+    def slept(self, mocker):
+        """The pauses the client takes, on its own clock, which the pauses advance."""
+        clock = [0.0]
+        pauses = []
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            clock[0] += seconds
+
+        mocker.patch.object(
+            semantic_layer_api,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
+        )
+        return pauses
+
+    def test_a_busy_gateway_is_asked_again_until_it_answers(self, http, sales, slept):
+        http._session.request.side_effect = [
+            _response(status=503, body=self.BUSY),
+            _response(status=503, body=self.BUSY),
+            _response(body=CATALOG_JSON),
+        ]
+
+        assert sales.catalog() == CATALOG_JSON
+
+        assert http._session.request.call_count == 3
+        assert len(slept) == 2
+        assert 0.5 <= slept[0] <= 1 and 1 <= slept[1] <= 2
+
+    def test_a_gateway_still_busy_after_the_retry_window_raises_busy(
+        self, http, sales, slept
+    ):
+        http._session.request.return_value = _response(status=503, body=self.BUSY)
+
+        with pytest.raises(SemanticLayerException) as err:
+            sales.query(REVENUE)
+
+        assert err.value.error_code == "SEMANTIC_LAYER_BUSY"
+        assert sum(slept) <= semantic_layer_api._BUSY_RETRY_SECONDS
+        assert max(slept) <= semantic_layer_api._BUSY_MAX_PAUSE_SECONDS
+        assert http._session.request.call_count == len(slept) + 1
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            _response(status=503, body={"errorCode": "SEMANTIC_LAYER_UNAVAILABLE"}),
+            _response(status=503, content=b"<html>Service Unavailable</html>"),
+            _response(status=500, body={"errorCode": "SEMANTIC_LAYER_BUSY"}),
+        ],
+        ids=["another_503", "an_ingress_page", "not_a_503"],
+    )
+    def test_another_refusal_is_not_asked_again(self, http, sales, slept, refusal):
+        http._session.request.return_value = refusal
+
+        with pytest.raises(SemanticLayerException):
+            sales.catalog()
+
+        assert http._session.request.call_count == 1
+        assert slept == []
+
     def test_the_catalog_of_one_table(self, http, sales):
         http._session.request.return_value = _response(body=CATALOG_JSON)
 
@@ -1440,12 +1562,16 @@ class TestMemberToken:
         http._session.request.return_value = _response(body=self.ANSWER)
 
         rows = sales.for_member(self.TOKEN).query(
-            saved_query="revenue_by_country", cache=False, dataframe_type="python"
+            saved_query="revenue_by_country",
+            cache=False,
+            dataframe_type="python",
+            max_rows=5,
         )
 
         assert json.loads(_gateway_call(http)[2]["data"]) == {
             "savedQuery": "revenue_by_country",
             "cache": False,
+            "maxRows": 5,
         }
         assert rows == [{"revenue": 1.0}]
 
@@ -2106,8 +2232,75 @@ class TestExecute:
             json.loads(c.kwargs["data"]) for c in http._session.request.call_args_list
         ] == [{"sql": REVENUE}] * 2
 
+    @pytest.mark.parametrize(
+        ("rows", "truncated"),
+        [(2, True), (1, False)],
+        ids=["filled", "below"],
+    )
+    def test_max_rows_bounds_the_answer_and_filling_it_is_truncated_quietly(
+        self, http, sales, caplog, rows, truncated
+    ):
+        http._session.request.return_value = self._arrow(
+            rows=rows, **{"X-Semantic-Max-Rows": "1000000"}
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = sales.execute(REVENUE, max_rows=2)
+
+        assert json.loads(_gateway_call(http)[2]["data"]) == {
+            "sql": REVENUE,
+            "maxRows": 2,
+        }
+        assert result.truncated is truncated
+        assert caplog.text == ""
+
+    def test_a_gateway_cap_below_max_rows_still_warns(self, http, sales, caplog):
+        http._session.request.return_value = self._arrow(
+            rows=2, **{"X-Semantic-Max-Rows": "2"}
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = sales.execute(REVENUE, max_rows=10)
+
+        assert result.truncated is True
+        assert "gateway's row limit of 2 rows" in caplog.text
+
+    def test_a_json_answer_cut_at_max_rows_is_truncated_quietly(
+        self, http, sales, mocker, caplog
+    ):
+        mocker.patch("hopsworks_common.semantic_layer.HAS_PYARROW", False)
+        http._session.request.return_value = _response(
+            body={**TestQuery.JSON_RESULT, "rowCount": 2, "truncated": True}
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = sales.execute(REVENUE, max_rows=2)
+
+        assert result.truncated is True
+        assert caplog.text == ""
+
+    @pytest.mark.parametrize("max_rows", [0, -1, 2.5, True, "10"])
+    def test_max_rows_below_one_fails_before_any_request(self, http, sales, max_rows):
+        with pytest.raises(ValueError, match="max_rows"):
+            sales.query(REVENUE, max_rows=max_rows)
+
+        http._session.request.assert_not_called()
+
 
 class TestArrowAnswerRead:
+    def test_the_body_is_read_from_the_connection_and_never_held_whole(
+        self, http, sales
+    ):
+        response = _response(content_type=ARROW)
+        response._content, response._content_consumed = False, False
+        response.raw = io.BytesIO(_STREAM)
+        http._session.request.return_value = response
+
+        table = sales.query(REVENUE, dataframe_type="pyarrow")
+
+        assert table == TEN_ROWS
+        assert response._content is False, "the body was read into memory whole"
+
     def test_a_complete_answer_in_several_chunks_returns_every_row(
         self, gateway, sales
     ):
@@ -2265,7 +2458,9 @@ class TestExports:
         exports = sales.exports()
 
         http._send_request.assert_called_with(
-            "GET", ["project", 119, "semantic", "projects", 7, "exports"]
+            "GET",
+            ["project", 119, "semantic", "projects", 7, "exports"],
+            timeout=semantic_layer_api._CONTROL_PLANE_TIMEOUT,
         )
         assert exports == [SemanticExport.from_response_json(EXPORT_JSON)]
         assert (exports[0].primary_key, exports[0].event_time) == (
@@ -2488,6 +2683,11 @@ class TestExportJob:
     def _queried(http):
         return [c for c in http._session.request.call_args_list if c.args[0] == "POST"]
 
+    @staticmethod
+    def _no_serving_wait(mocker):
+        mocker.patch.object(semantic_layer_api, "_SESSION_SECONDS", 0)
+        mocker.patch.object(semantic_layer_api, "_EXPORT_SERVING_MARGIN_SECONDS", 0)
+
     def test_the_feature_groups_the_query_read_are_reported_as_parents(self, http, job):
         job.headers = {**job.headers, "X-Semantic-Feature-Groups": "11,12"}
 
@@ -2568,7 +2768,7 @@ class TestExportJob:
         self, http, job, mocker, unserved
     ):
         unserved(job)
-        mocker.patch.object(semantic_layer_api, "_EXPORT_SERVING_SECONDS", 0)
+        self._no_serving_wait(mocker)
 
         with pytest.raises(
             SemanticLayerException, match="still serves another definition"
@@ -2583,7 +2783,7 @@ class TestExportJob:
         self, http, job, mocker
     ):
         del job.headers["X-Semantic-Definition"]
-        mocker.patch.object(semantic_layer_api, "_EXPORT_SERVING_SECONDS", 0)
+        self._no_serving_wait(mocker)
 
         with pytest.raises(
             SemanticLayerException, match="still serves another definition"
@@ -2623,7 +2823,7 @@ class TestExportJob:
 
     def test_a_definition_the_gateway_never_serves_fails_the_run(self, job, mocker):
         job.export["definition"] = "b" * 64
-        mocker.patch.object(semantic_layer_api, "_EXPORT_SERVING_SECONDS", 0)
+        self._no_serving_wait(mocker)
 
         with pytest.raises(
             SemanticLayerException, match="still serves another definition"
@@ -2961,6 +3161,134 @@ class TestExportJob:
 
         assert job.reports[0]["status"] == "FAILED"
         assert job.reports[0]["message"] == "HopsFS is down"
+
+    @staticmethod
+    def _failing_reports(http, status, failures):
+        """Raise each of `failures` in turn for the reports of `status`, and count those reports."""
+        answer = http._send_request.side_effect
+        sent = []
+
+        def control_plane(method, path, **kwargs):
+            if path[-1] == "status" and json.loads(kwargs["data"])["status"] == status:
+                sent.append(kwargs)
+                if failures:
+                    raise failures.pop(0)
+            return answer(method, path, **kwargs)
+
+        http._send_request.side_effect = control_plane
+        return sent
+
+    def test_a_status_report_without_an_answer_is_sent_again(self, http, job):
+        sent = self._failing_reports(
+            http,
+            "SUCCEEDED",
+            [
+                RestAPIError("https://h/status", _response(status=503, body={})),
+                requests.exceptions.ReadTimeout("read timed out"),
+            ],
+        )
+
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert report["status"] == "SUCCEEDED"
+        assert len(sent) == 3
+        assert [r["status"] for r in job.reports] == ["SUCCEEDED"]
+        job.fg.insert.assert_called_once()
+
+    def test_a_status_report_the_backend_refuses_is_not_sent_again(self, http, job):
+        sent = self._failing_reports(
+            http,
+            "RUNNING",
+            [RestAPIError("https://h/status", _response(status=404, body={}))],
+        )
+
+        with pytest.raises(RestAPIError):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert len(sent) == 1
+        assert self._queried(http) == []
+
+    def test_a_status_report_that_never_gets_an_answer_gives_up(self, http, job):
+        sent = self._failing_reports(
+            http,
+            "RUNNING",
+            [requests.exceptions.ConnectionError("reset")] * 10,
+        )
+
+        with pytest.raises(requests.exceptions.ConnectionError):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert len(sent) == semantic_layer_api._CONTROL_PLANE_TRIES
+        assert self._queried(http) == []
+
+    def test_every_control_plane_request_of_the_job_is_bounded(self, http, job):
+        semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        calls = http._send_request.call_args_list
+        assert len(calls) == 5, "the project, the exports and three reports"
+        assert all(
+            c.kwargs.get("timeout") == semantic_layer_api._CONTROL_PLANE_TIMEOUT
+            for c in calls
+        )
+
+    @pytest.fixture
+    def clock(self, mocker):
+        """The run's own clock, which its pauses advance, and pauses at their longest."""
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        mocker.patch.object(
+            semantic_layer_api,
+            "time",
+            SimpleNamespace(monotonic=lambda: now[0], sleep=sleep),
+        )
+        mocker.patch.object(
+            semantic_layer_api,
+            "random",
+            SimpleNamespace(uniform=lambda low, high: high),
+        )
+        return now
+
+    def test_a_busy_gateway_is_asked_again_for_up_to_its_query_timeout(
+        self, http, job, clock
+    ):
+        gateway = http._session.request.side_effect
+        busy = [8]
+
+        def answer(method, url, **kwargs):
+            if method == "POST" and busy[0]:
+                busy[0] -= 1
+                return _response(status=503, body={"errorCode": "SEMANTIC_LAYER_BUSY"})
+            return gateway(method, url, **kwargs)
+
+        http._session.request.side_effect = answer
+
+        report = semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert report["status"] == "SUCCEEDED"
+        assert clock[0] > semantic_layer_api._BUSY_RETRY_SECONDS
+        assert len(self._queried(http)) == 9
+
+    def test_the_serving_wait_follows_the_session_the_gateway_advertises(
+        self, http, job, clock
+    ):
+        job.export["definition"] = "b" * 64
+        gateway = http._session.request.side_effect
+
+        def advertising(method, url, **kwargs):
+            response = gateway(method, url, **kwargs)
+            response.headers["X-Semantic-Session-Seconds"] = "300"
+            return response
+
+        http._session.request.side_effect = advertising
+
+        with pytest.raises(SemanticLayerException, match="after 360 s"):
+            semantic_layer_api._run_export(7, "revenue_by_country", 3)
+
+        assert 360 <= clock[0] < 370
+        assert job.reports[-1]["status"] == "FAILED"
 
     def test_a_first_run_failing_after_creating_the_feature_group_reports_it(self, job):
         def insert(frame, write_options):

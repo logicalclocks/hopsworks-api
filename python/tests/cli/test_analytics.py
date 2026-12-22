@@ -2272,6 +2272,7 @@ class _MembersProject:
         cache=True,
         dataframe_type="default",
         as_member=None,
+        max_rows=None,
     ):
         member = self._member("query", as_member)
         if statement.startswith("SELECT DISTINCT region"):

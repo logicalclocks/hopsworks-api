@@ -90,8 +90,10 @@ def _parse_tags(
     return tags or None
 
 
-# The gateway caches each caller's session for up to a minute; a little longer covers the request.
-_SERVING_WAIT_SECONDS = 90
+# How long past the gateway's session cache, a minute when the gateway does not say, a test waits
+# for the gateway to serve the build it compiled.
+_SESSION_SECONDS = 60
+_SERVING_MARGIN_SECONDS = 30
 _SERVING_POLL_SECONDS = 5
 # Where init clones a repository, and writes a scaffold unless --path names another directory.
 _SEMANTIC_DIR = "Resources/semantic"
@@ -1558,14 +1560,15 @@ def _metric_names(
     return names
 
 
-def _await_serving(sp: SemanticProject, build_id: int) -> int:
-    """Wait for the gateway to serve `build_id`; return the build it serves when the wait ends."""
-    deadline = time.monotonic() + _SERVING_WAIT_SECONDS
-    served = sp.serving().build_id
-    while served != build_id and time.monotonic() < deadline:
+def _await_serving(sp: SemanticProject, build_id: int) -> tuple[int, int]:
+    """Wait for the gateway to serve `build_id`; return the build it serves when the wait ends, and the seconds the wait could last."""
+    started = time.monotonic()
+    serving = sp.serving()
+    waited = (serving.session_seconds or _SESSION_SECONDS) + _SERVING_MARGIN_SECONDS
+    while serving.build_id != build_id and time.monotonic() < started + waited:
         time.sleep(_SERVING_POLL_SECONDS)
-        served = sp.serving().build_id
-    return served
+        serving = sp.serving()
+    return serving.build_id, waited
 
 
 def _outcome(name: str, kind: str, error: Exception | None = None) -> dict[str, Any]:
@@ -1685,14 +1688,14 @@ def test_cmd(
                 sp.current_build_id,
             )
             ctx.exit(1)
-        served = _await_serving(sp, build.id)
+        served, waited = _await_serving(sp, build.id)
         if served != build.id:
             output.error(
                 "The gateway still serves build %s, not build %s, after %s s; "
                 "run the test again once it serves the new build.",
                 served,
                 build.id,
-                _SERVING_WAIT_SECONDS,
+                waited,
             )
             ctx.exit(1)
     listed = sp.list_metrics()
@@ -1813,6 +1816,16 @@ _SQL_KEYWORDS = frozenset(
     varying versioning wednesday when whenever where width_bucket window with within
     without year
     """.split()  # noqa: SIM905 - one word per line would take 368 lines
+) | frozenset(
+    # What sqlglot's Trino dialect (30.40) reads as a function without parentheses, its parser's
+    # NO_PAREN_FUNCTIONS and NO_PAREN_FUNCTION_PARSERS, or refuses as a bare column, the names
+    # the UI's catalog quotes too: unquoted, a column named current_date would read as today's
+    # date in every row.
+    """
+    connect_by_root current_catalog current_date current_path current_schema current_time
+    current_timestamp current_user glob ilike localtime localtimestamp lock notnull
+    partitioned_by regexp returning rlike uncache xor
+    """.split()  # noqa: SIM905
 )
 # Plain YAML scalars that a YAML 1.1 reader takes for a boolean or null rather than a name.
 _YAML_WORDS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false", "null"})

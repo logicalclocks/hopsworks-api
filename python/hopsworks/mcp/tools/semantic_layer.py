@@ -113,19 +113,25 @@ def _query(
     sql: str | None = None,
     saved_query: str | None = None,
 ) -> str:
-    """The first `limit` rows of a query as CSV, then a line for each way the answer is incomplete: rows past `limit`, and a result the gateway's row cap cut."""
+    """The first `limit` rows of a query as CSV, which the gateway cuts there, then a line when the answer may be incomplete: rows past `limit`, or a result the gateway's row cap cut.
+
+    Raises:
+        ValueError: For a `limit` below 1, before the query.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit must be a whole number of 1 or more, not {limit!r}.")
     result = _semantic_project(semantic_project).execute(
-        sql, saved_query=saved_query, dataframe_type="pandas"
+        sql, saved_query=saved_query, dataframe_type="pandas", max_rows=limit
     )
     df = result.rows
-    text = _frame_csv(df.head(limit))
-    if len(df) > limit:
+    text = _frame_csv(df)
+    # An Arrow result that exactly fills the limit is flagged too, so the flag is not proof of more.
+    if result.truncated and len(df) >= limit:
         text += (
-            f"... the first {limit} of {len(df)} rows: "
+            f"... the first {limit} rows, and there may be more: "
             "add a LIMIT, a WHERE clause or group by less to see the rest.\n"
         )
-    if result.truncated:
-        # An Arrow result that exactly fills the cap is flagged too, so the flag is not proof of more.
+    elif result.truncated:
         text += (
             f"... the semantic layer cut the result at its row limit, {len(df)} rows, so there may be more: "
             "narrow the query before drawing a conclusion from it.\n"
@@ -414,7 +420,7 @@ class SemanticLayerTools:
         Parameters:
             semantic_project: Name of the semantic project.
             sql: One SELECT statement over the tables and fields of get_semantic_catalog.
-            limit: Maximum number of rows returned; the statement's own LIMIT bounds what is computed.
+            limit: Maximum number of rows returned, 1 or more; the statement's own LIMIT bounds what is computed.
             ctx: The MCP context, provided automatically.
 
         Returns:
@@ -438,7 +444,7 @@ class SemanticLayerTools:
         Parameters:
             semantic_project: Name of the semantic project.
             name: Name of the saved query, from list_saved_queries.
-            limit: Maximum number of rows returned.
+            limit: Maximum number of rows returned, 1 or more.
             ctx: The MCP context, provided automatically.
 
         Returns:
