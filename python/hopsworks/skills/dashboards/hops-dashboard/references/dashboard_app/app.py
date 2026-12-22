@@ -63,8 +63,11 @@ def create(dashboard: content.Dashboard, runner: data.Runner, gateway: Any) -> F
         return page
 
     @app.get("/health")
-    def health() -> dict:
-        """Readiness: the process serves; the data is checked by the routes that read it."""
+    async def health() -> dict:
+        """Readiness: the process serves; the data is checked by the routes that read it.
+
+        On the event loop, not a server thread, so it answers while slow queries hold all of those.
+        """
         return {"status": "ok"}
 
     @app.get("/")

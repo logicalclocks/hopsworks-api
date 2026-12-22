@@ -1322,3 +1322,146 @@ def test_the_system_test_template_passes_on_the_blueprint(tmp_path):
         root / "app" / "tests" / "test_dashboard.py", "dashboard_system_test"
     )
     template.test_the_dashboard_files_have_no_problems()
+
+
+# region Load and exactness
+
+
+def _slow_runner(rows, release):
+    """The blueprint's runner over a reader that waits for `release`, and the statements it was sent."""
+    sent = []
+
+    def read(statement, params):
+        sent.append(statement)
+        release.wait(10)
+        return rows
+
+    return data.Runner(content.load(BLUEPRINT), read), sent
+
+
+def _together(count, call):
+    """`call()` on `count` threads at once: their results and errors."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(count)
+    return pool, [pool.submit(call) for _ in range(count)]
+
+
+def test_requests_for_the_same_result_share_one_read():
+    release = threading.Event()
+    runner, sent = _slow_runner((["segment"], [("Trade",), ("Retail",)]), release)
+    page = next(iter(runner.dashboard.pages.values()))
+    pool, asked = _together(8, lambda: runner.options(page, "segment"))
+    release.set()
+    assert [f.result(10) for f in asked] == [["Trade", "Retail"]] * 8
+    pool.shutdown()
+    assert len(sent) == 1
+
+
+def test_a_failed_read_fails_its_waiters_and_is_not_kept():
+    runner = data.Runner(content.load(BLUEPRINT), None)
+    release = threading.Event()
+
+    def fail():
+        release.wait(10)
+        raise LookupError("no table")
+
+    pool, asked = _together(4, lambda: runner._cached("k", fail))
+    release.set()
+    assert all(isinstance(f.exception(10), LookupError) for f in asked)
+    pool.shutdown()
+    assert runner._cached("k", lambda: 1) == 1
+
+
+def test_health_answers_while_queries_hold_every_thread():
+    pytest.importorskip("fastapi")
+    import asyncio
+
+    httpx = pytest.importorskip("httpx")
+    release = threading.Event()
+    runner, _ = _slow_runner((["v"], [(1,)]), release)
+    app_module = _load(APP_DIR / "app.py", "dashboard_app_under_load")
+    app = app_module.create(runner.dashboard, runner, None)
+    page = next(iter(runner.dashboard.pages.values()))
+    kpi = next(p for p, panel in page.panels.items() if panel["kind"] == "KPI")
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://app", timeout=30
+        ) as client:
+            asked = [
+                asyncio.create_task(
+                    client.post(f"/api/panels/{page.name}/{kpi}", json={"filters": {}})
+                )
+                for _ in range(60)
+            ]
+            await asyncio.sleep(0.5)
+            health = await asyncio.wait_for(client.get("/health"), 5)
+            release.set()
+            return health, await asyncio.gather(*asked)
+
+    health, answers = asyncio.run(scenario())
+    assert health.json() == {"status": "ok"}
+    assert {a.status_code for a in answers} == {200}
+
+
+def test_the_rest_of_a_split_holds_the_rows_with_no_value():
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (segment TEXT, amount INTEGER)")
+    con.executemany(
+        "INSERT INTO t VALUES (?, ?)", [("Trade", 1), ("Retail", 2), (None, 4)]
+    )
+    request = sql.Aggregate(metrics=["m"], where=[("segment", "NOT IN", ["Trade"])])
+    statement, params = sql.aggregate_sql(
+        "SELECT * FROM t", None, {"m": "sum(amount)"}, request
+    )
+    assert con.execute(statement, params).fetchone() == (6,)
+
+
+def test_a_table_shows_an_id_too_large_for_a_browser_exactly():
+    big = 2**53 + 1
+    runner = data.Runner(
+        content.load(BLUEPRINT),
+        lambda s, p: (["id", "n", "ok"], [(big, 7, True), (-big, None, False)]),
+    )
+    runner.dashboard.queries["ids"] = "SELECT 1"
+    shown = runner._table({"query": "ids"}, sql.Aggregate(metrics=[]))
+    assert shown["rows"] == [[str(big), 7, True], [str(-big), None, False]]
+
+
+def test_a_query_has_a_time_limit_and_a_failure_connects_again(monkeypatch):
+    from types import SimpleNamespace
+
+    from dashboard_runtime import engines
+
+    made = []
+
+    class Cursor:
+        description = [("a",)]
+
+        def execute(self, *args):
+            if len(made) == 1:
+                raise ConnectionError("gone")
+
+        def fetchall(self):
+            return [(1,)]
+
+    def connect(**options):
+        made.append(options)
+        return SimpleNamespace(cursor=Cursor)
+
+    project = SimpleNamespace(
+        name="P", get_trino_api=lambda: SimpleNamespace(connect=connect)
+    )
+    monkeypatch.setattr(engines, "project", lambda: project)
+    sql_rows, _ = engines.readers(content.load(BLUEPRINT))
+    with pytest.raises(ConnectionError):
+        sql_rows("SELECT 1", [])
+    assert sql_rows("SELECT 1", []) == (["a"], [(1,)])
+    assert sql_rows("SELECT 1", []) == (["a"], [(1,)])
+    assert len(made) == 2
+    assert made[0]["session_properties"] == {"query_max_run_time": "120s"}
+
+
+# endregion

@@ -3,7 +3,8 @@
 `Runner` reads through two callables, so tests and `check --live` give it their own:
 `sql_rows(sql, params)` returns `(columns, rows)` from Trino, and
 `semantic_rows(project, **arguments)` returns the rows of `SemanticProject.query` as dicts.
-Results are cached for `connection.yaml`'s `cache_seconds`, keyed by the panel and the filters.
+Results are cached for `connection.yaml`'s `cache_seconds`, keyed by the panel and the filters, and requests
+for the same result at the same time share one read.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from typing import Any, Callable
 
 from . import sql as compile_sql
@@ -26,6 +28,8 @@ MAX_FILTER_VALUES = 50
 MAX_VALUE_LENGTH = 200
 MAX_OPTIONS = 200
 CACHE_ENTRIES = 512
+# The largest whole number a browser reads exactly.
+MAX_EXACT_INT = 2**53 - 1
 
 
 class FilterError(ValueError):
@@ -83,6 +87,7 @@ class Runner:
         self.max_rows = int(connection.get("max_rows") or 5000)
         self.cache_seconds = int(connection.get("cache_seconds", 300))
         self._cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._reads: dict[str, Future] = {}
         self._lock = threading.Lock()
 
     # region Filters
@@ -338,7 +343,7 @@ class Runner:
     def _table(self, panel: dict[str, Any], request: Aggregate) -> dict[str, Any]:
         sql, params = compile_sql.table_sql(self.dashboard.queries[panel["query"]], request, panel.get("time"))
         columns, rows = self._sql_rows(sql, params)
-        return _rows(list(columns), rows, request.limit)
+        return _rows(list(columns), [[_exact(v) for v in row] for row in rows], request.limit)
 
     # endregion
 
@@ -385,18 +390,32 @@ class Runner:
     # endregion
 
     def _cached(self, key: str, compute: Callable[[], Any]) -> Any:
-        now = time.monotonic()
+        """The cached value of `key`, or `compute`'s; callers that ask while it is being computed wait for that one, and get its error if it fails."""
         with self._lock:
             hit = self._cache.get(key)
-            if hit and hit[0] > now:
+            if hit and hit[0] > time.monotonic():
                 self._cache.move_to_end(key)
                 return hit[1]
-        value = compute()
-        if self.cache_seconds:
+            read = self._reads.get(key)
+            mine = read is None
+            if mine:
+                read = self._reads[key] = Future()
+        if not mine:
+            return read.result()
+        try:
+            value = compute()
+        except BaseException as exc:
             with self._lock:
-                self._cache[key] = (now + self.cache_seconds, value)
+                del self._reads[key]
+            read.set_exception(exc)
+            raise
+        with self._lock:
+            del self._reads[key]
+            if self.cache_seconds:
+                self._cache[key] = (time.monotonic() + self.cache_seconds, value)
                 while len(self._cache) > CACHE_ENTRIES:
                     self._cache.popitem(last=False)
+        read.set_result(value)
         return value
 
 
@@ -404,6 +423,11 @@ def _with(request: Aggregate, **changes: Any) -> Aggregate:
     fields = {**request.__dict__, **changes}
     fields["where"] = list(fields["where"])
     return Aggregate(**fields)
+
+
+def _exact(value: Any) -> Any:
+    """A whole number too large for a browser to read exactly, such as an id, as text."""
+    return str(value) if isinstance(value, int) and abs(value) > MAX_EXACT_INT else value
 
 
 def _rows(columns: list[str], rows: list, limit: int) -> dict[str, Any]:

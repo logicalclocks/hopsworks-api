@@ -13,6 +13,9 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     from .content import Dashboard
 
+# The longest a query may queue and run when connection.yaml sets no `query_timeout_seconds`.
+QUERY_TIMEOUT_S = 120
+
 
 @lru_cache(maxsize=1)
 def project():
@@ -28,6 +31,7 @@ def readers(
     """`(sql_rows, semantic_rows)` for `data.Runner`, on a Trino connection per thread."""
     local = threading.local()
     connection = dashboard.connection
+    timeout = int(connection.get("query_timeout_seconds") or QUERY_TIMEOUT_S)
 
     def cursor():
         if getattr(local, "connection", None) is None:
@@ -35,13 +39,20 @@ def readers(
             local.connection = proj.get_trino_api().connect(
                 catalog=connection.get("catalog") or "delta",
                 schema=connection.get("schema") or f"{proj.name.lower()}_featurestore",
+                # Trino's own limit is hours, and each query holds one of the app's threads.
+                session_properties={"query_max_run_time": f"{timeout}s"},
             )
         return local.connection.cursor()
 
     def sql_rows(sql: str, params: list) -> tuple[list[str], list[tuple]]:
-        cur = cursor()
-        cur.execute(sql, params) if params else cur.execute(sql)
-        rows = cur.fetchall()
+        try:
+            cur = cursor()
+            cur.execute(sql, params) if params else cur.execute(sql)
+            rows = cur.fetchall()
+        except Exception:
+            # The next query logs in again, so a changed password or a restarted Trino needs no app restart.
+            local.connection = None
+            raise
         return [d[0] for d in cur.description or []], rows
 
     semantic_projects: dict[str, Any] = {}

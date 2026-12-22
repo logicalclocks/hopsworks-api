@@ -94,7 +94,9 @@ def _conditions(time: str | None, request: Aggregate) -> tuple[list[str], list]:
     for column, op, values in request.where:
         if op not in ("IN", "NOT IN") or not values:
             raise ValueError(f"unsupported filter {op} on {column}")
-        conditions.append(f"{quote(column)} {op} ({', '.join('?' for _ in values)})")
+        condition = f"{quote(column)} {op} ({', '.join('?' for _ in values)})"
+        # NOT IN is unknown for a null, so without this a row with no value would be on neither side of a split.
+        conditions.append(f"({condition} OR {quote(column)} IS NULL)" if op == "NOT IN" else condition)
         params += list(values)
     if request.start is not None or request.end is not None:
         if not time:

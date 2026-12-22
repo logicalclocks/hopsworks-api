@@ -137,6 +137,7 @@ catalog: delta               # the catalog of unqualified tables: delta, hudi or
 schema: ""                   # empty: <project>_featurestore
 cache_seconds: 300           # how long a panel's rows are reused for the same filters
 max_rows: 5000               # the most rows a panel reads
+query_timeout_seconds: 120   # how long a panel's query may queue and run before it fails
 ```
 
 ## theme.yaml

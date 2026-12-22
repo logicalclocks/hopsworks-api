@@ -190,7 +190,7 @@ def _check_connection(connection: Any, problems: list[str]) -> None:
         value = connection.get(key)
         if value not in (None, "") and not (isinstance(value, str) and IDENT.fullmatch(value)):
             problems.append(f"connection.yaml: {key} must be an identifier.")
-    for key, top in (("cache_seconds", 86400), ("max_rows", 50000)):
+    for key, top in (("cache_seconds", 86400), ("max_rows", 50000), ("query_timeout_seconds", 3600)):
         value = connection.get(key)
         if value is not None and not (isinstance(value, int) and 0 <= value <= top):
             problems.append(f"connection.yaml: {key} must be a whole number from 0 to {top}.")
