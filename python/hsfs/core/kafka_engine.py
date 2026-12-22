@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import keyword
 import logging
 import time
 import warnings
@@ -671,7 +670,7 @@ def _dataframe_to_arrow(
 ) -> pa.Table | None:
     """The columns of `dataframe` that `_encode_row` reads, as Arrow holding the values it is handed.
 
-    Returns `None` when pyarrow cannot convert a column, or when `PythonEngine._iter_dataframe_rows` would hand the rows over under other column names.
+    Returns `None` when pyarrow cannot convert a column, or when the dataframe has two columns of the same name.
     """
     import pyarrow as pa
 
@@ -685,14 +684,8 @@ def _dataframe_to_arrow(
     names = feature_group.primary_key if primary_key_only else list(fields)
     names = [name for name in names if name in dataframe.columns]
     is_pandas = HAS_PANDAS and isinstance(dataframe, pd.DataFrame)
-    # itertuples renames columns that are not valid namedtuple fields, so `_encode_row` misses them.
-    if is_pandas and (
-        dataframe.columns.has_duplicates
-        or any(
-            not name.isidentifier() or keyword.iskeyword(name) or name.startswith("_")
-            for name in names
-        )
-    ):
+    # `dataframe[name]` is a frame, not a column, when the name is duplicated.
+    if is_pandas and dataframe.columns.has_duplicates:
         return None
     if is_pandas and any(
         dataframe[name].dtype == object
