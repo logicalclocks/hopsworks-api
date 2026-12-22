@@ -38,7 +38,7 @@ _SECRETS = {
         "private_app_password",
         "client_secret",
     ],
-    "ConfluenceConnector": ["token"],
+    "ConfluenceConnector": ["token", "client_secret"],
     "ElasticsearchConnector": ["password", "api_key", "trust_store_password"],
     "GcsConnector": ["encryption_key"],
     "GmailConnector": ["client_secret", "refresh_token"],
@@ -62,7 +62,13 @@ _SECRETS = {
     "SapHanaConnector": ["password"],
     "SftpConnector": ["password", "private_key", "passphrase"],
     "SharePointConnector": ["client_secret"],
-    "SnowflakeConnector": ["password", "token", "private_key", "passphrase"],
+    "SnowflakeConnector": [
+        "password",
+        "token",
+        "private_key",
+        "passphrase",
+        "client_secret",
+    ],
     "SqlConnector": ["password", "wallet_password"],
     "UnityCatalogConnector": ["access_token", "client_secret"],
 }
