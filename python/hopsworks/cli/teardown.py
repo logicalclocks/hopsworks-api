@@ -845,6 +845,28 @@ def plan(
     return assets, kept
 
 
+def project_role(project: Any) -> str | None:
+    """The caller's role in `project`, such as `Data owner`, or None when Hopsworks lists none.
+
+    Args:
+        project: The project.
+
+    Returns:
+        The role.
+    """
+    from hopsworks_common.core import project_api
+
+    teams = project_api.ProjectApi()._get_project_teams() or []
+    return next(
+        (
+            t.get("teamRole")
+            for t in teams
+            if (t.get("project") or {}).get("id") == getattr(project, "id", None)
+        ),
+        None,
+    )
+
+
 def require_data_owner(project: Any) -> None:
     """Refuse before anything is deleted when the caller is not a Data owner of `project`.
 
@@ -858,17 +880,8 @@ def require_data_owner(project: Any) -> None:
         click.ClickException: when the caller's role in the project is not Data owner.
     """
     import click
-    from hopsworks_common.core import project_api
 
-    teams = project_api.ProjectApi()._get_project_teams() or []
-    role = next(
-        (
-            t.get("teamRole")
-            for t in teams
-            if (t.get("project") or {}).get("id") == getattr(project, "id", None)
-        ),
-        None,
-    )
+    role = project_role(project)
     if role != "Data owner":
         raise click.ClickException(
             f"only a Data owner of {getattr(project, 'name', 'the project')} can delete a "

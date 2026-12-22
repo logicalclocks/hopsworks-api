@@ -4,6 +4,11 @@ This directory is a semantic layer on Hopsworks, built by Claude Code or GitHub 
 `system.yaml` is the specification: the generator program and the feature groups it writes, the metric definitions registered as the semantic project, the totals its metrics must reconcile with, the chat app, the jobs and their schedules, and the decisions the build made.
 The skills **hops-semantic** (the semantic layer) and **hops-analytics** (the `analytics_table` tag and the layers) describe the parts.
 
+## Only a Data owner builds this layer or changes its app
+
+The chat app queries the semantic layer as each member who opens it, which only a Data owner of the project can set up.
+Before a build, or a change to the app, read your role in the project with `hops project list`: when it is not `Data owner`, change nothing and say that a Data owner of the project does it.
+
 ## system.yaml always describes the layer as it is
 
 Every change you make to this layer updates `system.yaml` in the same commit, and records why in `decisions`.

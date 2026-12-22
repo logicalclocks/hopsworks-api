@@ -414,12 +414,13 @@ def factory_run(
     """
     from hopsworks_common.core import factory_api
 
-    session.get_project(ctx)
+    project = session.get_project(ctx)
     definition = factory_api._get(name)
     if not definition.get("enabled", True):
         raise click.ClickException(
             f"the factory {name} is disabled; `hops factory enable {name}` turns it on"
         )
+    _check_semantic_access(name, definition["spec"], project)
     existing = _recorded(slug)
     if change_id and existing is None:
         raise click.ClickException(
@@ -562,6 +563,30 @@ def _check_requires(name: str, spec: dict) -> None:
         raise click.ClickException(
             _needs_platform_intelligence(name, availability.get("reason"))
         )
+
+
+def _check_semantic_access(name: str, spec: dict, project: Any) -> None:
+    """Refuse, before anything is asked, created or resumed, a factory whose system has an app with semantic access when the caller is not a Data owner of `project`.
+
+    The analytics-semantic build and the ontology build, and their clones, create that app, and Hopsworks lets only a Data owner turn semantic access on.
+    """
+    from hopsworks.cli import teardown
+
+    build_spec = spec.get("build") or {}
+    if (
+        build_spec.get("builtin") != "analytics-semantic"
+        and (build_spec.get("answers") or {}).get("system_type") != "ontology"
+    ):
+        return
+    role = teardown.project_role(project)
+    if role == "Data owner":
+        return
+    raise click.ClickException(
+        f"the factory {name} sets up an app that queries the semantic layer as each "
+        f"member who opens it, which only a Data owner of the project {project.name} "
+        f"can do, and your role there is {role or 'unknown'}: ask a Data owner of "
+        f"{project.name} to build it"
+    )
 
 
 # The account variables an app read its LLM from before the project's LLM gateway.

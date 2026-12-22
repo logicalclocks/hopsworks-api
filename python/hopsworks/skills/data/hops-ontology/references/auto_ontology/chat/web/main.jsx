@@ -39,6 +39,11 @@ const ANSWER_HEIGHT = "ontology-answer-height";
 const SESSION_STATE = "ontology_session";
 // The app keeps a token for four minutes after the session's last renewal.
 const RENEW_MS = 60_000;
+// Until the app has given a session, a failed request is sent again after
+// this long, doubled each time, until RENEW_MS takes over.
+const RETRY_MS = 2_000;
+// A request for the session that has not answered in this long has failed.
+const REQUEST_MS = 10_000;
 
 // Light or dark as Hopsworks shows the app around this page: its user menu
 // keeps the choice under these keys, and this page is on its origin.
@@ -65,25 +70,40 @@ function followTheme() {
 // timers the browser may have slowed. The app renews the session it is
 // given while it lives and makes a new one otherwise. A request that fails
 // is not said here: the agent's reply says why the app refused its question.
+// `settled` is set once the first request has ended, with a session or not,
+// within REQUEST_MS.
 function useKeptSession() {
   const [session, setSession] = useState(null);
+  const [settled, setSettled] = useState(false);
   useEffect(() => {
     let current = true;
     let held = null;
+    let retry = null;
+    let wait = RETRY_MS;
     const keep = () =>
       fetch(`${APP}api/agent-chat/turn`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(held ? { session: held } : {}),
+        signal: AbortSignal.timeout(REQUEST_MS),
       })
         .then((response) => (response.ok ? response.json() : null))
+        .catch(() => null)
         .then((kept) => {
-          if (!current || typeof kept?.session !== "string") return;
-          held = kept.session;
-          setSession(kept.session);
-        })
-        .catch(() => {});
+          if (!current) return;
+          if (typeof kept?.session === "string") {
+            held = kept.session;
+            setSession(kept.session);
+          } else if (!held && retry === null && wait < RENEW_MS) {
+            retry = setTimeout(() => {
+              retry = null;
+              keep();
+            }, wait);
+            wait *= 2;
+          }
+          setSettled(true);
+        });
     const shown = () => {
       if (document.visibilityState === "visible") keep();
     };
@@ -93,19 +113,19 @@ function useKeptSession() {
     return () => {
       current = false;
       clearInterval(timer);
+      clearTimeout(retry);
       document.removeEventListener("visibilitychange", shown);
     };
   }, []);
-  return session;
+  return { session, settled };
 }
 
 // The session in the agent's state, which every run sends: put back
 // whenever the state changes, since CopilotKit empties it when the chat
 // opens another conversation.
-function Session() {
+function Session({ session }) {
   const { config, threadId } = useChat();
   const { agent } = useAgent({ agentId: config.agentId, updates: [] });
-  const session = useKeptSession();
   useEffect(() => {
     if (!session) return undefined;
     const put = () => {
@@ -157,8 +177,10 @@ function StartingQuestions() {
 }
 
 // A question the app's search handed over (?ask=), asked once in the
-// conversation the page opens on.
-function HandedOver() {
+// conversation the page opens on: with the session, or without one once the
+// first request for it has failed, so that the agent's reply says why the
+// app refused it rather than the question waiting for good.
+function HandedOver({ session, settled }) {
   const { config, threadId } = useChat();
   const { agent } = useAgent({ agentId: config.agentId });
   const { copilotkit } = useCopilotKit();
@@ -166,9 +188,10 @@ function HandedOver() {
   useEffect(() => {
     const question = new URLSearchParams(location.search).get("ask")?.trim();
     if (!question || asked.current) return undefined;
-    // Once the chat has put the agent on this conversation, with the session.
+    // Once the chat has put the agent on this conversation.
     const waiting = setInterval(() => {
-      if (asked.current || agent.threadId !== threadId || !agent.state?.[SESSION_STATE]) return;
+      const ready = session ? agent.state?.[SESSION_STATE] === session : settled;
+      if (asked.current || agent.threadId !== threadId || !ready) return;
       asked.current = true;
       clearInterval(waiting);
       history.replaceState(null, "", location.pathname);
@@ -176,8 +199,19 @@ function HandedOver() {
       copilotkit.runAgent({ agent }).catch(() => {});
     }, 100);
     return () => clearInterval(waiting);
-  }, [agent, copilotkit, threadId]);
+  }, [agent, copilotkit, threadId, session, settled]);
   return null;
+}
+
+// The session, kept once for both the agent's state and a handed-over question.
+function KeptSession() {
+  const { session, settled } = useKeptSession();
+  return (
+    <>
+      <Session session={session} />
+      <HandedOver session={session} settled={settled} />
+    </>
+  );
 }
 
 const parsed = (value) => {
@@ -263,9 +297,8 @@ document.documentElement.classList.toggle("framed", window.parent !== window);
 
 mount(
   <HopsworksChat components={{ AssistantMessage: Reply }}>
-    <Session />
+    <KeptSession />
     <StartingQuestions />
-    <HandedOver />
     <Steps />
   </HopsworksChat>,
 );

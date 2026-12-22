@@ -6,6 +6,15 @@ Names and shapes are fixed by the HWORKS-3744 contract; nothing here may rename 
 
 ## Before the first phase
 
+Only a Data owner of the project builds an ontology system: its app queries the semantic layer as each member who opens it, which only a Data owner can set up, and `hops factory run ontology` refuses anyone else.
+Check your role first, before any phase or change request:
+
+```bash
+hops project list                            # ROLE of the project marked * in ACTIVE
+```
+
+When it is not `Data owner`, change nothing and set nothing in `system.yaml`: tell the user that only a Data owner of the project can build this ontology system, because its app queries the semantic layer as each member who opens it, and that a Data owner of the project builds it; then stop.
+
 ```bash
 SLUG=<slug>                                  # the system, also the app's name
 SLUG_=${SLUG//-/_}                           # feature groups and the semantic project use underscores

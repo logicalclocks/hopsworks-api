@@ -2801,8 +2801,21 @@ def test_the_chat_page_sends_the_session_the_app_keeps_in_each_runs_state():
     assert 'const SESSION_STATE = "ontology_session";' in page
     assert "agent.setState({ ...agent.state, [SESSION_STATE]: session })" in page
     assert "useAgentContext" not in page
-    # The question handed over from the app's search waits for the session.
-    assert "!agent.state?.[SESSION_STATE]" in page
+    # The question handed over from the app's search waits for the session, or is asked
+    # without one once the first request for it has ended, so the agent's refusal shows.
+    assert (
+        "const ready = session ? agent.state?.[SESSION_STATE] === session : settled;"
+        in page
+    )
+    assert "setSettled(true);" in page
+    assert "<HandedOver session={session} settled={settled} />" in page
+    # A failed first request is sent again well before the next renewal, and one that
+    # never answers fails within seconds, so a handed-over question waits that long at most.
+    retry = re.search(r"const RETRY_MS = ([\d_]+);", page).group(1)
+    assert int(retry.replace("_", "")) < int(renew.replace("_", ""))
+    assert "signal: AbortSignal.timeout(REQUEST_MS)," in page
+    request = re.search(r"const REQUEST_MS = ([\d_]+);", page).group(1)
+    assert int(request.replace("_", "")) <= 15_000
 
 
 def test_the_agents_launcher_names_the_system_the_app_phase_writes_into_it():

@@ -11,6 +11,10 @@ Already known, no need to look again before the first question:
 - Feature groups: !`hops fg list 2>&1 | head -40`
 - Semantic projects: !`hops semantic list 2>&1 | head -20`
 - Python environments: !`hops env list 2>&1 | head -20`
+- Your role in each project, `*` marking this one: !`hops project list 2>&1 | head -20`
+
+**Data owners only.** Check this first, before any phase or change request: the app phase creates the chat app with `--semantic-access`, which only a Data owner of the project can turn on.
+When your role in this project is not `Data owner`, change nothing and reply that only a Data owner of the project `<project>` can build this semantic layer, because its chat app queries the semantic layer as each member who opens it, and that a Data owner of the project builds it; then stop.
 
 ## Dispatch
 
