@@ -1173,6 +1173,7 @@ class DatasetApi:
 
         A tag is a value of a tag schema that an administrator defined for the cluster, and `name` is the name of that schema.
         A path holds at most one tag per schema, so attaching a tag that is already attached replaces its value.
+        Tags on folders and files need a Hopsworks server that supports them; an older one accepts tags on datasets only.
         The value must validate against the tag schema; the backend rejects it otherwise.
 
         Attaching a tag needs write access to the path and to its dataset.
@@ -1254,7 +1255,7 @@ class DatasetApi:
             The tag values keyed by tag schema name, decoded from JSON.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the path does not exist or the user may not read it.
+            hopsworks.client.exceptions.RestAPIError: If the path does not exist, the user may not read it, or `name` is given for a dataset that has no such tag.
         """
         selector = ("all",) if name is None else ("schema", name)
         response = self._send_tag_request("GET", path, *selector)
