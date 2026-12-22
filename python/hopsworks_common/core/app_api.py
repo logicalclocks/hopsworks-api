@@ -458,6 +458,24 @@ class AppApi:
             "POST", path_params, headers=headers, data=json.dumps({"enabled": enabled})
         )
 
+    def _set_host(self, app_name: str, host_name: str | None):
+        """Choose the name of the app's host, or clear it with None."""
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "apps",
+            app_name,
+            "host",
+        ]
+        headers = {"content-type": "application/json"}
+        return _client._send_request(
+            "POST",
+            path_params,
+            headers=headers,
+            data=json.dumps({"hostName": host_name}),
+        )
+
     def _tables_path(self, app_name: str, *rest: str) -> list:
         _client = client._get_instance()
         return ["project", _client._project_id, "apps", app_name, "tables", *rest]

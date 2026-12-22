@@ -150,6 +150,9 @@ class App:
         # Envoy traffic monitoring, {"enabled": ..., "routes": [{"path": ..., "match_type": ...}]}; None from older servers.
         # The backend's field arrives through kwargs, which keeps the constructor's signature unchanged.
         self._monitoring_config = kwargs.get("monitoring_config")
+        # As above; None from older servers.
+        self._host_name = kwargs.get("host_name")
+        self._app_host = kwargs.get("app_host")
         self._sign_identity = bool(sign_identity)
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
@@ -662,6 +665,45 @@ class App:
         self._public_token = None
 
     @public
+    @property
+    def host_name(self) -> str | None:
+        """The name chosen for the app's host with [`App.set_host_name`][hopsworks.app.App.set_host_name], or None."""
+        return self._host_name
+
+    @public
+    @property
+    def app_host(self) -> str | None:
+        """The host the app is served on, None on a cluster that serves apps on the Hopsworks host."""
+        return self._app_host
+
+    @public
+    @usage._method_logger
+    def set_host_name(self, host_name: str | None) -> None:
+        """Choose the name of the app's host, or go back to the default one.
+
+        Without a name, the app's host is `a-<job id>` under the apps domain of the cluster.
+        Links to the app keep working after a change, but people who have it open must reload it.
+
+        The previous name stays reserved for this project, so another app of the project can take it.
+
+        ```python
+        app.set_host_name("sales-dashboard")
+        print(app.app_host)  # sales-dashboard.apps.example.com
+        ```
+
+        Parameters:
+            host_name:
+                3 to 63 lowercase letters, digits and single hyphens, starting with a letter and not ending with a hyphen, unique in the cluster.
+                None goes back to the default host.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the name is invalid, reserved or taken, if you are not a data owner, or if the cluster has no domain for apps.
+        """
+        response = self._app_api._set_host(self._name, host_name) or {}
+        self._host_name = response.get("hostName")
+        self._app_host = response.get("appHost")
+
+    @public
     @usage._method_logger
     def stop(self) -> App:
         """Stop the app.
@@ -818,6 +860,8 @@ class App:
         self._entrypoint_script = updated._entrypoint_script
         self._public_access = updated._public_access
         self._public_token = updated._public_token
+        self._host_name = updated._host_name
+        self._app_host = updated._app_host
         self._db_access = updated._db_access
         self._managed_db = updated._managed_db
         self._table_prefix = updated._table_prefix

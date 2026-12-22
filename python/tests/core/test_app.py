@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+import json
+
 import pytest
 from hopsworks_common.app import App
 from hopsworks_common.core.app_api import AppApi
@@ -507,6 +509,47 @@ class TestApp:
         mock_api.return_value._set_public.assert_called_once_with("my_app", False)
         assert app.public_access is False
         assert app.public_url is None
+
+    def test_set_host_name_takes_the_host_from_the_answer(self, mocker):
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._project_id = 119
+        send = mock_client.return_value._send_request
+        send.return_value = {
+            "hostName": "sales-dashboard",
+            "appHost": "sales-dashboard.apps.example.com",
+        }
+        app = App(name="my_app")
+
+        app.set_host_name("sales-dashboard")
+
+        assert send.call_args.args == (
+            "POST",
+            ["project", 119, "apps", "my_app", "host"],
+        )
+        assert json.loads(send.call_args.kwargs["data"]) == {
+            "hostName": "sales-dashboard"
+        }
+        assert app.host_name == "sales-dashboard"
+        assert app.app_host == "sales-dashboard.apps.example.com"
+
+    def test_set_host_name_none_goes_back_to_the_default(self, mocker):
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        send = mock_client.return_value._send_request
+        send.return_value = {"appHost": "a-37.apps.example.com"}
+        app = App.from_response_json(
+            {
+                "name": "my_app",
+                "hostName": "sales-dashboard",
+                "appHost": "sales-dashboard.apps.example.com",
+            }
+        )
+        assert app.host_name == "sales-dashboard"
+
+        app.set_host_name(None)
+
+        assert json.loads(send.call_args.kwargs["data"]) == {"hostName": None}
+        assert app.host_name is None
+        assert app.app_host == "a-37.apps.example.com"
 
 
 class TestAppTables:
