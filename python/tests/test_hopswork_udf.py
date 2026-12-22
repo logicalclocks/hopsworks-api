@@ -15,6 +15,7 @@
 #
 
 import multiprocessing
+import pickle
 import sys
 import threading
 from datetime import date, datetime, time
@@ -2062,3 +2063,23 @@ class TestStoredExecutionMode:
 
         with pytest.raises(FeatureStoreException, match="Invalid execution mode"):
             udf(float, mode=mode)(identity)
+
+    def test_a_udf_pickled_by_an_older_library_serializes(self, stored, mocker):
+        loaded = HopsworksUdf.from_response_json({**stored, "executionMode": "PYTHON"})
+        current_state = HopsworksUdf.__getstate__
+        # The state an older library pickled, without the attributes added since.
+        mocker.patch.object(
+            HopsworksUdf,
+            "__getstate__",
+            lambda self: {
+                key: value
+                for key, value in current_state(self).items()
+                if key != "_stored_execution_mode"
+            },
+        )
+        pickled = pickle.dumps(loaded)
+        mocker.stopall()
+
+        restored = pickle.loads(pickled)
+
+        assert restored.to_dict()["executionMode"] == "PYTHON"
