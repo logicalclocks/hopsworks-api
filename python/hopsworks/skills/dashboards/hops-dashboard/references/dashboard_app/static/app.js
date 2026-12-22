@@ -66,8 +66,9 @@ async function main() {
   for (const [n, f] of Object.entries(state.page.filters)) state.filters[n] = f.tag === "DateRange" ? { preset: f.default } : [];
   const body = h("main", {}, renderBlocks(state.page.blocks));
   root.replaceChildren(...[nav, body].filter(Boolean));
-  await Promise.all(Object.values(state.page.filters).filter((f) => f.tag === "Dropdown").map(loadOptions));
+  // The first load selects nothing, so no panel waits for the dropdowns' values.
   refresh();
+  Object.values(state.page.filters).filter((f) => f.tag === "Dropdown").forEach(loadOptions);
   new ResizeObserver(() => redrawAll()).observe(body);
   agentStatus.then(showAgent);
   window.addEventListener("hashchange", () => location.reload());
