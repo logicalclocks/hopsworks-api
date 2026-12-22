@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import collections
 import concurrent.futures
-import contextlib
 import decimal
 import itertools
 import logging
@@ -52,6 +51,7 @@ from hopsworks_common.core.constants import (
 from hopsworks_common.core.type_systems import _create_extended_type
 from hsfs.client import exceptions, online_store_rest_client
 from hsfs.core import (
+    entity_key,
     feature_view_api,
     online_store_rest_client_api,
     online_store_rest_client_engine,
@@ -2034,7 +2034,7 @@ class VectorServer:
                 _logger.debug("Returning feature vector as numpy array")
             if not HAS_NUMPY:
                 raise ModuleNotFoundError(numpy_not_installed_message)
-            feature_vector = np.array(feature_vectorz)
+            feature_vector = self._to_numpy(feature_vectorz, batch)
         # Only inference helper can return dict
         elif return_type.lower() == "dict" and inference_helper:
             if _logger.isEnabledFor(logging.DEBUG):
@@ -2089,6 +2089,25 @@ class VectorServer:
             feature_vector.hopsworks_logging_metadata = logging_meta_data
         return feature_vector
 
+    @staticmethod
+    def _to_numpy(vectors: list[Any] | None, batch: bool) -> np.ndarray:
+        """The vectors as an array, with a collected feature as one element of it.
+
+        NumPy would read the list of structs as further dimensions, and refuses lists of different lengths.
+        """
+        rows = (vectors if batch else [vectors]) if vectors is not None else []
+        if not any(
+            isinstance(value, list) and (not value or isinstance(value[0], dict))
+            for row in rows
+            for value in row or []
+        ):
+            return np.array(vectors)
+        array = np.empty((len(rows), len(rows[0])), dtype=object)
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                array[i, j] = value
+        return array if batch else array[0]
+
     def _scan_vectors(
         self,
         entry: dict[str, Any],
@@ -2134,14 +2153,14 @@ class VectorServer:
                 raise exceptions.FeatureStoreException(
                     "polars is not installed; use return_type='pandas' or 'list'."
                 )
-            return pl.DataFrame(rows)
+            return pl.DataFrame(rows, infer_schema_length=None)
         return rows
 
     def _overlay_ronsql_collect(
         self,
         serving_vector: dict[str, Any],
         entry: dict[str, Any],
-        skip: frozenset[tuple[int, str | None]] = frozenset(),
+        skip: frozenset[int] = frozenset(),
         deadline: float | None = None,
     ) -> dict[str, Any]:
         """Overlay the collect feature group's features with folded rows fetched via RonSQL.
@@ -2166,7 +2185,7 @@ class VectorServer:
         Parameters:
             serving_vector: The feature-name-to-value dict from the point read.
             entry: Entity-key values used to look up the collect rows.
-            skip: The (feature group id, prefix) pairs already served, which are not fetched again.
+            skip: The indexes of the statements already served, which are not fetched again.
             deadline: The monotonic time by which the fetches must finish, or None for no deadline.
 
         Returns:
@@ -2180,7 +2199,7 @@ class VectorServer:
         )
 
     def _overlay_specs(
-        self, skip: frozenset[tuple[int, str | None]] = frozenset()
+        self, skip: frozenset[int] = frozenset()
     ) -> list[tuple[str, Any, str | None]]:
         """The (kind, statement, template) fetches serving one entry's overlays.
 
@@ -2192,7 +2211,7 @@ class VectorServer:
         """
         specs: list[tuple[str, Any, str | None]] = []
         for statement in list(self._get_ronsql_statements()):
-            if (statement.feature_group_id, statement.prefix) in skip:
+            if statement.prepared_statement_index in skip:
                 continue
             if getattr(statement, "snowflake_template", None):
                 # snowflake nested subtree (FSTORE-2060): one chain template per
@@ -2208,7 +2227,7 @@ class VectorServer:
             else:
                 specs.append(("live", statement, None))
         for statement in getattr(self, "_ronsql_rejected", []):
-            if (statement.feature_group_id, statement.prefix) in skip:
+            if statement.prepared_statement_index in skip:
                 continue
             specs.append(("rejected", statement, None))
         return specs
@@ -2216,7 +2235,7 @@ class VectorServer:
     def _begin_ronsql_overlay(
         self,
         entry: dict[str, Any],
-        skip: frozenset[tuple[int, str | None]] = frozenset(),
+        skip: frozenset[int] = frozenset(),
     ) -> list[tuple[tuple, concurrent.futures.Future]]:
         """Submit one entry's overlay fetches to the shared pool.
 
@@ -2294,6 +2313,8 @@ class VectorServer:
         served_rejected: set[int] = set()
         for spec, rows in outcomes:
             kind, statement, _ = spec
+            if kind != "snowflake":
+                serving_vector.update(self._history_keys(statement, entry))
             if id(statement) in reclassified:
                 if id(statement) not in served_rejected:
                     served_rejected.add(id(statement))
@@ -2301,8 +2322,9 @@ class VectorServer:
                 continue
             if kind == "snowflake":
                 if rows:
-                    serving_vector.update(rows[0])
-            elif kind == "rejected":
+                    serving_vector.update(self._decode_features(rows[0]))
+                continue
+            if kind == "rejected":
                 self._fold_collect_feature(serving_vector, statement, rows)
             elif statement.collect_n is not None:
                 self._fold_collect_feature(
@@ -2316,6 +2338,32 @@ class VectorServer:
                     {prefix + name: value for name, value in rows[0].items()}
                 )
         return serving_vector
+
+    def _history_keys(self, statement, entry: dict[str, Any]) -> dict[str, Any]:
+        """The entity keys of a prefixed history under the names the feature view can select them by."""
+        if not statement.prefix:
+            return {}
+        return {
+            statement.prefix + param.name: self._entry_value(
+                entry, param.name, statement
+            )
+            for param in statement.prepared_statement_parameters
+        }
+
+    def _decode_features(self, row: dict[str, Any]) -> dict[str, Any]:
+        """The dates and binaries of a RonSQL row as the point read returns them.
+
+        Timestamps are converted with those of the point read, by the return value handlers.
+        """
+        types = {
+            feature.name: feature.type
+            for feature in getattr(self, "_features", None) or []
+            if feature.type in ("date", "binary")
+        }
+        return {
+            name: self._decode_collect_field(value, types.get(name))
+            for name, value in row.items()
+        }
 
     def _serve_rejected_statement(
         self, serving_vector: dict[str, Any], statement, entry: dict[str, Any]
@@ -2638,7 +2686,7 @@ class VectorServer:
             rows = self._rows_or_reclassify(statement, entry)
             if rows is not None:
                 rows = self._sort_collect_rows(rows, statement)
-                return rows[:limit] if limit is not None else rows
+                return self._decode_scan_rows(rows[:limit], statement)
         # RonSQL has no row-returning reads (its CTE bodies must aggregate), so a collect
         # template that failed its conformance check falls back to RDRS /scan — the native
         # ordered-index-scan + limit primitive. Feature-view filters ride along only when
@@ -2655,7 +2703,7 @@ class VectorServer:
             rows = self._order_scan_rows(
                 self._scan_rows_rest_scan(fallback, entry, limit=limit), fallback
             )
-            return rows[:limit] if limit is not None else rows
+            return self._decode_scan_rows(rows[:limit], fallback)
         raise exceptions.FeatureStoreException(
             "This feature view's collect cannot be served by the REST client: RonSQL has "
             "no row-returning reads, and the feature view's filters are not expressible "
@@ -2814,11 +2862,17 @@ class VectorServer:
         base_type = (feature_type or "").split("(")[0].strip().lower()
         if base_type in ("tinyint", "smallint", "int", "bigint"):
             try:
-                return int(value)
-            except (TypeError, ValueError) as err:
+                number = decimal.Decimal(value)
+                if number == number.to_integral_value():
+                    return int(number)
+            except (TypeError, ValueError, decimal.InvalidOperation) as err:
                 raise exceptions.FeatureStoreException(
                     f"Filter literal {value!r} is not valid for the {base_type} column."
                 ) from err
+            raise exceptions.FeatureStoreException(
+                f"The filter literal {value!r} on a {base_type} column is not expressible "
+                "as a /scan filter. Use the SQL client (force_sql_client=True)."
+            )
         if base_type == "decimal":
             try:
                 return str(decimal.Decimal(value))
@@ -2954,7 +3008,7 @@ class VectorServer:
 
     def _overlay_batch_aggregates(
         self, results: list[dict[str, Any]], entries: list[dict[str, Any]]
-    ) -> dict[int, frozenset[tuple[int, str | None]]]:
+    ) -> dict[int, frozenset[int]]:
         """Serve batchable grouped statements in one step: build, run, apply.
 
         The batch path proper splits this into `_begin_overlay_ronsql_collect_batch`
@@ -3039,13 +3093,13 @@ class VectorServer:
         raw: list,
         results: list[dict[str, Any]],
         entries: list[dict[str, Any]],
-    ) -> dict[int, frozenset[tuple[int, str | None]]]:
+    ) -> dict[int, frozenset[int]]:
         """Map grouped rows back to entries and compute per-entry coverage.
 
         Returned rows are mapped back to entries by the entity-key value, with the
         statement's prefix applied to aggregation output names (snowflake outputs
         arrive already aliased to their prefixed feature-view names).
-        Returns per-entry coverage: the (feature_group_id, prefix) pairs served for
+        Returns per-entry coverage: the indexes of the statements served for
         each entry index, which the per-entry pass then skips. An aggregation entry
         missing from the grouped result has NO rows in its window (GROUP BY omits
         it): its exact empty-window row is synthesized from the statement's
@@ -3070,8 +3124,8 @@ class VectorServer:
                 context["refused"] = True
             else:
                 context["rows"].extend(rows)
-        covered: dict[int, frozenset[tuple[int, str | None]]] = {}
-        covered_sets: dict[int, set[tuple[int, str | None]]] = {}
+        covered: dict[int, frozenset[int]] = {}
+        covered_sets: dict[int, set[int]] = {}
         for context in contexts:
             if context["refused"]:
                 continue
@@ -3109,9 +3163,11 @@ class VectorServer:
                             if name != key_name
                         }
                     )
-            key = (statement.feature_group_id, statement.prefix)
+            key = statement.prepared_statement_index
             aggregate_names = getattr(statement, "aggregate_feature_names", None) or []
             for idx in sorted(keyed):
+                if not context["snowflake"]:
+                    results[idx].update(self._history_keys(statement, entries[idx]))
                 if context["snowflake"] or idx in row_hits:
                     covered_sets.setdefault(idx, set()).add(key)
                 elif aggregate_names:
@@ -3314,6 +3370,7 @@ class VectorServer:
                 feature_vector_with_inference_helpers=self._overlays_helpers(),
             )
             self._raise_if_unservable_snowflake(statements)
+            self._raise_if_unservable_history(statements)
             rejected: list[Any] = []
             accepted = self._validate_ronsql_templates(
                 [
@@ -3386,6 +3443,24 @@ class VectorServer:
                     "or a cross-feature-store join), so the REST client cannot "
                     "serve this feature view's nested features. Use the SQL "
                     "client (init_serving(default_client='sql') or "
+                    "force_sql_client=True)."
+                )
+
+    @staticmethod
+    def _raise_if_unservable_history(statements: list[Any]) -> None:
+        """Fail REST init when a collect or an aggregation has no RonSQL template.
+
+        The point read returns nothing for its features, so continuing would silently leave them out.
+        """
+        for statement in statements:
+            if not statement.query_ronsql and (
+                statement.collect_n is not None or statement.aggregate_feature_names
+            ):
+                raise exceptions.FeatureStoreException(
+                    "The collect or aggregation of feature group "
+                    f"{statement.feature_group_id} filters on a string feature, or reads a "
+                    "feature that was added with a default value. The REST client cannot "
+                    "serve it. Use the SQL client (init_serving(default_client='sql') or "
                     "force_sql_client=True)."
                 )
 
@@ -3642,6 +3717,22 @@ class VectorServer:
         if getattr(statement, "collect_ascending", False):
             return list(reversed(rows))
         return rows
+
+    def _decode_scan_rows(
+        self, rows: list[dict[str, Any]], statement
+    ) -> list[dict[str, Any]]:
+        types = self._collect_struct_field_types(
+            (statement.prefix or "") + (statement.collect_feature_name or "")
+        )
+        for param in statement.prepared_statement_parameters:
+            types[param.name] = self._ronsql_feature_type(statement, param.name)
+        return [
+            {
+                name: self._decode_collect_field(value, types.get(name))
+                for name, value in row.items()
+            }
+            for row in rows
+        ]
 
     def _get_ronsql_scan_statement(self):
         """The feature view's collect statement, or None when the FV has no collect."""
@@ -3994,102 +4085,45 @@ class VectorServer:
             f"Unsupported entity-key type for RonSQL: {type(value).__name__}."
         )
 
-    @classmethod
-    def _entity_key(cls, value: Any, feature_type: str | None) -> Any:
-        """The value that a request and a returned row share when they name the same entity.
+    _entity_key = staticmethod(entity_key.entity_key)
+    _coerce_for_feature_type = staticmethod(entity_key.coerce_for_feature_type)
 
-        Both come in several spellings: 1 and "1" for a BIGINT, 1.00 and 1 for a DECIMAL, a datetime and its wire string for a TIMESTAMP.
-        """
-        value = cls._coerce_for_feature_type(value, feature_type)
-        base_type = (feature_type or "").split("(")[0].strip().lower()
-        if isinstance(value, str) and base_type in ("timestamp", "datetime", "date"):
-            with contextlib.suppress(ValueError):
-                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if isinstance(value, datetime):
-            if value.tzinfo is not None:
-                value = value.astimezone(timezone.utc).replace(tzinfo=None)
-        elif isinstance(value, date):
-            value = datetime(value.year, value.month, value.day)
-        return value
-
-    @staticmethod
-    def _coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:
-        """Coerce an entity-key value to its schema type before literal rendering.
-
-        Rejects values that do not fit the typed column instead of letting RonSQL and
-        MySQL apply diverging implicit conversions.
-        Values with no known schema type pass through to runtime-type rendering.
-        """
-        base_type = (feature_type or "").split("(")[0].strip().lower()
-        if not base_type:
-            return value
-        if base_type in ("int", "integer", "bigint", "smallint", "tinyint", "long"):
-            if isinstance(value, (bool, int)):
-                return int(value)
-            if isinstance(value, numbers.Integral):
-                # numpy integer scalars and other exact Integral types
-                return int(value)
-            if isinstance(value, str):
-                try:
-                    return int(value)
-                except ValueError:
-                    pass
-            raise exceptions.FeatureStoreException(
-                f"Entity-key value {value!r} is not valid for a {feature_type} "
-                "serving key."
+    def _overlay_nested_helpers(
+        self, results: list[dict[str, Any]], entries: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Fill the helpers of nested feature groups, which the point read returns as null."""
+        if not any(
+            result is not None and result.get(name) is None
+            for result in results
+            for name in self._inference_helper_col_name
+        ):
+            return results
+        tasks = [
+            (idx, spec)
+            for spec in self._overlay_specs()
+            if getattr(spec[1], "snowflake_template", None)
+            for idx, entry in enumerate(entries)
+            if results[idx] is not None and self._has_entity_keys(spec[1], entry)
+        ]
+        if not tasks:
+            return results
+        now = datetime.now(timezone.utc)
+        fetched = self._run_ronsql_tasks(
+            lambda task: self._run_overlay_fetch(task[1], entries[task[0]], now), tasks
+        )
+        outcomes: dict[int, list] = {}
+        for (idx, spec), rows in zip(tasks, fetched, strict=True):
+            outcomes.setdefault(idx, []).append((spec, rows))
+        for idx, entry_outcomes in outcomes.items():
+            vector = self._apply_overlay_outcomes({}, entries[idx], entry_outcomes)
+            results[idx].update(
+                {
+                    name: vector[name]
+                    for name in self._inference_helper_col_name
+                    if name in vector
+                }
             )
-        if base_type == "decimal":
-            # exact parsing: coercing through float would silently query the wrong
-            # high-precision key (review X15)
-            if isinstance(value, decimal.Decimal):
-                return value
-            if isinstance(value, (int, str)) and not isinstance(value, bool):
-                try:
-                    return decimal.Decimal(value)
-                except decimal.InvalidOperation:
-                    pass
-            if isinstance(value, float):
-                return decimal.Decimal(str(value))
-            raise exceptions.FeatureStoreException(
-                f"Entity-key value {value!r} is not valid for a {feature_type} "
-                "serving key."
-            )
-        if base_type in ("float", "double"):
-            if isinstance(value, decimal.Decimal):
-                return float(value)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return float(value)
-            if isinstance(value, numbers.Real) and not isinstance(value, bool):
-                return float(value)
-            if isinstance(value, str):
-                try:
-                    return float(value)
-                except ValueError:
-                    pass
-            raise exceptions.FeatureStoreException(
-                f"Entity-key value {value!r} is not valid for a {feature_type} "
-                "serving key."
-            )
-        if base_type in ("string", "varchar", "char", "text"):
-            if isinstance(value, (datetime, date)):
-                return value.strftime("%Y-%m-%d %H:%M:%S")
-            return value if isinstance(value, str) else str(value)
-        if base_type in ("timestamp", "date", "datetime"):
-            if isinstance(value, (datetime, date, str)):
-                return value
-            raise exceptions.FeatureStoreException(
-                f"Entity-key value {value!r} is not valid for a {feature_type} serving "
-                "key; pass a datetime, date, or preformatted string."
-            )
-        if base_type == "boolean":
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, int) and value in (0, 1):
-                return bool(value)
-            raise exceptions.FeatureStoreException(
-                f"Entity-key value {value!r} is not valid for a boolean serving key."
-            )
-        return value
+        return results
 
     def _get_inference_helper(
         self,
@@ -4120,12 +4154,13 @@ class VectorServer:
                 "entry keys: %s as return type: %s", sorted(entry), return_type
             )
         if default_client == self.DEFAULT_REST_CLIENT:
+            helpers = self.rest_client_engine._get_single_feature_vector(
+                entry,
+                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+                inference_helpers_only=True,
+            )
             return self._handle_feature_vector_return_type(
-                self.rest_client_engine._get_single_feature_vector(
-                    entry,
-                    return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                    inference_helpers_only=True,
-                ),
+                self._overlay_nested_helpers([helpers], [entry])[0],
                 batch=False,
                 inference_helper=True,
                 return_type=return_type,
@@ -4174,6 +4209,7 @@ class VectorServer:
                 return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
                 inference_helpers_only=True,
             )
+            batch_results = self._overlay_nested_helpers(batch_results, entries)
         else:
             batch_results, serving_keys = (
                 self.sql_client._get_batch_inference_helper_vectors(entries)

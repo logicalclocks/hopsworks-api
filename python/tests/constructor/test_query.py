@@ -108,6 +108,22 @@ class TestQuery:
         assert isinstance(q._filter, filter.Logic)
         assert q._python_engine is True
 
+    def test_aggregate_keys_keep_their_spelling(self, mocker, backend_fixtures):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        # pyhumps would answer amount__30d; both a query and a join of it are parsed twice
+        aggregate = {"amount_30d": ["sum"], "maxValue": ["max"], "*": ["count"]}
+        right = dict(backend_fixtures["query"]["get"]["response"], aggregate=aggregate)
+        right.pop("joins", None)
+        payload = dict(
+            backend_fixtures["query"]["get"]["response"],
+            joins=[{"query": right, "type": "LEFT", "prefix": None}],
+        )
+
+        parsed = query.Query.from_response_json(query.decamelize_queries(payload))
+
+        assert parsed.joins[0].query._aggregate == aggregate
+
     def test_from_response_json_external_fg_python(self, mocker, backend_fixtures):
         # Arrange
         mocker.patch("hopsworks_common.client._get_instance")

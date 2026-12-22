@@ -17,8 +17,10 @@ import asyncio
 import gc
 import logging
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
+from hsfs.client.exceptions import FeatureStoreException
 from hsfs.constructor.serving_prepared_statement import ServingPreparedStatement
 from hsfs.core.online_store_sql_engine import OnlineStoreSqlClient
 
@@ -32,6 +34,9 @@ def make_engine():
     engine._scan_prepared_statements = {}
     engine._collect_ascending_by_serving_index = {}
     engine._aggregate_names_by_serving_index = {}
+    engine._prefix_by_serving_index = {}
+    engine._collect_n_by_serving_index = {}
+    engine._collect_name_by_serving_index = {}
     return engine
 
 
@@ -331,8 +336,9 @@ class TestCollectRankCapParameter:
         }
         seen = {}
 
-        def fake_single_vector_result(entry, statements, raw_rows=False,
-                                      scan_limit=None):
+        def fake_single_vector_result(
+            entry, statements, raw_rows=False, scan_limit=None
+        ):
             seen["statements"] = statements
             return [{"ts": 3}, {"ts": 2}, {"ts": 1}]
 
@@ -384,8 +390,9 @@ class TestCollectRankCapParameter:
         }
         seen = {}
 
-        def fake_single_vector_result(entry, statements, raw_rows=False,
-                                      scan_limit=None):
+        def fake_single_vector_result(
+            entry, statements, raw_rows=False, scan_limit=None
+        ):
             seen["statements"] = statements
             seen["raw_rows"] = raw_rows
             seen["scan_limit"] = scan_limit
@@ -718,9 +725,7 @@ class TestFalsyServingKeys:
             )
             == 0
         )
-        assert (
-            OnlineStoreSqlClient._entry_serving_key_value({"user_id": 5}, sk) == 5
-        )
+        assert OnlineStoreSqlClient._entry_serving_key_value({"user_id": 5}, sk) == 5
 
     def test_an_aware_timestamp_key_becomes_the_stored_utc_value(self):
         sk = _ServingKey("ts")
@@ -760,9 +765,7 @@ class TestDebugRedaction:
         # a point-read statement exercises the non-collect stitching loops
         engine._collect_n_by_serving_index = {}
         engine._collect_name_by_serving_index = {}
-        with caplog.at_level(
-            logging.DEBUG, logger="hsfs.core.online_store_sql_engine"
-        ):
+        with caplog.at_level(logging.DEBUG, logger="hsfs.core.online_store_sql_engine"):
             engine._single_vector_result({"user_id": self.SENTINEL}, {0: "stmt"})
             engine._batch_vector_results([{"user_id": self.SENTINEL}], {0: "stmt"})
         assert caplog.text
@@ -794,9 +797,7 @@ class TestDebugRedaction:
                 return _StubAcquire()
 
         engine = make_engine()
-        with caplog.at_level(
-            logging.DEBUG, logger="hsfs.core.online_store_sql_engine"
-        ):
+        with caplog.at_level(logging.DEBUG, logger="hsfs.core.online_store_sql_engine"):
             result = asyncio.run(
                 engine._query_async_sql(
                     "SELECT `amount` FROM `t` WHERE `user_id` = :user_id",
@@ -807,3 +808,92 @@ class TestDebugRedaction:
         assert result == [{"amount": sentinel}]
         assert "user_id" in caplog.text
         assert sentinel not in caplog.text
+
+
+class _TypedServingKey(_ServingKey):
+    """A serving key whose feature group knows the type of its column."""
+
+    def __init__(self, feature_name, feature_type):
+        super().__init__(feature_name)
+        feature = type("F", (), {"name": feature_name, "type": feature_type})
+        self.feature_group = type("Fg", (), {"features": [feature]})
+
+
+class TestColonsInLiterals:
+    def test_a_literal_with_a_colon_is_not_a_bind_parameter(self):
+        from sqlalchemy.dialects import mysql
+
+        sql = (
+            "SELECT `amount` FROM `db`.`t_1` WHERE `user_id` = ? AND "
+            "`note` = 'a:user b::c' AND `ts` > TIMESTAMP '2026-01-01 10:20:30'"
+        )
+        statement = make_engine()._parametrize_prepared_statements(
+            [make_statement(sql, query_online_scan=sql + " LIMIT ?", collect_n=3)],
+            batch=False,
+        )[0]
+        compiled = statement.compile(dialect=mysql.dialect(paramstyle="named"))
+        assert set(compiled.params) == {"user_id"}
+        assert str(compiled) == sql.replace("?", ":user_id")
+
+
+class TestBatchKeySpelling:
+    @pytest.mark.parametrize(
+        ("requested", "stored", "key_type"),
+        [
+            ("7", 7, "bigint"),
+            (7, "7", "string"),
+            ("1.50", Decimal("1.5"), "decimal(5,2)"),
+        ],
+    )
+    def test_a_row_reaches_the_entry_that_spells_its_key_differently(
+        self, requested, stored, key_type
+    ):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {0: [_TypedServingKey("k", key_type)]}
+        engine._prefix_by_serving_index = {0: None}
+        engine._aggregate_names_by_serving_index = {0: ["count"]}
+        engine._async_task_thread = _FakeTaskThread({0: [{"k": stored, "count": 3}]})
+        vectors, _ = engine._batch_vector_results([{"k": requested}], {0: "stmt"})
+        assert vectors[0]["count"] == 3
+
+
+class TestHistoryWithoutItsKey:
+    def test_the_empty_defaults_are_for_entries_with_a_key(self):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {
+            0: [_ServingKey("k")],
+            1: [_ServingKey("k")],
+        }
+        engine._prefix_by_serving_index = {0: "a_", 1: "c_"}
+        engine._aggregate_names_by_serving_index = {0: ["a_count"]}
+        engine._collect_n_by_serving_index = {1: 3}
+        engine._collect_name_by_serving_index = {1: "c_t_collect"}
+        engine._async_task_thread = _FakeTaskThread({0: [], 1: []})
+        vectors, _ = engine._batch_vector_results(
+            [{"k": 1}, {"other": 1}], {0: "stmt", 1: "stmt"}
+        )
+        assert vectors == [
+            {"a_k": 1, "a_count": 0, "c_k": 1, "c_t_collect": []},
+            {},
+        ]
+
+
+class TestScanRowNames:
+    def test_rows_have_the_names_of_the_struct_fields(self):
+        engine = make_serving_engine({0: [{"t_user_id": 7, "t_amount": 1.0}]})
+        engine._prefix_by_serving_index = {0: "t_"}
+        engine._parametrised_prepared_statements = {
+            OnlineStoreSqlClient.SINGLE_VECTOR_KEY: {0: "stmt"}
+        }
+        assert engine._get_scan_rows({"user_id": 7}) == [{"user_id": 7, "amount": 1.0}]
+
+    def test_a_missing_key_or_collect_is_an_error(self):
+        engine = make_serving_engine({0: []})
+        engine._parametrised_prepared_statements = {
+            OnlineStoreSqlClient.SINGLE_VECTOR_KEY: {0: "stmt"}
+        }
+        with pytest.raises(FeatureStoreException, match="user_id"):
+            engine._get_scan_rows({"account_id": 7})
+        engine._collect_n_by_serving_index = {}
+        with pytest.raises(FeatureStoreException, match="no collected feature group"):
+            engine._get_scan_rows({"user_id": 7})

@@ -1344,7 +1344,7 @@ class TestSnowflakeOverlay:
         assert results[0] == {"r_region_name": "emea"}
         assert results[1] == {"r_region_name": "apac"}
         # snowflake misses are legitimate (hop miss): every entry counts as served
-        assert served == {0: {(1, "r_")}, 1: {(1, "r_")}}
+        assert served == {0: {0}, 1: {0}}
 
     def test_batch_in_list_is_chunked(self, monkeypatch):
         from hsfs.core import online_store_rest_client_api
@@ -1381,7 +1381,7 @@ class TestSnowflakeOverlay:
         assert any("IN (3)" in q for q in queries)
         assert results[0]["amount_sum"] == 10.0
         assert results[2]["amount_sum"] == 30.0
-        assert served == {0: {(1, None)}, 1: {(1, None)}, 2: {(1, None)}}
+        assert served == {0: {0}, 1: {0}, 2: {0}}
 
     def test_batch_in_list_dedups_repeated_keys(self, monkeypatch):
         # one IN literal serves every entry sharing the key value; the grouped row
@@ -1414,7 +1414,7 @@ class TestSnowflakeOverlay:
         ]
         assert results[0]["amount_sum"] == 10.0
         assert results[1]["amount_sum"] == 10.0
-        assert served == {0: {(1, None)}, 1: {(1, None)}}
+        assert served == {0: {0}, 1: {0}}
 
     def test_chunking_is_byte_aware(self):
         # long literals split a chunk before the count cap is reached
@@ -1526,7 +1526,7 @@ class TestBatchAggregateGrouping:
         assert results[1]["amount_sum"] == 20.0
         # the key column itself is not overlaid; served statements are skipped per-entry
         assert "user_id" not in results[0]
-        assert served == {0: {(1, None)}, 1: {(1, None)}}
+        assert served == {0: {0}, 1: {0}}
 
     def test_equal_keys_of_different_types_share_their_row(self, monkeypatch):
         rows = [{"user_id": 1, "amount_sum": 10.0}]
@@ -1619,7 +1619,8 @@ class TestBatchAggregateGrouping:
         )
         results = [{}]
         server._overlay_batch_aggregates(results, [{"user_id": 1}])
-        assert results[0] == {"txn_amount_sum": 10.0}
+        # with the entity key, which the feature view can select under the prefix
+        assert results[0] == {"txn_amount_sum": 10.0, "txn_user_id": 1}
 
     def test_missing_entity_defers_to_per_entry_pass(self, monkeypatch):
         # LEGACY backend only (no aggregate_feature_names on the statement): GROUP BY
@@ -1632,7 +1633,7 @@ class TestBatchAggregateGrouping:
             results, [{"user_id": 1}, {"user_id": 2}]
         )
         assert results[0]["amount_sum"] == 10.0
-        assert served == {0: {(1, None)}}
+        assert served == {0: {0}}
 
     def test_missing_entity_synthesizes_empty_row(self, monkeypatch):
         # SQL-PERF-2: with aggregate_feature_names on the statement, an entity the
@@ -1649,9 +1650,9 @@ class TestBatchAggregateGrouping:
         served = server._overlay_batch_aggregates(
             results, [{"user_id": 1}, {"user_id": 2}]
         )
-        assert results[0] == {"txn_amount_sum": 10.0, "txn_count": 3}
-        assert results[1] == {"txn_amount_sum": None, "txn_count": 0}
-        assert served == {0: {(1, "txn_")}, 1: {(1, "txn_")}}
+        assert results[0] == {"txn_user_id": 1, "txn_amount_sum": 10.0, "txn_count": 3}
+        assert results[1] == {"txn_user_id": 2, "txn_amount_sum": None, "txn_count": 0}
+        assert served == {0: {0}, 1: {0}}
         assert len(calls) == 1  # the grouped chunk; no per-entry retries
 
     def test_begin_finish_matches_direct_overlay(self, monkeypatch):
@@ -2244,3 +2245,182 @@ class TestProcessWideExplainCache:
         assert not VectorServer._RONSQL_EXPLAIN_PROCESS_CACHE, (
             "a real reset must drop verdicts describing the previous server"
         )
+
+
+def _overlay_server(statements, rows, features=()):
+    """A REST server whose RonSQL statements return `rows[statement index]`."""
+    server = make_server()
+    server._features = list(features)
+    server._ronsql_statements = statements
+    server._ronsql_rejected = []
+    server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: (
+        rows[stmt.prepared_statement_index]
+    )
+    return server
+
+
+class TestStatementsWithoutTemplate:
+    """The backend sends no RonSQL for what RonSQL would answer wrongly."""
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            {"collect_n": 3},
+            {
+                "collect_n": None,
+                "collect_feature_name": None,
+                "aggregate_feature_names": ["amount_sum"],
+            },
+        ],
+    )
+    def test_rest_is_refused_with_guidance(self, monkeypatch, statement):
+        from hsfs.core import feature_view_api
+
+        server = make_server()
+        server._feature_store_id = 1
+        server._feature_view_name = "fv"
+        server._feature_view_version = 1
+        monkeypatch.setattr(
+            feature_view_api.FeatureViewApi,
+            "_get_serving_prepared_statement",
+            lambda self, *args, **kwargs: [
+                make_statement(query_ronsql=None, **statement)
+            ],
+        )
+        with pytest.raises(FeatureStoreException, match="force_sql_client=True"):
+            server._get_ronsql_statements()
+
+
+class TestHistoryKeys:
+    def test_a_prefixed_history_returns_its_selected_key(self):
+        aggregate = make_statement(
+            prefix="t_",
+            collect_n=None,
+            collect_feature_name=None,
+            collect_order_by=None,
+            aggregate_feature_names=["t_amount_sum"],
+        )
+        server = _overlay_server([aggregate], {0: [{"amount_sum": 3.0}]})
+        assert server._overlay_ronsql_collect({"t_user_id": None}, {"user_id": 7}) == {
+            "t_user_id": 7,
+            "t_amount_sum": 3.0,
+        }
+
+
+class TestSameFeatureGroupTwice:
+    def test_a_served_aggregate_does_not_hide_the_collect(self):
+        # both joins read feature group 1 without a prefix; only the index tells them apart
+        collect = make_statement(prepared_statement_index=1)
+        server = _overlay_server(
+            [collect], {1: [{"amount": 1.0, "event_time": "2026-01-01 00:00:00"}]}
+        )
+        server._serving_keys = []
+        vector = server._overlay_ronsql_collect({}, {"user_id": 7}, skip=frozenset({0}))
+        assert len(vector["transactions_collect"]) == 1
+
+
+class TestSnowflakeDates:
+    def test_dates_and_binaries_are_decoded(self):
+        from datetime import date
+
+        server = _overlay_server(
+            [make_snowflake_statement()],
+            {0: [{"r_opened": "2026-01-02", "r_code": "AQI=", "r_name": "2026-01-02"}]},
+            [
+                _Feature("r_opened", "date"),
+                _Feature("r_code", "binary"),
+                _Feature("r_name", "string"),
+            ],
+        )
+        assert server._overlay_ronsql_collect({}, {"user_id": 1}) == {
+            "r_opened": date(2026, 1, 2),
+            "r_code": b"\x01\x02",
+            "r_name": "2026-01-02",
+        }
+
+
+class TestNestedInferenceHelpers:
+    @pytest.mark.parametrize("batch", [False, True])
+    def test_rest_reads_them_from_the_snowflake_statement(self, batch):
+        server = _overlay_server(
+            [
+                make_snowflake_statement(),
+                # a history has no helpers, so it is not read
+                make_statement(prepared_statement_index=1),
+            ],
+            {0: [{"r_name": "emea", "r_other": 1}]},
+        )
+        server._inference_helper_col_name = ["tier", "r_name"]
+        server._untransformed_feature_vector_col_name = []
+        server._which_client_and_ensure_initialised = lambda *args: "rest"
+
+        class _Engine:
+            RETURN_TYPE_FEATURE_VALUE_DICT = "dict"
+
+            def _get_single_feature_vector(self, *args, **kwargs):
+                return {"tier": "gold", "r_name": None}
+
+            def _get_batch_feature_vectors(self, entries, **kwargs):
+                return [{"tier": "gold", "r_name": None} for _ in entries]
+
+        server._rest_client_engine = _Engine()
+        expected = {"tier": "gold", "r_name": "emea"}
+        if batch:
+            entries = [{"user_id": 1}, {"user_id": 2}]
+            helpers = server._get_inference_helpers(entries, "dict", True, False)
+            assert helpers == [expected, expected]
+        else:
+            helpers = server._get_inference_helper({"user_id": 1}, "dict", True, False)
+            assert helpers == expected
+
+
+class TestScanVectorsRows:
+    def test_rest_rows_are_decoded(self):
+        statement = make_statement(prefix="t_")
+        server = _overlay_server(
+            [statement],
+            {0: [{"user_id": 7, "event_time": "2026-01-02 03:04:05", "amount": 1.5}]},
+            [
+                _Feature(
+                    "t_transactions_collect",
+                    "array<struct<event_time:timestamp,amount:decimal(10,2)>>",
+                )
+            ],
+        )
+        import decimal
+
+        assert server._scan_rows_ronsql({"user_id": 7}) == [
+            {
+                "user_id": 7,
+                "event_time": datetime(2026, 1, 2, 3, 4, 5),
+                "amount": decimal.Decimal("1.5"),
+            }
+        ]
+
+
+class TestScanFilterValue:
+    def test_a_whole_number_in_any_spelling_is_an_integer(self):
+        assert VectorServer._scan_filter_value("100.0", "bigint") == 100
+        assert VectorServer._scan_filter_value("12345678901234567", "bigint") == (
+            12345678901234567
+        )
+
+    def test_a_fraction_is_left_to_the_sql_client(self):
+        with pytest.raises(FeatureStoreException, match="force_sql_client=True"):
+            VectorServer._scan_filter_value("100.5", "bigint")
+
+
+class TestNumpyOfCollectedFeatures:
+    ROWS = [[1, [{"amount": 1.0}, {"amount": 2.0}]], [2, []]]
+
+    def test_a_collected_feature_is_one_element(self):
+        single = VectorServer._to_numpy(self.ROWS[0], batch=False)
+        assert single.shape == (2,)
+        assert single[1] == self.ROWS[0][1]
+        batch = VectorServer._to_numpy(self.ROWS, batch=True)
+        assert batch.shape == (2, 2)
+        assert batch[1, 1] == []
+
+    def test_plain_vectors_keep_their_type(self):
+        assert VectorServer._to_numpy([1.0, 2.0], batch=False).dtype == float
+        assert VectorServer._to_numpy([[1.0, 2.0]], batch=True).shape == (1, 2)

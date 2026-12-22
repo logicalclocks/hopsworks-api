@@ -28,6 +28,7 @@ from hopsworks_common.core import variable_api
 from hopsworks_common.util import AsyncTask, AsyncTaskThread
 from hsfs import util
 from hsfs.core import (
+    entity_key,
     feature_view_api,
     storage_connector_api,
     training_dataset_api,
@@ -449,6 +450,11 @@ class OnlineStoreSqlClient:
                     ),
                 )
 
+    @staticmethod
+    def _statement_text(query: str) -> str:
+        # sql.text() reads a colon in a filter literal as a bind parameter unless it is escaped
+        return str(query).replace("\n", " ").replace(":", "\\:")
+
     def _parametrize_prepared_statements(
         self,
         prepared_statements: list[ServingPreparedStatement],
@@ -467,7 +473,7 @@ class OnlineStoreSqlClient:
             } <= {sk.feature_name for sk in serving_keys}:
                 # A feature group that contributes labels only keeps just the serving keys that other joins take from it, and they do not address a row of its own.
                 continue
-            query_online = str(prepared_statement.query_online).replace("\n", " ")
+            query_online = self._statement_text(prepared_statement.query_online)
 
             if not batch:
                 for param in prepared_statement.prepared_statement_parameters:
@@ -508,7 +514,7 @@ class OnlineStoreSqlClient:
                 # the cap): same pk markers, then the trailing LIMIT ? binds through
                 # the same rank-cap parameter. Serves scan_vectors and the
                 # single-vector collect fold.
-                scan_query = str(scan_query).replace("\n", " ")
+                scan_query = self._statement_text(scan_query)
                 for param in prepared_statement.prepared_statement_parameters:
                     scan_query = self._parametrize_query(param.name, scan_query)
                 scan_query = self._parametrize_query(self.RANK_CAP_PARAM, scan_query)
@@ -776,6 +782,17 @@ class OnlineStoreSqlClient:
             ].items()
             if self._collect_n_by_serving_index.get(index) is not None
         }
+        if not collect_statements:
+            raise FeatureStoreException(
+                "This feature view has no collected feature group; scan_vectors returns "
+                "the rows that Query.collect selects."
+            )
+        for index in collect_statements:
+            for sk in self.serving_key_by_serving_index.get(index, []):
+                if self._entry_serving_key_value(entry, sk) is None:
+                    raise FeatureStoreException(
+                        f"Missing entity key '{sk.required_serving_key}' in entry for the collect scan."
+                    )
         if len(collect_statements) > 1:
             # a flat row list over several collect sources is ambiguous, and a
             # global limit would silently drop later sources
@@ -862,6 +879,7 @@ class OnlineStoreSqlClient:
                     )
             if next_statement:
                 continue
+            serving_vector.update(self._history_keys(prepared_statement_index, entry))
             window = self._aggregate_window_by_serving_index.get(
                 prepared_statement_index
             )
@@ -912,10 +930,12 @@ class OnlineStoreSqlClient:
             for key in results_dict:
                 if self._collect_n_by_serving_index.get(key) is None:
                     continue
+                # the names of the collected structs' fields, as the REST client returns them
+                prefix = self.prefix_by_serving_index.get(key) or ""
                 for row in results_dict[key]:
                     scan_rows.append(
                         {
-                            col: val
+                            col.removeprefix(prefix): val
                             for col, val in dict(row).items()
                             if col != self.COLLECT_RANK_ALIAS
                         }
@@ -1062,6 +1082,22 @@ class OnlineStoreSqlClient:
         return self._stitch_single_result(
             serving_vector, results_dict, scan_statements=scan_statements
         )
+
+    def _history_keys(self, index: int, entry: dict[str, Any]) -> dict[str, Any]:
+        """The entity keys of a prefixed history under the names the feature view can select them by.
+
+        An aggregate returns its outputs only, and a collect without rows returns nothing.
+        """
+        prefix = self.prefix_by_serving_index.get(index)
+        if not prefix or (
+            self._collect_n_by_serving_index.get(index) is None
+            and index not in self._aggregate_names_by_serving_index
+        ):
+            return {}
+        return {
+            prefix + sk.feature_name: self._entry_serving_key_value(entry, sk)
+            for sk in self.serving_key_by_serving_index[index]
+        }
 
     def _batch_statements(
         self,
@@ -1225,6 +1261,7 @@ class OnlineStoreSqlClient:
                     f"Use prefix from prepare statement because prefix from serving key is collision adjusted {prefix_features}."
                 )
                 _logger.debug("iterate over results by index of the prepared statement")
+            key_types = [entity_key.serving_key_type(sk) for sk in serving_keys]
             collect_n = self._collect_n_by_serving_index.get(prepared_statement_index)
             if collect_n is not None:
                 # collect feature group: group the up-to-N rows per entity, then fold each
@@ -1233,7 +1270,10 @@ class OnlineStoreSqlClient:
                 for row in parallel_results[prepared_statement_index]:
                     row_dict = dict(row)
                     grouped.setdefault(
-                        self._get_result_key(prefix_features, row_dict), []
+                        self._stitch_key(
+                            self._get_result_key(prefix_features, row_dict), key_types
+                        ),
+                        [],
                     ).append(row_dict)
                 pk_names = set(prefix_features)
                 for result_key, group_rows in grouped.items():
@@ -1255,7 +1295,9 @@ class OnlineStoreSqlClient:
                     row_dict = dict(row)
                     # can primary key be complex feature? No, not supported.
                     statement_results[
-                        self._get_result_key(prefix_features, row_dict)
+                        self._stitch_key(
+                            self._get_result_key(prefix_features, row_dict), key_types
+                        )
                     ] = row_dict
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug(
@@ -1267,7 +1309,11 @@ class OnlineStoreSqlClient:
             for i, entry in enumerate(entries):
                 batch_results[i].update(
                     statement_results.get(
-                        self._get_result_key_serving_key(serving_keys, entry), {}
+                        self._stitch_key(
+                            self._get_result_key_serving_key(serving_keys, entry),
+                            key_types,
+                        ),
+                        {},
                     )
                 )
         for prepared_statement_index, (
@@ -1322,8 +1368,10 @@ class OnlineStoreSqlClient:
                 or index not in self._serving_key_by_serving_index
             ):
                 continue
-            for entry_result in batch_results:
-                entry_result.setdefault(collect_name, [])
+            for entry, entry_result in zip(entries, batch_results, strict=True):
+                if self._has_serving_keys(index, entry):
+                    entry_result.setdefault(collect_name, [])
+                    entry_result.update(self._history_keys(index, entry))
         for index, output_names in self._aggregate_names_by_serving_index.items():
             if (
                 index not in prepared_statement_objects
@@ -1331,7 +1379,10 @@ class OnlineStoreSqlClient:
             ):
                 continue
             prefix = self.prefix_by_serving_index.get(index) or ""
-            for entry_result in batch_results:
+            for entry, entry_result in zip(entries, batch_results, strict=True):
+                if not self._has_serving_keys(index, entry):
+                    continue
+                entry_result.update(self._history_keys(index, entry))
                 for name in output_names:
                     default = (
                         0
@@ -1651,6 +1702,26 @@ class OnlineStoreSqlClient:
         for pk in primary_keys:
             result_key.append(result_dict.get(pk))
         return tuple(result_key)
+
+    @staticmethod
+    def _stitch_key(values: tuple, key_types: list[str | None]) -> tuple:
+        """A key in the one spelling that an entry and the row it selected share.
+
+        MySQL matches "7" to a BIGINT of 7 and returns the 7.
+        """
+        key = []
+        for value, key_type in zip(values, key_types, strict=True):
+            if value is not None:
+                with contextlib.suppress(FeatureStoreException):
+                    value = entity_key.entity_key(value, key_type)
+            key.append(value)
+        return tuple(key)
+
+    def _has_serving_keys(self, index: int, entry: dict[str, Any]) -> bool:
+        return all(
+            self._entry_serving_key_value(entry, sk) is not None
+            for sk in self.serving_key_by_serving_index[index]
+        )
 
     @staticmethod
     def _entry_serving_key_value(entry: dict[str, Any], sk: ServingKey) -> Any:

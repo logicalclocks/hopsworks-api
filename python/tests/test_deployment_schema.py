@@ -1023,30 +1023,34 @@ class TestTimestampCoercion:
         assert rows[0]["event_time"] == datetime.datetime(2026, 9, 8, 23, 45)
         assert rows[0]["user_id"] == 7
 
-    def test_an_offset_is_converted_to_utc(self):
+    def test_an_offset_is_converted_to_naive_utc(self):
         rows = self._schema().rows(
             [{"user_id": 7, "event_time": "2026-09-08T23:45:00+02:00"}]
         )
 
-        event_time = rows[0]["event_time"]
-        assert event_time.utcoffset() == datetime.timedelta(0)
-        assert event_time.hour == 21
+        assert rows[0]["event_time"] == datetime.datetime(2026, 9, 8, 21, 45)
+
+    def test_an_aware_datetime_is_converted_to_naive_utc(self):
+        zone = datetime.timezone(datetime.timedelta(hours=2))
+        when = datetime.datetime(2026, 9, 8, 23, 45, tzinfo=zone)
+
+        rows = self._schema().rows([{"user_id": 7, "event_time": when}])
+
+        assert rows[0]["event_time"] == datetime.datetime(2026, 9, 8, 21, 45)
 
     def test_trailing_z_is_utc(self):
         rows = self._schema().rows(
             [{"user_id": 7, "event_time": "2026-09-08T23:45:00Z"}]
         )
 
-        assert rows[0]["event_time"] == datetime.datetime(
-            2026, 9, 8, 23, 45, tzinfo=datetime.timezone.utc
-        )
+        assert rows[0]["event_time"] == datetime.datetime(2026, 9, 8, 23, 45)
 
     def test_epoch_milliseconds_become_a_datetime(self):
         rows = self._schema().rows([{"user_id": 7, "event_time": 1789000000000}])
 
         assert rows[0]["event_time"] == datetime.datetime.fromtimestamp(
             1789000000.0, datetime.timezone.utc
-        )
+        ).replace(tzinfo=None)
 
     def test_a_datetime_is_passed_through(self):
         when = datetime.datetime(2026, 9, 8, 23, 45)

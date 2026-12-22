@@ -29,7 +29,6 @@ from typing import (
     TypeVar,
 )
 
-import humps
 import pandas as pd
 from hopsworks_apigen import public
 from hopsworks_common import client, tracing
@@ -5476,7 +5475,7 @@ class FeatureView:
         Returns:
             JSON deserialized class object.
         """
-        json_decamelized = humps.decamelize(json_dict)
+        json_decamelized = query.decamelize_queries(json_dict)
 
         serving_keys = json_decamelized.get("serving_keys", None)
         if serving_keys is not None:

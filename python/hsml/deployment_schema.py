@@ -808,24 +808,23 @@ def _to_timestamp(value: Any) -> Any:
     matches a timestamp primary key by value and finds nothing when handed a string,
     and the feature logger avro-encodes what it is given into a timestamp-micros
     column.
-    An offset is converted to UTC, which is what the online store and the log hold.
-    Anything else is returned unchanged, including a datetime that a caller passed
-    directly.
+    The datetime is naive and in UTC, as the online store returns its timestamps and
+    the log holds them, so that a predictor can compare the two.
+    Anything else is returned unchanged.
     """
     if isinstance(value, bool) or value is None:
         return value
-    if isinstance(value, datetime.datetime):
-        return value
     if isinstance(value, int):
-        return datetime.datetime.fromtimestamp(value / 1000, datetime.timezone.utc)
+        value = datetime.datetime.fromtimestamp(value / 1000, datetime.timezone.utc)
     if isinstance(value, str):
         try:
-            parsed = datetime.datetime.fromisoformat(
+            value = datetime.datetime.fromisoformat(
                 value.replace("z", "Z").replace("Z", "+00:00")
             )
         except ValueError:
             return value
-        return parsed.astimezone(datetime.timezone.utc) if parsed.tzinfo else parsed
+    if isinstance(value, datetime.datetime) and value.tzinfo is not None:
+        return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     return value
 
 

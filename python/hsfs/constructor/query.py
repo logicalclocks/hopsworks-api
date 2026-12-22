@@ -56,6 +56,30 @@ if HAS_NUMPY:
     pass
 
 
+def decamelize_queries(payload: dict[str, Any]) -> dict[str, Any]:
+    """`humps.decamelize`, except for the keys of an aggregate.
+
+    They are feature names, and it would turn `amount_30d` into `amount__30d`.
+    """
+    decamelized = humps.decamelize(payload)
+    _restore_aggregates(payload, decamelized)
+    return decamelized
+
+
+def _restore_aggregates(raw: Any, decamelized: Any) -> None:
+    if isinstance(raw, list):
+        for item, decamelized_item in zip(raw, decamelized, strict=True):
+            _restore_aggregates(item, decamelized_item)
+    elif isinstance(raw, dict):
+        if "aggregate" in raw and (
+            "leftFeatureGroup" in raw or "left_feature_group" in raw
+        ):
+            decamelized["aggregate"] = raw["aggregate"]
+        for key in ("query", "joins"):
+            if key in raw:
+                _restore_aggregates(raw[key], decamelized[key])
+
+
 @public
 @typechecked
 class Query:
@@ -1206,7 +1230,7 @@ class Query:
 
     @classmethod
     def from_response_json(cls, json_dict: dict[str, Any]) -> Query:
-        json_decamelized = humps.decamelize(json_dict)
+        json_decamelized = decamelize_queries(json_dict)
         feature_group_json = json_decamelized["left_feature_group"]
         if (
             feature_group_json["type"] == "onDemandFeaturegroupDTO"
