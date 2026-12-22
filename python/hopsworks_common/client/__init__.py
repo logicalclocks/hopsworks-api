@@ -64,21 +64,21 @@ def _init(
 
 
 @also_available_as("hopsworks.client._get_instance")
-def _server_time() -> tuple[float, float]:
-    """Hopsworks' clock now, as a POSIX timestamp, and how many seconds that estimate can be off.
-
-    See `Client._server_time`; without a client, this machine's clock with the uncertainty of one no response has measured.
-    """
-    if not _client:
-        return time.time(), base.Client.UNMEASURED_CLOCK_UNCERTAINTY_SECONDS
-    return _client._server_time()
-
-
 def _get_instance() -> hopsworks.Client | external.Client:
     global _client
     if not _client:
         raise Exception("Couldn't find client. Try reconnecting to Hopsworks.")
     return _client
+
+
+def _server_time() -> tuple[float, float]:
+    """Hopsworks' clock now, as a POSIX timestamp, and how many seconds that estimate can be off.
+
+    See `Client._server_time`; without a client, this machine's clock with the uncertainty used before any response.
+    """
+    if not _client:
+        return time.time(), base.Client.UNMEASURED_CLOCK_UNCERTAINTY_SECONDS
+    return _client._server_time()
 
 
 @also_available_as("hopsworks.client._stop")
