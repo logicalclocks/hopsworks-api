@@ -183,6 +183,16 @@ def test_upload_uses_the_parent_when_the_remote_names_the_file(
     assert f"Uploaded to {remote}" in result.output
 
 
+def test_upload_of_a_folder_with_a_trailing_slash_is_named_as_without_it(
+    dataset_api, tmp_path
+):
+    (tmp_path / "my_dir").mkdir()
+    CliRunner().invoke(
+        cli, ["files", "upload", f"{tmp_path}/my_dir/", "Resources/my_dir"]
+    )
+    assert dataset_api.upload.call_args.kwargs["upload_path"] == "Resources"
+
+
 def test_upload_reports_a_failure(dataset_api, tmp_path):
     local = tmp_path / "data.csv"
     local.write_text("a\n")
