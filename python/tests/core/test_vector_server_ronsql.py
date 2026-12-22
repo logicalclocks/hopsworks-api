@@ -723,49 +723,57 @@ class TestComplexDecoderSkipsSchemalessFeatures:
         assert server._build_complex_feature_decoders() == {}
 
 
-class TestCollectUnservableMetadataGuidance:
-    """The RDRS refusal of synthesized collect features must raise guidance.
+class TestOverlayAroundBaseRead:
+    def _server(self, base_read):
+        events = []
+        server = make_server()
+        server._ronsql_statements = [make_statement()]
+        engine = _StubRestEngine({1: ["user_id", "amount", "event_time"]})
+        engine.RETURN_TYPE_FEATURE_VALUE_DICT = "feature_value_dict"
 
-    Feature vectors of collect feature views point users at the SQL client instead
-    of surfacing an opaque 400 from /feature_store.
-    """
+        def read(*args, **kwargs):
+            events.append("base")
+            return base_read()
 
-    def _error_with_body(self, body):
+        engine._get_single_feature_vector = read
+        server._rest_client_engine = engine
+        begin = server._begin_ronsql_overlay
+
+        def begin_overlay(entry):
+            events.append("overlay")
+            return begin(entry)
+
+        server._begin_ronsql_overlay = begin_overlay
+        server._execute_ronsql_statement = lambda *args, **kwargs: [
+            {"user_id": 7, "amount": 3.0, "event_time": "t3"}
+        ]
+        return server, events
+
+    def test_first_read_of_a_collect_view_overlaps_the_overlay(self):
+        # the REST server returns null for the collected feature
+        server, events = self._server(
+            lambda: {"score": 0.5, "transactions_collect": None}
+        )
+        vector = server._read_rest_vector({"user_id": 7}, False, None, None)
+        assert events == ["overlay", "base"]
+        assert vector["score"] == 0.5
+        assert vector["transactions_collect"] == [{"amount": 3.0, "event_time": "t3"}]
+
+    def test_failed_base_read_cancels_the_overlay_and_keeps_the_error(self):
+        from hsfs.client.exceptions import RestAPIError
+
         error = _rest_error(400)
-        error.response.text = body
-        return error
 
-    def test_schema_refusal_for_collect_feature_raises_guidance(self):
-        server = make_server()
-        err = self._error_with_body(
-            '{"code": 6, "reason": "Reading feature view failed.", '
-            '"message": "Cannot find schema for feature transactions_collect"}'
-        )
-        with pytest.raises(FeatureStoreException, match="SQL client"):
-            server._raise_if_collect_unservable_metadata(err)
+        def fail():
+            raise error
 
-    def test_other_rest_errors_pass_through(self):
-        server = make_server()
-        for body in (
-            '{"message": "Cannot find schema for feature user_embedding"}',
-            '{"message": "table not found"}',
-            "",
-        ):
-            server._raise_if_collect_unservable_metadata(self._error_with_body(body))
-        # nothing definitive was proven: later calls do not fail fast
-        server._raise_if_collect_metadata_known_unservable()
-
-    def test_verdict_is_remembered_and_fails_fast(self):
-        # a loop of vector calls must not keep submitting overlay
-        # work whose results are discarded when /feature_store fails first
-        server = make_server()
-        err = self._error_with_body(
-            '{"message": "Cannot find schema for feature transactions_collect"}'
-        )
-        with pytest.raises(FeatureStoreException, match="SQL client"):
-            server._raise_if_collect_unservable_metadata(err)
-        with pytest.raises(FeatureStoreException, match="SQL client"):
-            server._raise_if_collect_metadata_known_unservable()
+        server, _ = self._server(fail)
+        cancelled = []
+        server._cancel_ronsql_overlay = cancelled.append
+        with pytest.raises(RestAPIError) as raised:
+            server._read_rest_vector({"user_id": 7}, False, None, None)
+        assert raised.value is error
+        assert len(cancelled[0]) == 1
 
     def test_cancel_overlay_cancels_pending_futures(self):
         import concurrent.futures
@@ -775,20 +783,6 @@ class TestCollectUnservableMetadataGuidance:
             [((None, None), future) for future in futures]
         )
         assert all(future.cancelled() for future in futures)
-
-    def test_collect_views_defer_overlays_until_one_base_read_succeeds(self):
-        # the first point read is the capability probe: overlay
-        # work submitted before it would be wasted on the guidance path
-        server = make_server()
-        server._ronsql_statements = [make_statement()]
-        assert server._defer_overlays_until_base_proven() is True
-        server._collect_base_read_proven = True
-        assert server._defer_overlays_until_base_proven() is False
-
-    def test_views_without_collect_never_defer_overlays(self):
-        server = make_server()
-        server._ronsql_statements = [make_snowflake_statement()]
-        assert server._defer_overlays_until_base_proven() is False
 
 
 class TestZeroParameterStatementParsing:

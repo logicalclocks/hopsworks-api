@@ -552,14 +552,7 @@ class VectorServer:
         # Prepared against the engine's view of the row, so it belongs to the engine that was just built.
         self.__rest_projections = {}
         self.__native_reads = {}
-        # The statements are fetched again, and what a read proved about the previous
-        # server does not hold for the one a reset can point at.
-        for stale in (
-            "_ronsql_statements",
-            "_ronsql_batch_statements",
-            "_collect_metadata_unservable",
-            "_collect_base_read_proven",
-        ):
+        for stale in ("_ronsql_statements", "_ronsql_batch_statements"):
             if hasattr(self, stale):
                 delattr(self, stale)
         # This logic needs to move to the above engine init
@@ -673,7 +666,6 @@ class VectorServer:
         `timeout` is a deadline for the point read and the overlay fetches together.
         """
         deadline = _deadline(timeout)
-        self._raise_if_collect_metadata_known_unservable()
         overlaid = self._serves_ronsql_overlay()
         if overlaid:
             projection = native_read = None
@@ -683,12 +675,7 @@ class VectorServer:
             )
             if vector is not online_store_rest_client_engine._NOT_NATIVE:
                 return vector
-        defer_overlays = overlaid and self._defer_overlays_until_base_proven()
-        overlay_pairs = (
-            self._begin_ronsql_overlay(rondb_entry)
-            if overlaid and not defer_overlays
-            else []
-        )
+        overlay_pairs = self._begin_ronsql_overlay(rondb_entry) if overlaid else []
         try:
             vector = self.rest_client_engine._get_single_feature_vector(
                 rondb_entry,
@@ -697,17 +684,12 @@ class VectorServer:
                 timeout=timeout,
                 projection=projection,
             )
-        except Exception as err:
+        except Exception:
             # the overlay results will never be applied: stop the queued work
             self._cancel_ronsql_overlay(overlay_pairs)
-            if isinstance(err, exceptions.RestAPIError):
-                self._raise_if_collect_unservable_metadata(err)
             raise
         if not overlaid:
             return vector
-        self._collect_base_read_proven = True
-        if defer_overlays:
-            overlay_pairs = self._begin_ronsql_overlay(rondb_entry)
         return self._finish_ronsql_overlay(
             vector, rondb_entry, overlay_pairs, deadline=deadline
         )
@@ -958,7 +940,6 @@ class VectorServer:
         The grouped RonSQL wave is submitted before the base read so the two overlap (review SQL-PERF-4); the base read runs on this thread, never on the RonSQL pool.
         """
         deadline = _deadline(timeout)
-        self._raise_if_collect_metadata_known_unservable()
         overlaid = self._serves_ronsql_overlay()
         if overlaid:
             projection = native_read = None
@@ -977,17 +958,13 @@ class VectorServer:
             if overlaid
             else None
         )
-        try:
-            vectors = self.rest_client_engine._get_batch_feature_vectors(
-                entries=rondb_entries,
-                drop_missing=not allow_missing,
-                return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
-                timeout=timeout,
-                projection=projection,
-            )
-        except exceptions.RestAPIError as err:
-            self._raise_if_collect_unservable_metadata(err)
-            raise
+        vectors = self.rest_client_engine._get_batch_feature_vectors(
+            entries=rondb_entries,
+            drop_missing=not allow_missing,
+            return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+            timeout=timeout,
+            projection=projection,
+        )
         if overlay_begun is None:
             return vectors
         return self._finish_overlay_ronsql_collect_batch(
@@ -2327,69 +2304,6 @@ class VectorServer:
         if templates:
             return templates
         return [statement.query_ronsql] if statement.query_ronsql else []
-
-    # Guidance raised once the REST server has proven it cannot serve collect
-    # vectors; remembered so later calls fail fast without re-submitting work.
-    _COLLECT_METADATA_GUIDANCE = (
-        "This RonDB REST server cannot serve feature vectors for a collect "
-        "feature view: its feature-store metadata has no schema for the "
-        "synthesized collect feature. Use the SQL client for vectors "
-        "(init_serving(default_client='sql') or force_sql_client=True); "
-        "scan_vectors and pushdown aggregations remain served by the REST "
-        "client."
-    )
-
-    def _raise_if_collect_unservable_metadata(
-        self, err: exceptions.RestAPIError
-    ) -> None:
-        """Translate the RDRS refusal of synthesized collect features into guidance.
-
-        The typed /feature_store endpoint builds metadata for every feature of the
-        view; a synthesized collect feature has no schema there, so the REST server
-        refuses the whole read ("Cannot find schema for feature <fg>_collect").
-        Feature vectors of collect feature views therefore need the SQL client until
-        the REST server tolerates synthesized features; `scan_vectors` and pushdown
-        aggregations stay on the REST client (they use /ronsql directly).
-        The verdict is remembered: later vector calls raise the guidance before
-        submitting any overlay work.
-        """
-        body = getattr(getattr(err, "response", None), "text", "") or ""
-        if "Cannot find schema for feature" in body and "_collect" in body:
-            self._collect_metadata_unservable = True
-            raise exceptions.FeatureStoreException(
-                self._COLLECT_METADATA_GUIDANCE
-            ) from err
-
-    def _raise_if_collect_metadata_known_unservable(self) -> None:
-        """Fail fast when a previous read proved collect vectors unservable here.
-
-        Raising before overlay futures are submitted (single) or the base batch
-        read executes keeps a failing call loop from sending background /ronsql
-        requests whose results would be discarded.
-        """
-        if getattr(self, "_collect_metadata_unservable", False):
-            raise exceptions.FeatureStoreException(self._COLLECT_METADATA_GUIDANCE)
-
-    def _defer_overlays_until_base_proven(self) -> bool:
-        """Whether overlay submission waits for this call's base point read.
-
-        A collect feature view's FIRST point read doubles as the capability
-        probe: RonDB refuses the typed read over synthesized collect
-        metadata, and overlay work submitted beforehand would be wasted on a
-        path that only raises guidance. Once one base read succeeds, later
-        calls overlap overlays with the base read again. Views without collect
-        statements have no synthesized metadata and never defer.
-        """
-        if getattr(self, "_collect_base_read_proven", False):
-            return False
-        has_collect = any(
-            statement.collect_n is not None
-            for statement in self._get_ronsql_statements()
-        )
-        if not has_collect:
-            self._collect_base_read_proven = True
-            return False
-        return True
 
     @staticmethod
     def _cancel_ronsql_overlay(
