@@ -22,6 +22,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from unittest.mock import MagicMock, PropertyMock, call, mock_open
 
 import hopsworks_common
@@ -12418,6 +12419,39 @@ class TestSpark:
             # Assert
             assert result.count() == 1
             assert result.collect()[0]["val"] == "fresh"
+
+        def test_ttl_keeps_a_row_that_may_still_be_alive_by_hopsworks_clock(
+            self, mocker, spark_engine
+        ):
+            # Arrange: Hopsworks' clock is known to within 300 s; one row expired 100 s ago by it, one 400 s ago
+            now = time.time()
+            mocker.patch(
+                "hopsworks_common.client._server_time", return_value=(now, 300.0)
+            )
+            fg = self._make_fg(
+                primary_key=["id"], event_time="ts", ttl=3600, ttl_enabled=True
+            )
+            schema = StructType(
+                [
+                    StructField("id", IntegerType()),
+                    StructField("val", StringType()),
+                    StructField("ts", TimestampType()),
+                ]
+            )
+            df = self._make_df(
+                spark_engine,
+                [
+                    (1, "maybe alive", datetime.datetime.fromtimestamp(now - 3700)),
+                    (2, "gone", datetime.datetime.fromtimestamp(now - 4000)),
+                ],
+                schema,
+            )
+
+            # Act
+            result = spark_engine._filter_online_dataframe(fg, df)
+
+            # Assert: OnlineFS, on the cluster's clock, decides the first
+            assert [row["val"] for row in result.collect()] == ["maybe alive"]
 
         def test_ttl_keeps_all_rows_when_none_expired(self, spark_engine):
             # Arrange: all rows are fresh

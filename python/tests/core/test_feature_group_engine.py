@@ -1447,6 +1447,59 @@ class TestFeatureGroupEngine:
         assert mock_fg_api.return_value._delete_content.call_count == 1
         assert mock_engine_get_instance.return_value._save_dataframe.call_count == 1
 
+    @pytest.mark.parametrize("method", ["_insert", "_save"])
+    def test_a_strict_option_that_is_not_a_bool_is_refused_before_any_write(
+        self, method, mocker
+    ):
+        # Arrange
+        feature_store_id = 99
+
+        mocker.patch("hsfs.engine._get_type")
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mock_save_metadata = mocker.patch(
+            "hsfs.core.feature_group_engine.FeatureGroupEngine._save_feature_group_metadata"
+        )
+        mock_ge = mocker.patch(
+            "hsfs.core.great_expectation_engine.GreatExpectationEngine"
+        )
+        mock_fg_api = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+
+        fg_engine = feature_group_engine.FeatureGroupEngine(
+            feature_store_id=feature_store_id
+        )
+
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=feature_store_id,
+            primary_key=[],
+            foreign_key=[],
+            partition_key=[],
+            online_enabled=True,
+        )
+        write_options = {
+            "wait_for_online_ingestion": True,
+            "online_ingestion_options": {"strict": "true"},
+        }
+        arguments = {"overwrite": True, "operation": None, "storage": None}
+
+        # Act
+        with pytest.raises(exceptions.FeatureStoreException, match="'strict'"):
+            getattr(fg_engine, method)(
+                feature_group=fg,
+                feature_dataframe=None,
+                write_options=write_options,
+                **(arguments if method == "_insert" else {}),
+            )
+
+        # Assert
+        engine_instance = mock_engine_get_instance.return_value
+        assert engine_instance._parse_schema_feature_group.call_count == 0
+        assert engine_instance._save_dataframe.call_count == 0
+        assert mock_save_metadata.call_count == 0
+        assert mock_ge.return_value._validate.call_count == 0
+        assert mock_fg_api.return_value._delete_content.call_count == 0
+
     def test_delete(self, mocker):
         # Arrange
         feature_store_id = 99

@@ -844,7 +844,7 @@ class SinkJobConfiguration:
         `ONLINE` writes online storage only and leaves the offline table empty.
         `OFFLINE` needs an offline feature group, and `ONLINE_AND_OFFLINE` and `ONLINE` an online-enabled one: saving the job with any other combination fails with error 130109.
         In a job with `targets`, it is the storage of every target that sets none of its own.
-        A job that writes online storage does not run in a custom Python environment built before Hopsworks 5.3, whose ingestion image predates online targets: the run fails with error 130108 until the environment is built again.
+        A job that writes online storage does not run in a custom Python environment built before Hopsworks 5.4, whose ingestion image predates online targets: the run fails with error 130108 until the environment is built again.
         """
         return self._storage
 

@@ -1420,6 +1420,18 @@ class Engine:
             f"Unsupported dataframe type for arrow conversion: {type(dataframe)}"
         )
 
+    @staticmethod
+    def _ttl_cutoff(ttl_seconds: int) -> datetime:
+        """The latest event time that has expired by any clock Hopsworks may have now.
+
+        This client's clock can be skewed, while OnlineFS keeps time with the cluster and drops every row whose TTL has passed.
+        So only a row certainly expired is kept out of the online store here, and one that may still be alive is sent for OnlineFS to decide.
+        """
+        server_now, uncertainty = client._server_time()
+        return datetime.fromtimestamp(
+            server_now - uncertainty - ttl_seconds, tz=timezone.utc
+        )
+
     def _mark_online_rows(
         self,
         feature_group: FeatureGroup,
@@ -1441,9 +1453,7 @@ class Engine:
         if HAS_POLARS and isinstance(dataframe, pl.DataFrame):
             if feature_group.ttl_enabled and feature_group.ttl:
                 if event_time:
-                    threshold = datetime.now(tz=timezone.utc) - timedelta(
-                        seconds=feature_group.ttl
-                    )
+                    threshold = self._ttl_cutoff(feature_group.ttl)
                     # cast (rather than dt.replace_time_zone("UTC")) so that
                     # tz-aware columns convert to the UTC instant; replace_time_zone
                     # only relabels and would silently misclassify rows from non-UTC
@@ -1467,9 +1477,7 @@ class Engine:
             return (df["__row_idx__"] == df["__max_idx__"]).to_list()
         if feature_group.ttl_enabled and feature_group.ttl:
             if event_time:
-                threshold = datetime.now(tz=timezone.utc) - timedelta(
-                    seconds=feature_group.ttl
-                )
+                threshold = self._ttl_cutoff(feature_group.ttl)
                 return (
                     pd.to_datetime(dataframe[event_time], utc=True) > threshold
                 ).tolist()
