@@ -176,6 +176,7 @@ def udf(
     The result for a row must therefore depend on that row only.
 
     In `"arrow"` mode a missing value is null, never NaN, and `pa` and `pc` are available in the function as `pyarrow` and `pyarrow.compute`.
+    A time stamp arrives as wall-clock time in UTC, in microseconds and without a time zone, in every runtime.
     A result that does not fit its declared type, as `1.5` does not fit an integer, raises an exception.
 
     Example:

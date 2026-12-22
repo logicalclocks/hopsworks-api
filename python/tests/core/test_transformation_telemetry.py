@@ -227,7 +227,7 @@ class TestEnabled:
         )
 
     @pytest.mark.parametrize("sampled", [True, False])
-    def test_a_batch_is_one_call_of_each_function(
+    def test_a_batch_counts_a_call_per_feature_vector(
         self, mocker, graphs, telemetry_on, sampled
     ):
         server = _server(mocker, graphs)
@@ -242,10 +242,11 @@ class TestEnabled:
 
         # Sampling a request does not change what it computes.
         assert [list(row.values())[-1] for row in encoded] == [1210, 1410, 1610]
+        # Each function runs once for the batch, and the metrics stay per feature vector, as dashboards divide by them.
         names = [span.name for span in telemetry_on.get_finished_spans()]
         assert names.count("doubled") == names.count("scaled") == int(sampled)
         metrics = _metrics()
-        assert _sample(metrics, "hopsworks_transformations_calls_total") == 1
+        assert _sample(metrics, "hopsworks_transformations_calls_total") == 3
         assert (
             _sample(
                 metrics,
@@ -253,7 +254,7 @@ class TestEnabled:
                 transformation="doubled",
                 outputs="doubled",
             )
-            == 1
+            == 3
         )
 
     def test_only_the_serving_vector_server_is_timed(self, mocker, telemetry_on):
@@ -474,6 +475,16 @@ class TestWindow:
         assert series._last_window(window + 1) == (3, 2, 9)
         assert series.calls == 4
         assert series.total_ns == 20
+
+    def test_a_batch_counts_as_calls_of_its_average_duration(self):
+        series = transformation_telemetry._Series()
+        window = transformation_telemetry._WINDOW_NS
+
+        series._observe(30, 0, count=3)
+        series._observe(4, 1)
+        assert series._last_window(window) == (4, 4, 10)
+        assert series.calls == 4
+        assert series.total_ns == 34
 
     def test_forgets_a_window_once_another_has_passed_without_calls(self):
         series = transformation_telemetry._Series()

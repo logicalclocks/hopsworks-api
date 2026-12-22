@@ -42,6 +42,7 @@ from hopsworks_common.client.exceptions import (
     TransformationFunctionException,
 )
 from hsfs import engine, hopsworks_udf
+from hsfs.core import arrow_udf
 from hsfs.core.feature_view_engine import FeatureViewEngine
 from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
 from hsfs.core.transformation_function_engine import TransformationFunctionEngine
@@ -378,6 +379,48 @@ class TestTimestamps:
         pd.testing.assert_series_equal(arrow_result, pandas_result, check_names=False)
         assert online_arrow == online_python
         assert online_arrow.timestamp() == pandas_result[0].timestamp()
+
+    @pytest.mark.parametrize("unit", ["us", "ns"])
+    @pytest.mark.parametrize("zone", [None, "UTC", "Asia/Kolkata"])
+    def test_inputs_are_utc_microseconds_without_a_zone(
+        self, python_engine, calls, unit, zone
+    ):
+        # Online inputs have no zone, PySpark passes UTC and pandas can pass nanoseconds.
+        @udf(int, mode="arrow")
+        def hour(x):
+            CALLS.append(str(x.type))  # noqa: F821
+            return pc.hour(x)
+
+        array = pa.array([self.NAIVE], pa.timestamp(unit))
+        if zone is not None:
+            array = array.cast(pa.timestamp(unit, tz="UTC")).cast(
+                pa.timestamp(unit, tz=zone)
+            )
+
+        assert hour.executor().execute(array).to_pylist() == [12]
+        assert calls == ["timestamp[us]"]
+
+    def test_nested_inputs_are_utc_microseconds_without_a_zone(
+        self, python_engine, calls
+    ):
+        @udf(int, mode="arrow")
+        def kind(x):
+            CALLS.append(str(x.type))  # noqa: F821
+            return pa.array([1] * len(x))
+
+        zoned = pa.timestamp("ns", tz="UTC")
+        kind.executor().execute(
+            pa.array(
+                [{"At": [self.NAIVE], "On": {"k": self.NAIVE}}],
+                pa.struct(
+                    [("At", pa.list_(zoned)), ("On", pa.map_(pa.string(), zoned))]
+                ),
+            )
+        )
+
+        assert calls == [
+            "struct<At: list<item: timestamp[us]>, On: map<string, timestamp[us]>>"
+        ]
 
     def test_missing_and_sub_microsecond(self, new_york):
         @udf(datetime.datetime, mode="arrow")
@@ -1086,6 +1129,39 @@ class TestInputTypes:
 
         assert graph._input_types(tf) is None
 
+    @pytest.mark.parametrize("arrow_type", [pa.float64(), pa.float32()])
+    def test_integers_and_floats_convert_together(self, mocker, arrow_type):
+        # JSON gives a whole number of a double feature as an integer.
+        convert = mocker.spy(arrow_udf, "_convert")
+
+        result = arrow_udf._from_values([1, 2.5, None, 4], arrow_type, "x", "f")
+
+        assert result.equals(pa.array([1.0, 2.5, None, 4.0], arrow_type))
+        assert convert.call_count == 1
+
+    @pytest.mark.parametrize(
+        ("arrow_type", "integer"),
+        [(pa.float32(), 2**24 + 1), (pa.float64(), 2**53 + 1)],
+    )
+    def test_an_integer_the_float_cannot_hold_raises_as_alone(
+        self, arrow_type, integer
+    ):
+        with pytest.raises(TransformationFunctionException, match="feature 'x'"):
+            arrow_udf._from_values([integer, 0.5], arrow_type, "x", "f")
+
+    def test_an_integer_feature_keeps_large_integers_next_to_floats(self):
+        result = arrow_udf._from_values([2**60 + 1, 2.0], pa.int64(), "x", "f")
+
+        assert result.to_pylist() == [2**60 + 1, 2]
+
+    def test_errors_do_not_quote_the_value(self):
+        with pytest.raises(TransformationFunctionException) as e:
+            arrow_udf._from_values(["jane@example.com"], pa.int64(), "x", "f")
+
+        assert "feature 'x' of type int64" in str(e.value)
+        assert "jane@example.com" not in str(e.value)
+        assert "jane@example.com" in str(e.value.__cause__)
+
 
 @pytest.mark.usefixtures("python_engine")
 class TestMetadata:
@@ -1280,6 +1356,25 @@ class TestSpark:
         )
 
         assert row["a"] == row["p"]
+
+    def test_time_stamp_inputs_are_those_of_online_serving(self, spark):
+        # Spark passes a time stamp with the zone UTC, which a time stamp without one cannot be compared with.
+        @udf(int, mode="arrow")
+        def days_since(ts):
+            new_year = pa.scalar(1_767_225_600_000_000, pa.timestamp("us"))
+            return pc.days_between(new_year, ts)
+
+        frame = spark.sql("SELECT TIMESTAMP '2026-03-01 12:00:00' AS ts")
+        online = apply(
+            [days_since("ts").alias("d")],
+            {"ts": datetime.datetime(2026, 3, 1, 12)},
+            online=True,
+        )
+
+        assert online["d"] == 59
+        assert [
+            row["d"] for row in apply([days_since("ts").alias("d")], frame).collect()
+        ] == [59]
 
     def test_wrong_result_names_the_function(self, spark):
         @udf(int, mode="arrow")

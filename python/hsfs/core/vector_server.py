@@ -2261,7 +2261,7 @@ class VectorServer:
             return self._run_transformations(*arguments)
         with (
             self._transformation_row(self._execution_graph(kind)) as traced,
-            self._transformation_phase(kind, traced) as observer,
+            self._transformation_phase(kind, traced, len(rows)) as observer,
         ):
             return self._run_transformations(*arguments, observer)
 
@@ -2312,7 +2312,7 @@ class VectorServer:
         ) as traced:
             return self._apply_both_kinds(
                 *arguments,
-                phase=lambda kind: self._transformation_phase(kind, traced),
+                phase=lambda kind: self._transformation_phase(kind, traced, len(rows)),
             )
 
     def _apply_both_kinds(
@@ -2382,8 +2382,10 @@ class VectorServer:
             else self._model_dependent_transformation_functions_execution_graph
         )
 
-    def _transformation_phase(self, kind: str, traced: bool):
-        return self._telemetry._phase(kind, self._execution_graph(kind), traced)
+    def _transformation_phase(self, kind: str, traced: bool, vectors: int):
+        return self._telemetry._phase(
+            kind, self._execution_graph(kind), traced, vectors
+        )
 
     def _apply_return_value_handlers(
         self, row_dict: dict[str, Any], client: Literal["rest", "sql"]

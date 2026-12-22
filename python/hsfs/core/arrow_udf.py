@@ -50,6 +50,20 @@ def _error(function_name: str, message: str) -> TransformationFunctionException:
     )
 
 
+class _DeclaredTypeError(TypeError):
+    """A value that lacks the shape of its declared type, described by names and types only."""
+
+
+def _reason(error: Exception) -> str:
+    """Why a conversion failed, for a message that a deployment returns to its caller.
+
+    Arrow quotes the value that failed, which can be personal data, so only the kind of its error is given; the error stays the cause of the exception.
+    """
+    if isinstance(error, _DeclaredTypeError):
+        return str(error)
+    return f"a value does not fit ({type(error).__name__})"
+
+
 def _plain(array: pa.Array | pa.ChunkedArray) -> pa.Array:
     if isinstance(array, pa.ChunkedArray):
         array = array.combine_chunks()
@@ -63,6 +77,45 @@ def _nan_to_null(array: pa.Array) -> pa.Array:
     if not nan.true_count:
         return array
     return pc.if_else(nan, pa.scalar(None, array.type), array)
+
+
+def _naive_microseconds(arrow_type: pa.DataType) -> pa.DataType:
+    """The type with each time stamp in it, also in a list, struct or map, in microseconds and without a time zone."""
+    if pa.types.is_timestamp(arrow_type):
+        return pa.timestamp("us")
+    if pa.types.is_list(arrow_type):
+        return pa.list_(
+            arrow_type.value_field.with_type(_naive_microseconds(arrow_type.value_type))
+        )
+    if pa.types.is_large_list(arrow_type):
+        return pa.large_list(
+            arrow_type.value_field.with_type(_naive_microseconds(arrow_type.value_type))
+        )
+    if pa.types.is_struct(arrow_type):
+        return pa.struct(
+            [field.with_type(_naive_microseconds(field.type)) for field in arrow_type]
+        )
+    if pa.types.is_map(arrow_type):
+        return pa.map_(
+            _naive_microseconds(arrow_type.key_type),
+            _naive_microseconds(arrow_type.item_type),
+            keys_sorted=arrow_type.keys_sorted,
+        )
+    return arrow_type
+
+
+def _naive_time_stamps(array: pa.Array) -> pa.Array:
+    """Time stamps as online inputs have them: wall-clock time in UTC, in microseconds, without a time zone.
+
+    PySpark passes a time stamp with the time zone UTC, and pandas can pass nanoseconds.
+    Left as they are, a function that compares with a time stamp without a zone, or reads the number, would work in one runtime and fail or differ in another.
+    """
+    naive = _naive_microseconds(array.type)
+    if naive == array.type:
+        return array
+    return array.cast(
+        options=pc.CastOptions(target_type=naive, allow_time_truncate=True)
+    )
 
 
 @_uses_pyarrow
@@ -82,7 +135,7 @@ def _offline_input(array: pa.Array, arrow_type: pa.DataType | None) -> pa.Array:
     """A column of a dataframe as an input of the declared type, as online inputs have it.
 
     pandas reads a missing integer as NaN in a float column, so without the cast a UDF would divide floats in training and integers in serving.
-    Time stamps keep the unit and time zone of the dataframe.
+    Time stamps are left to [`_clean_inputs`][], which also gives those from Spark the form of online inputs.
     """
     if arrow_type is not None and pa.types.is_timestamp(arrow_type):
         return array
@@ -101,7 +154,7 @@ def _from_pandas(
         expected = f" of type {arrow_type}" if arrow_type is not None else ""
         raise _error(
             function_name,
-            f"cannot read feature '{series.name}'{expected} as an Arrow array: {e}",
+            f"cannot read feature '{series.name}'{expected} as an Arrow array: {_reason(e)}",
         ) from e
 
 
@@ -114,7 +167,7 @@ def _from_polars(
     except (pa.ArrowException, TypeError, OverflowError) as e:
         raise _error(
             function_name,
-            f"cannot read feature '{series.name}' of type {arrow_type} as an Arrow array: {e}",
+            f"cannot read feature '{series.name}' of type {arrow_type} as an Arrow array: {_reason(e)}",
         ) from e
 
 
@@ -165,7 +218,7 @@ def _check_fields(actual: pa.DataType, declared: pa.DataType) -> None:
         names = {field.name for field in declared}
         extra = [field.name for field in actual if field.name not in names]
         if extra:
-            raise pa.ArrowTypeError(f"fields {extra} are not in {declared}")
+            raise _DeclaredTypeError(f"fields {extra} are not in {declared}")
         for field in actual:
             _check_fields(field.type, declared.field(field.name).type)
     elif _is_list(actual) and _is_list(declared):
@@ -195,9 +248,11 @@ def _nested(values: list[Any], arrow_type: pa.DataType) -> pa.Array:
             if _missing(value):
                 continue
             if not isinstance(value, dict):
-                raise pa.ArrowTypeError(f"{value!r} is not a {arrow_type}")
+                raise _DeclaredTypeError(
+                    f"a {type(value).__name__} is not a {arrow_type}"
+                )
             if not names.issuperset(value):
-                raise pa.ArrowTypeError(
+                raise _DeclaredTypeError(
                     f"fields {sorted(set(value) - names)} are not in {arrow_type}"
                 )
         return pa.StructArray.from_arrays(
@@ -245,6 +300,18 @@ def _convert(values: list[Any], arrow_type: pa.DataType | None) -> pa.Array:
     return _cast(array, arrow_type)
 
 
+def _exact_as_floats(values: list[int | float], arrow_type: pa.DataType) -> bool:
+    """Whether integers and floats converted together to the floating `arrow_type` give what each gives alone.
+
+    Together they are inferred as doubles, while alone an integer that the type cannot hold exactly raises.
+    """
+    if not pa.types.is_floating(arrow_type):
+        return False
+    # The integers that the significand of a half, single or double precision float holds exactly.
+    limit = 2 ** {16: 11, 32: 24, 64: 53}[arrow_type.bit_width]
+    return all(isinstance(value, float) or -limit <= value <= limit for value in values)
+
+
 @_uses_pyarrow
 def _from_values(
     values: list[Any],
@@ -269,8 +336,15 @@ def _from_values(
 
     try:
         present = [value for value in values if value is not None]
+        kinds = {type(value) for value in present}
         if arrow_type is not None and (
-            len({type(value) for value in present}) > 1
+            (
+                len(kinds) > 1
+                # JSON gives a whole number of a double feature as an integer, and converting value by value is a hundred times slower.
+                and not (
+                    kinds <= {int, float} and _exact_as_floats(present, arrow_type)
+                )
+            )
             # Lists, arrays and structs can hold such a mix inside, as a date next to a time stamp.
             or (
                 present
@@ -290,13 +364,14 @@ def _from_values(
     except (pa.ArrowException, TypeError, OverflowError) as e:
         expected = f" of type {arrow_type}" if arrow_type is not None else ""
         raise _error(
-            function_name, f"cannot read feature '{feature}'{expected}: {e}"
+            function_name,
+            f"cannot read feature '{feature}'{expected}: {_reason(e)}",
         ) from e
 
 
 @_uses_pyarrow
 def _clean_inputs(arrays: Iterable[pa.Array | pa.ChunkedArray]) -> list[pa.Array]:
-    return [_nan_to_null(_plain(array)) for array in arrays]
+    return [_naive_time_stamps(_nan_to_null(_plain(array))) for array in arrays]
 
 
 def _timestamp(array: pa.Array) -> pa.Array:
@@ -383,7 +458,7 @@ def _clean_outputs(
         except pa.ArrowException as e:
             raise _error(
                 function_name,
-                f"returned {output.type} for output '{name}', which does not fit the declared type '{return_type}': {e}",
+                f"returned {output.type} for output '{name}', which does not fit the declared type '{return_type}': {_reason(e)}",
             ) from e
         arrays.append(output if online else _nan_to_null(output))
     return arrays
