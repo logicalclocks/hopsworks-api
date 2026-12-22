@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from hopsworks_common.core.constants import HAS_PYARROW
 from hsfs import engine, feature_group, feature_view
 from hsfs.builtin_transformations import one_hot_encoder
 from hsfs.core import vector_server
@@ -324,3 +325,62 @@ def test_statistics_of_an_output_that_another_function_drops(mocker):
     assert list(frame.columns) == ["x", "w", "b", "c"]
     assert frame["b"].tolist() == [4, 8]
     assert frame["c"].tolist() == [-1.0, 1.0]
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="Arrow UDFs need pyarrow")
+def test_missing_integer_in_training_data_is_an_integer(mocker):
+    """A pandas read of a BIGINT with a missing value is float64, and the function gets the int64 of the schema."""
+    import pyarrow.compute as pc
+
+    @udf(float, mode="arrow")
+    def half(value):
+        return pc.divide(value, 2)
+
+    view = _feature_view([half("x").alias("h")])
+
+    frame = TransformationFunctionEngine._fit_transform_train(
+        mocker.Mock(), view, pd.DataFrame({"x": [3.0, None], "w": [5, 6]})
+    )
+
+    assert frame["h"][0] == 1.0
+    assert pd.isna(frame["h"][1])
+
+
+@pytest.mark.skipif(not HAS_PYARROW, reason="Arrow UDFs need pyarrow")
+def test_stage_after_an_overwrite_gets_the_type_of_the_output(mocker):
+    """A later stage reads the overwritten feature as the type its function returns, not as the BIGINT of the schema."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    @udf(float, mode="arrow")
+    def halved(value):
+        return pc.divide(pc.cast(value, pa.float64()), 2)
+
+    @udf(float, mode="arrow")
+    def centred(value, statistics=TransformationStatistics("value")):  # noqa: B008
+        return pc.subtract(value, statistics.value.mean)
+
+    view = _feature_view([halved("x").alias("x"), centred("x").alias("c")])
+    training_dataset = mocker.Mock()
+
+    def statistics(features, _, frame):
+        return SimpleNamespace(
+            feature_descriptive_statistics=[
+                FeatureDescriptiveStatistics(
+                    feature_name=name, mean=float(frame[name].mean())
+                )
+                for name in features
+            ]
+        )
+
+    engine_mock = training_dataset._statistics_engine
+    engine_mock._compute_transformation_fn_statistics_no_save.side_effect = statistics
+    engine_mock._save_transformation_fn_statistics.side_effect = (
+        lambda values, *_, **__: SimpleNamespace(feature_descriptive_statistics=values)
+    )
+
+    frame = TransformationFunctionEngine._fit_transform_train(
+        training_dataset, view, pd.DataFrame({"x": [1, 3], "w": [5, 6]})
+    )
+
+    assert frame["c"].tolist() == [-0.5, 0.5]

@@ -6709,7 +6709,21 @@ class FeatureView:
         self._model_dependent_transformation_execution_graph = (
             transformation_execution_dag.TransformationExecutionDAG(
                 transformation_functions,
+                feature_types=self._feature_types()
+                if transformation_functions
+                else None,
             )
+        )
+
+    def _feature_types(self) -> dict[str, str] | None:
+        """The offline type of each feature of the schema, or `None` before the schema is known.
+
+        The inputs of Arrow UDFs are cast to them, so that training data read into pandas gives a function the types serving gives it.
+        """
+        return (
+            {feature.name: feature.type for feature in self._features}
+            if self._features
+            else None
         )
 
     @public
@@ -6798,6 +6812,14 @@ class FeatureView:
         self, features: list[training_dataset_feature.TrainingDatasetFeature]
     ) -> None:
         self._features = features
+        if self._transformation_functions:
+            # Updated from the backend, the transformation functions are set before the schema their inputs take types from.
+            self._model_dependent_transformation_execution_graph = (
+                transformation_execution_dag.TransformationExecutionDAG(
+                    self._transformation_functions,
+                    feature_types=self._feature_types(),
+                )
+            )
 
     @public
     @property

@@ -1769,6 +1769,8 @@ class TransformationFunctionEngine:
         provisional_statistics: list = []
         working_dataframe = feature_dataframe
         original_columns = list(feature_dataframe.columns)
+        # The type of each column as the stages leave it: an output that replaces a feature has the type its function returns.
+        column_types = dict(feature_view_obj._feature_types() or {})
         statistics_engine = training_dataset._statistics_engine
         previous_barrier = None
 
@@ -1811,7 +1813,7 @@ class TransformationFunctionEngine:
             # expected_features keeps every column, so a dropping transformation
             # does not remove inputs later stages still need; drops are applied
             # once in the final projection below.
-            stage_graph = TransformationExecutionDAG(stage)
+            stage_graph = TransformationExecutionDAG(stage, feature_types=column_types)
             stage_columns = set(working_dataframe.columns).union(
                 *(tf.hopsworks_udf.output_column_names for tf in stage)
             )
@@ -1825,6 +1827,14 @@ class TransformationFunctionEngine:
                     n_processes=min(n_processes, stage_graph.max_parallelism),
                 )
             )
+            for tf in stage:
+                column_types.update(
+                    zip(
+                        tf.hopsworks_udf.output_column_names,
+                        tf.hopsworks_udf.return_types,
+                        strict=False,
+                    )
+                )
 
         # Persist the statistics the transformations were fitted with, in a
         # single save so serving retrieves one complete statistics entity (not
