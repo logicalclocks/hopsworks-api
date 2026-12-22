@@ -63,7 +63,7 @@ class Join:
 
     @classmethod
     def from_response_json(cls, json_dict: dict[str, Any]) -> Join:
-        json_decamelized = query.decamelize_queries(json_dict)
+        json_decamelized = query._decamelize_queries(json_dict)
 
         return cls(
             query=query.Query.from_response_json(json_decamelized["query"]),

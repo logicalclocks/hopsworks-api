@@ -56,7 +56,7 @@ if HAS_NUMPY:
     pass
 
 
-def decamelize_queries(payload: dict[str, Any]) -> dict[str, Any]:
+def _decamelize_queries(payload: dict[str, Any]) -> dict[str, Any]:
     """`humps.decamelize`, except for the keys of an aggregate.
 
     They are feature names, and it would turn `amount_30d` into `amount__30d`.
@@ -1230,7 +1230,7 @@ class Query:
 
     @classmethod
     def from_response_json(cls, json_dict: dict[str, Any]) -> Query:
-        json_decamelized = decamelize_queries(json_dict)
+        json_decamelized = _decamelize_queries(json_dict)
         feature_group_json = json_decamelized["left_feature_group"]
         if (
             feature_group_json["type"] == "onDemandFeaturegroupDTO"

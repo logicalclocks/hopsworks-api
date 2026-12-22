@@ -1261,7 +1261,7 @@ class OnlineStoreSqlClient:
                     f"Use prefix from prepare statement because prefix from serving key is collision adjusted {prefix_features}."
                 )
                 _logger.debug("iterate over results by index of the prepared statement")
-            key_types = [entity_key.serving_key_type(sk) for sk in serving_keys]
+            key_types = [entity_key._serving_key_type(sk) for sk in serving_keys]
             collect_n = self._collect_n_by_serving_index.get(prepared_statement_index)
             if collect_n is not None:
                 # collect feature group: group the up-to-N rows per entity, then fold each
@@ -1713,7 +1713,7 @@ class OnlineStoreSqlClient:
         for value, key_type in zip(values, key_types, strict=True):
             if value is not None:
                 with contextlib.suppress(FeatureStoreException):
-                    value = entity_key.entity_key(value, key_type)
+                    value = entity_key._entity_key(value, key_type)
             key.append(value)
         return tuple(key)
 

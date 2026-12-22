@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from hsfs.serving_key import ServingKey
 
 
-def coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:
+def _coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:
     """Coerce an entity-key value to its schema type before literal rendering.
 
     Rejects values that do not fit the typed column instead of letting RonSQL and
@@ -104,12 +104,12 @@ def coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:
     return value
 
 
-def entity_key(value: Any, feature_type: str | None) -> Any:
+def _entity_key(value: Any, feature_type: str | None) -> Any:
     """The value that a request and a returned row share when they name the same entity.
 
     Both come in several spellings: 1 and "1" for a BIGINT, 1.00 and 1 for a DECIMAL, a datetime and its wire string for a TIMESTAMP.
     """
-    value = coerce_for_feature_type(value, feature_type)
+    value = _coerce_for_feature_type(value, feature_type)
     base_type = (feature_type or "").split("(")[0].strip().lower()
     if isinstance(value, str) and base_type in ("timestamp", "datetime", "date"):
         with contextlib.suppress(ValueError):
@@ -122,7 +122,7 @@ def entity_key(value: Any, feature_type: str | None) -> Any:
     return value
 
 
-def serving_key_type(serving_key: ServingKey) -> str | None:
+def _serving_key_type(serving_key: ServingKey) -> str | None:
     """The type of the serving key's column in its feature group, if known."""
     feature_group = getattr(serving_key, "feature_group", None)
     for feature in getattr(feature_group, "features", None) or []:

@@ -3408,8 +3408,8 @@ class VectorServer:
             f"Unsupported entity-key type for RonSQL: {type(value).__name__}."
         )
 
-    _entity_key = staticmethod(entity_key.entity_key)
-    _coerce_for_feature_type = staticmethod(entity_key.coerce_for_feature_type)
+    _entity_key = staticmethod(entity_key._entity_key)
+    _coerce_for_feature_type = staticmethod(entity_key._coerce_for_feature_type)
 
     def _overlay_nested_helpers(
         self, results: list[dict[str, Any]], entries: list[dict[str, Any]]

@@ -120,7 +120,7 @@ class TestQuery:
             joins=[{"query": right, "type": "LEFT", "prefix": None}],
         )
 
-        parsed = query.Query.from_response_json(query.decamelize_queries(payload))
+        parsed = query.Query.from_response_json(query._decamelize_queries(payload))
 
         assert parsed.joins[0].query._aggregate == aggregate
 
