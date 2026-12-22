@@ -222,6 +222,72 @@ class SecretsApi:
             )
         return self.create_secret(name, encoded, project=project)
 
+    @public
+    def update_secret(
+        self, name: str, value: str, project: str | None = None
+    ) -> secret.Secret:
+        """Replace the value of an existing secret.
+
+        The secret keeps its name, so everything that refers to it keeps working.
+        Without `project`, the secret also keeps its visibility: a private secret stays private and a shared one stays shared with the same project.
+
+        ```python
+        import hopsworks
+
+        project = hopsworks.login()
+
+        secrets_api = hopsworks.get_secrets_api()
+
+        secret = secrets_api.update_secret("my_secret", "aNewValue")
+        ```
+
+        Parameters:
+            name: Name of the secret to update.
+            value: The new secret value.
+            project:
+                Name of the project to share the secret with.
+                By default, the secret stays as visible as it is.
+
+        Returns:
+            The updated Secret object.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError:
+                If the secret does not exist, or the backend encounters an error when handling the request.
+                An update never creates a secret; use [`create_secret`][hopsworks.core.secret_api.SecretsApi.create_secret] for that.
+        """
+        _client = client._get_instance()
+        path_params = [
+            "users",
+            "secrets",
+            name,
+        ]
+
+        # The backend saves a secret that is missing instead of refusing, so read it first:
+        # the read raises for a missing secret and gives the visibility to keep.
+        current = secret.Secret.from_response_json(
+            _client._send_request("GET", path_params)
+        )[0]
+
+        secret_config = {"name": name, "secret": value}
+
+        if project is None:
+            secret_config["visibility"] = current.visibility
+            if current.scope is not None:
+                secret_config["scope"] = current.scope
+        else:
+            scope_project = self._project_api._get_project(project)
+            secret_config["scope"] = scope_project.id
+            secret_config["visibility"] = "PROJECT"
+
+        headers = {"content-type": "application/json"}
+
+        _client._send_request(
+            "PUT", path_params, headers=headers, data=json.dumps(secret_config)
+        )
+
+        return self.get_secret(name)
+
     def _delete(self, name: str):
         """Delete the secret.
 
