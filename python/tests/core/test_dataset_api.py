@@ -65,7 +65,7 @@ class TestDatasetApiUploadChunk:
 
         assert mock_upload.call_count == 1
 
-    # PROJECT_STORAGE_QUOTA_EXCEEDED, PROJECT_FILE_QUOTA_EXCEEDED, DIRECTORY_ITEM_LIMIT_EXCEEDED, PATH_COMPONENT_TOO_LONG
+    # STORAGE_QUOTA_EXCEEDED, FILE_QUOTA_EXCEEDED, DIRECTORY_ITEM_LIMIT_EXCEEDED
     @pytest.mark.parametrize("error_code", [110058, 110059, 110060])
     def test_limit_error_raises_dataset_exception_without_retry(
         self, mocker, error_code
