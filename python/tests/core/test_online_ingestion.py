@@ -743,8 +743,8 @@ class TestOnlineIngestion:
         assert not ended
 
     def test_wait_for_completion_does_not_count_an_ignored_row_twice(self, mocker):
-        # Arrange - two records of a deleted feature group are counted as IGNORED and logged, two more rows are
-        # still to come
+        # Arrange - two rows are skipped on purpose (their TTL has passed), counted as IGNORED and logged, two
+        # more rows are still to come
         counted = [
             OnlineIngestionResult(online_ingestion_id=5, status="IGNORED", rows=2)
         ]
