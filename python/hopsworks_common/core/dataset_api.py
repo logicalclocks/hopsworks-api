@@ -925,11 +925,10 @@ class DatasetApi:
         parquet_length = len(df_parquet)
         num_chunks = math.ceil(parquet_length / self.DEFAULT_FLOW_CHUNK_SIZE)
 
-        base_params = self._get_flow_base_params(
-            feature_group, num_chunks, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE
-        )
-
         file_name = util._feature_group_name(feature_group)
+        base_params = self._get_flow_base_params(
+            file_name, num_chunks, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE
+        )
         answers = set()
         chunk_number = 1
         for i in range(0, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE):

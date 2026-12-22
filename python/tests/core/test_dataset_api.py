@@ -656,4 +656,6 @@ class TestDatasetApiUploadCompletion:
 
         api.upload_feature_group(MagicMock(), "Resources", dataframe)
 
+        params = wait.call_args.args[0]
+        assert (params["flowFilename"], params["flowRelativePath"]) == ("fg_1", "fg_1")
         assert wait.call_args.args[1:] == ("Resources", "fg_1")
