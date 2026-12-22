@@ -122,12 +122,16 @@ class Environment:
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
+        _client = client._get_instance()
+        util._refuse_local_path(
+            path, _client._project_name, "hops files upload <file> Resources"
+        )
+
         # Wait for any ongoing environment operations
         self._environment_engine._await_environment_command(self.name, timeout)
 
         library_name = os.path.basename(path)
 
-        _client = client._get_instance()
         path = util._convert_to_abs(path, _client._project_name)
 
         library_spec = {
@@ -179,12 +183,18 @@ class Environment:
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
+        _client = client._get_instance()
+        util._refuse_local_path(
+            path,
+            _client._project_name,
+            "hops env install <environment> -f <file>",
+        )
+
         # Wait for any ongoing environment operations
         self._environment_engine._await_environment_command(self.name, timeout)
 
         library_name = os.path.basename(path)
 
-        _client = client._get_instance()
         path = util._convert_to_abs(path, _client._project_name)
 
         library_spec = {

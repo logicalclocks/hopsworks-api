@@ -1117,6 +1117,31 @@ class TestHopsfsPath:
 
 
 class TestValidateJobConf:
+    @pytest.mark.parametrize("mounted", [None, "Resources/train.py"])
+    def test_a_program_on_the_local_disk_is_refused_with_the_command_that_uploads_it(
+        self, mocker, mounted
+    ):
+        mocker.patch("os.path.exists", return_value=True)
+        where = mocker.patch("hopsworks_common.util._hopsfs_path", return_value=mounted)
+        config = {"type": "pythonJobConfiguration", "appPath": "Resources/train.py"}
+
+        if mounted is None:
+            with pytest.raises(ValueError, match="hops job deploy <name> <file>"):
+                util._validate_job_conf(config, "demo")
+        else:
+            util._validate_job_conf(config, "demo")
+            assert config["appPath"] == "hdfs:///Projects/demo/Resources/train.py"
+
+        where.assert_called_once_with("/Projects/demo/Resources/train.py", "demo")
+
+    def test_a_path_that_is_not_here_is_left_to_hopsworks(self):
+        config = {"type": "pythonJobConfiguration", "appPath": "Resources/train.py"}
+
+        assert (
+            util._validate_job_conf(config, "demo")["appPath"]
+            == "hdfs:///Projects/demo/Resources/train.py"
+        )
+
     def test_agent_job_configuration_needs_no_app_path(self):
         # An agent task's instructions are its `prompt`; there is no script to
         # resolve, so the appPath requirement must not apply.

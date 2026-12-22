@@ -719,6 +719,25 @@ def _hopsfs_path(path: str, project_name: str) -> str | None:
     return inside
 
 
+def _refuse_local_path(path: str, project_name: str, instead: str) -> None:
+    """Raise when a path that Hopsworks reads from HopsFS stands on this machine's own disk.
+
+    Parameters:
+        path: The path, absolute or relative to the project.
+        project_name: The project's name.
+        instead: The command that uploads the file.
+
+    Raises:
+        ValueError: If the file is local.
+    """
+    path = _convert_to_abs(path, project_name)
+    if os.path.exists(path) and _hopsfs_path(path, project_name) is None:
+        raise ValueError(
+            f"{path} is a file on this machine's own disk, and Hopsworks reads it from HopsFS. "
+            f"Use `{instead}`, which uploads it, or put a copy in Resources and give that path."
+        )
+
+
 @also_available_as("hopsworks.util._validate_job_conf")
 def _validate_job_conf(config, project_name):
     # User is required to set the appPath programmatically after getting the
@@ -735,6 +754,9 @@ def _validate_job_conf(config, project_name):
     ):
         raise JobException("'appPath' not set in job configuration")
     if "appPath" in config and not config["appPath"].startswith("hdfs://"):
+        _refuse_local_path(
+            config["appPath"], project_name, "hops job deploy <name> <file>"
+        )
         config["appPath"] = "hdfs://" + _convert_to_abs(config["appPath"], project_name)
 
     # If PYSPARK application set the mainClass, if SPARK validate there is a mainClass set

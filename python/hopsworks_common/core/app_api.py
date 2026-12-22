@@ -312,6 +312,11 @@ class AppApi:
                 )
 
         if app_path and not git_repo_app:
+            util._refuse_local_path(
+                app_path,
+                _client._project_name,
+                "hops files upload <file> Resources/<file>",
+            )
             app_path = util._convert_to_abs(app_path, _client._project_name)
             if not app_path.startswith("hdfs://"):
                 app_path = "hdfs://" + app_path
