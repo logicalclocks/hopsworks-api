@@ -408,6 +408,16 @@ class HopsworksUdf:
         state["_return_types_tuple"] = None
         return state
 
+    def __setstate__(self, state):
+        # A UDF pickled by an older library lacks the attributes added since, and kept its context in a dictionary.
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_stored_execution_mode", None)
+        if "_static_context" not in state:
+            self._static_context = _StaticContext()
+            self._static_context.variables = (
+                self.__dict__.pop("_transformation_context", None) or {}
+            )
+
     def _copy_sharing_context(self) -> HopsworksUdf:
         """Copy whose statistics can change on their own, and whose context stays the one of this UDF.
 

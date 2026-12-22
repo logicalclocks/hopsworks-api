@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import copyreg
 import datetime
 import decimal
 import errno
@@ -1213,6 +1214,59 @@ class TestMetadata:
         else:
             with pytest.raises(FeatureStoreException, match="needs Hopsworks 5.4"):
                 ratio_pa.to_dict()
+
+    def test_a_udf_pickled_by_an_older_library(self, mocker, monkeypatch):
+        mocker.patch("hopsworks_common.client._get_connection", return_value=None)
+        scaler = scale_pd("amount").alias("s")
+        scaler.transformation_statistics = {"amount": {"mean": 10.0}}
+        current_state = HopsworksUdf.__getstate__
+
+        def older_state(udf):
+            # 5.3 kept the context in a dictionary and had no stored mode.
+            state = current_state(udf)
+            del state["_stored_execution_mode"], state["_static_context"]
+            return {**state, "_transformation_context": {"factor": 3}}
+
+        with monkeypatch.context() as patched:
+            patched.setattr(HopsworksUdf, "__getstate__", older_state)
+            pickled = pickle.dumps(scaler)
+        restored = pickle.loads(pickled)
+
+        assert restored.to_dict()["executionMode"] == "PANDAS"
+        assert restored.transformation_context == {"factor": 3}
+        assert apply([restored], pd.DataFrame({"amount": [12.0]}))["s"][0] == 6.0
+
+    def test_a_graph_pickled_by_an_older_library(self, monkeypatch):
+        graph = TransformationExecutionDAG(
+            model_dependent(ratio_pd("amount", "balance"), ratio_pa("amount", "x"))
+        )
+        # 5.3 pickled the attributes of the graph, not the functions to build it from.
+        older_state = {
+            key: graph.__dict__[key]
+            for key in ("_nodes", "_dependencies", "_id_dependencies")
+        }
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                TransformationExecutionDAG,
+                "__reduce__",
+                lambda graph: (
+                    copyreg.__newobj__,
+                    (TransformationExecutionDAG,),
+                    older_state,
+                ),
+            )
+            pickled = pickle.dumps(graph)
+        restored = pickle.loads(pickled)
+
+        assert len(restored.nodes) == 2
+        assert restored._has_pandas_udf
+        arrow_node = next(
+            node
+            for node in restored.nodes
+            if node.hopsworks_udf.execution_mode == UDFExecutionMode.ARROW
+        )
+        assert restored._input_types(arrow_node) == {"amount": None, "x": None}
 
     @pytest.mark.parametrize("online", [True, False])
     def test_mode_of_a_newer_client(self, mocker, python_engine, online):

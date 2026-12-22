@@ -207,6 +207,10 @@ class TransformationExecutionDAG:
             (self._transformation_functions, None, self._feature_types),
         )
 
+    def __setstate__(self, state):
+        # Only a graph pickled by an older library, which kept its state rather than the functions to build it from, is restored with a state.
+        self.__init__(state["_nodes"])
+
     def _rebuilt(self) -> TransformationExecutionDAG:
         """This graph over the output names the functions have now.
 
