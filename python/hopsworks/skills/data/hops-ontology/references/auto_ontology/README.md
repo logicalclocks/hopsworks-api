@@ -137,7 +137,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    ```
 
    With `dynamicCatalogs` false, Trino loads a catalog the build creates only at its next restart, `nextScheduledRestart`: say so now, since the `sources` phase then stops until that time.
-3. **The data sources.** Each must exist, have SHARED credentials, be of a type Trino reads, and have a project catalog created from it, or you must be allowed to create one, which takes a Data owner (`hops project list` prints your role):
+3. **The data sources.** Each must exist, have SHARED credentials, be of a type Trino reads, and have a project catalog created from it, or create one:
 
    ```python
    import hopsworks
@@ -158,7 +158,7 @@ The app records the `documents` pipeline too when it creates the documents job f
              "catalog:", made or "none yet")
    ```
 
-   Refuse, setting `reqs` `unmet` with the reason, a missing data source; one with PROVIDED credentials, whose catalog would be private to one member and which the semantic layer does not read; one with no catalog type; and one without a catalog when you are not a Data owner: a Data owner creates the catalog from the data source, or builds the system.
+   Refuse, setting `reqs` `unmet` with the reason, a missing data source; one with PROVIDED credentials, whose catalog would be private to one member and which the semantic layer does not read; and one with no catalog type.
    The ingest job reads a source's declared keys through its catalog only when a Data owner runs it, so a Data scientist's system takes Platform Intelligence's suggestion or a column named like a key instead.
 4. **The feature groups.** Each picked one must exist at its version (`fs.get_feature_group(name, version)`).
    With `all_feature_groups`, the ingest job takes every cached, stream and external feature group but those of agents and of ontology systems, less what `feature_group_exclude` matches.
@@ -272,10 +272,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    Refuse, setting `reqs` `unmet` with the reason: a project not found, or found with another id, since another project has its name now; one rooted in a member's home under `Users/`, which the other members cannot read; and one whose `generated.yml` begins with anything but `# Generated from the ontology of system <slug>.`, since another system writes it.
    Its root must be readable by every member and editable by the system's members: a confirmed drafted metric is saved under its `models/drafted/` as the member who runs the app.
    `requirements.semantic_mode` does not apply to it: it keeps its own mode.
-7. **Resources, for a Data scientist.** When you are a Data scientist, `Resources` must be editable by members (`project.get_dataset_api().get("Resources")` answers its `permission`, `EDITABLE`): the semantic project's root is under it, and a confirmed drafted metric is saved there as the member who runs the app.
-   For an adopted project, the same holds for the dataset its root is in.
-   Ask a Data owner to make it editable otherwise, and set `reqs` `unmet` until then.
-8. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, and a Data owner may register providers of the project's own, so no key is in the project and none is read from a member's account.
+7. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, and a Data owner may register providers of the project's own, so no key is in the project and none is read from a member's account.
    The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`.
    A picked LLM is named on the gateway as `default` for `{source: DEFAULT}`, the project's default model, and by its `id` for `PROJECT` and `EXTERNAL`; an older answer's text is the name.
    The form and `hops factory run` offer no `SHARED` model for these fields, but an older answer may still hold one.
@@ -309,18 +306,18 @@ The app records the `documents` pipeline too when it creates the documents job f
    Any of these sets `reqs` `unmet`, naming what to ask for; the `local` mode is the alternative.
    The gateway routes a request by its model name alone, so a granted embedding model such as `openai/text-embedding-3-small` answers `/embeddings`.
    An administrator registers it with the chat capability, since every registered model declares chat, messages or responses: the check takes a model by its name and never by its capabilities.
-9. **The embedding dimension.**
+8. **The embedding dimension.**
    The runtime asks an embedding model on the gateway for `requirements.embedding_dim` dimensions through the `dimensions` field of the embeddings request, so the model must take that field (OpenAI's text-embedding-3 models do) or return that size anyway.
    With `embedding_mode: local` the dimension is 2048 whatever the answer, since the local deployment returns 2048 dimensions and the runtime does not truncate them: when the answer was `"1024"`, say so in the phase's report.
    With `embedding_mode` `cpu` or `deployment` it is the size the model answers, whatever the answer: 768 for `intfloat/multilingual-e5-base` and 384 for `intfloat/multilingual-e5-small`, and the models phase measures it for any model; say so in the phase's report too.
    `embedding_deployment_model: registry` without an `embedding_registry_model` sets `reqs` `unmet`, naming the field.
-10. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
+9. **ontology.yaml.** Write `ontology.yaml` in this directory from `$REF/ontology.yaml.template`, the only file written from the answers:
     - `name` and `app` are the slug;
     - `embedding.mode` and `llm.mode` are `requirements.embedding_mode` and `requirements.llm_mode`;
     - in cpu mode, the default, `embedding.model` is the registry name of `requirements.embedding_deployment_model`'s row in [The embedding model on CPU](#the-embedding-model-on-cpu), `multilingual_e5_base` or `multilingual_e5_small`, and for `registry` `requirements.embedding_registry_model`; `embedding.query_prefix` and `embedding.passage_prefix` are the row's, e5's, and for `registry` `requirements.embedding_query_prefix` and `requirements.embedding_passage_prefix`, null when absent; `embedding.model_version` is the version the models phase writes; the app and the jobs load the model themselves and read no account variable;
-    - in the other modes leave out `embedding.model_version`, `embedding.query_prefix` and `embedding.passage_prefix`; in gateway mode `embedding.model` is `requirements.embedding_gateway_model` and `llm.model` the name of `requirements.llm_gateway_model` (step 8), and the runtime reads no account variable; in local mode `llm.model` is null and `embedding.model` is `nvidia/Nemotron-3.5-Embed-1B-BF16` with `embedding.deployment` `nemotronembed`;
+    - in the other modes leave out `embedding.model_version`, `embedding.query_prefix` and `embedding.passage_prefix`; in gateway mode `embedding.model` is `requirements.embedding_gateway_model` and `llm.model` the name of `requirements.llm_gateway_model` (step 7), and the runtime reads no account variable; in local mode `llm.model` is null and `embedding.model` is `nvidia/Nemotron-3.5-Embed-1B-BF16` with `embedding.deployment` `nemotronembed`;
     - in deployment mode `embedding.model` is `requirements.embedding_deployment_model` and `embedding.deployment` its deployment in [The embedding model on CPU](#the-embedding-model-on-cpu), `e5baseembed` or `e5smallembed`, and for `registry` `embedding.model` is `requirements.embedding_registry_model` and `embedding.deployment` the deployment named after it there; the runtime calls that deployment and reads no account variable;
-    - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` names the same model as `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the name of the fast model on the gateway (step 8) in gateway mode, else null;
+    - `llm_fast` stays commented out when `requirements.llm_fast_mode` is `requirements.llm_mode` and, in gateway mode, `requirements.llm_fast_gateway_model` names the same model as `requirements.llm_gateway_model`: the cheap role then takes `llm`'s mode and model; otherwise uncomment it, with `mode` the answer, `deployment: nemotronllm`, and `model` the name of the fast model on the gateway (step 7) in gateway mode, else null;
     - `embedding.dimension` is `requirements.embedding_dim` as a number, 2048 in local mode, and in cpu and deployment mode 768 for e5-base, 384 for e5-small and the answer for a registry model until the models phase writes the size the model answers; `embedding.request` stays `v1-prefix`;
     - `sources` has one `data_source` entry per data source: `tables: all` when its `tables` answer is empty, with `exclude` split on commas, else `tables` split on commas and no `exclude`; `database` only when answered;
     - then, when any feature group is picked, one `feature_groups` entry listing them as `{name, version}`, or with `all_feature_groups` the entry `{feature_groups: all, exclude: [...]}`; no entry otherwise;
