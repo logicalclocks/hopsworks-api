@@ -134,7 +134,7 @@ class TestAggregateWindowParameter:
             [
                 make_statement(
                     "SELECT `user_id`, SUM(`amount`) AS `amount_sum` FROM `db`.`t_1` "
-                    "WHERE `user_id` IN (?) AND `event_time` >= ? GROUP BY `user_id`",
+                    "WHERE `user_id` IN ? AND `event_time` >= ? GROUP BY `user_id`",
                     aggregate_window=3600,
                 )
             ],
