@@ -1035,10 +1035,31 @@ def fg_stats(ctx: click.Context, name: str, version: int | None, compute: bool) 
     )
 
 
+def _embed_query(fg: Any, text: str) -> list[float]:
+    """The vector of `text` from the query deployment of the model `fg` records."""
+    from hopsworks.cli import embed_run  # noqa: PLC0415
+    from hopsworks_agents import embed as embed_client  # noqa: PLC0415
+
+    info = embed_run.described(fg)
+    if info is None:
+        raise click.ClickException(
+            f"Feature group '{fg.name}' was not made by hops fg embed, so no model is recorded for a text: "
+            "pass --vector."
+        )
+    try:
+        return embed_client.embed_query(text, model=info["model"])
+    except (ValueError, embed_client.EmbedError) as exc:
+        raise click.ClickException(
+            f"Could not embed the query with {info['model']}: {exc}"
+        ) from exc
+
+
 @fg_group.command("search")
 @click.argument("name")
+@click.argument("text", required=False)
 @click.option(
-    "--vector", required=True, help='Comma-separated query vector, e.g. "0.1,0.2,0.3".'
+    "--vector",
+    help='Comma-separated query vector, e.g. "0.1,0.2,0.3", instead of TEXT.',
 )
 @click.option("--col", help="Embedding column name; inferred when only one exists.")
 @click.option(
@@ -1049,28 +1070,40 @@ def fg_stats(ctx: click.Context, name: str, version: int | None, compute: bool) 
 def fg_search(
     ctx: click.Context,
     name: str,
-    vector: str,
+    text: str | None,
+    vector: str | None,
     col: str | None,
     k: int,
     version: int | None,
 ) -> None:
     """Run a KNN similarity search against a feature group's embedding column.
 
+    Give the query as TEXT or as --vector. A TEXT is embedded with the model
+    that the description of a group made by `hops fg embed` records: the text
+    model for a text group, and the image model, which finds images and video
+    frames by what they show, for an image or video group.
+
     Args:
         ctx: Click context.
         name: Feature group name.
+        text: Query text, embedded with the group's model.
         vector: Comma-separated query vector.
         col: Embedding column; inferred when omitted.
         k: Number of neighbors to return.
         version: Feature group version.
     """
+    if (text is None) == (vector is None):
+        raise click.UsageError("Give exactly one of TEXT and --vector.")
     fg = _get_fg(ctx, name, version)
-    try:
-        query = [float(x) for x in vector.split(",") if x.strip()]
-    except ValueError as exc:
-        raise click.BadParameter(
-            f"Invalid vector: {exc}", param_hint="--vector"
-        ) from exc
+    if text is not None:
+        query = _embed_query(fg, text)
+    else:
+        try:
+            query = [float(x) for x in vector.split(",") if x.strip()]
+        except ValueError as exc:
+            raise click.BadParameter(
+                f"Invalid vector: {exc}", param_hint="--vector"
+            ) from exc
 
     try:
         results = fg.find_neighbors(embedding=query, col=col, k=k)

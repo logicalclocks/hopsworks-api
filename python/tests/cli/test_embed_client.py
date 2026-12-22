@@ -7,17 +7,21 @@ attempts the call made.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import requests
+from hopsworks.cli import embed_run
 from hopsworks_agents import embed
 from hopsworks_common.client import base
 
 
 MODEL = "bge_small_en_v1_5"
+IMAGE_MODEL = "siglip2_base_patch16_224"
 
 
 def _response(status, body=None, headers=None):
@@ -235,3 +239,236 @@ def test_one_call_of_ours_is_one_attempt_at_the_session(wire):
     wire.script.append(_ok())
     embed.embed_query("q")
     assert len(wire.sent) == 1
+
+
+@pytest.fixture
+def image_wire(wire, monkeypatch):
+    monkeypatch.setenv("HOPSABLE_EMBEDDING_IMAGE_MODEL", IMAGE_MODEL)
+    return wire
+
+
+def _picture(size=(640, 360), mode="RGB", noise=False):
+    from PIL import Image
+
+    if noise:
+        import numpy as np
+
+        data = np.random.default_rng(1).integers(0, 256, (*size[::-1], 3), np.uint8)
+        return Image.fromarray(data)
+    return Image.new(
+        mode, size, (200, 30, 30, 255) if mode == "RGBA" else (200, 30, 30)
+    )
+
+
+def _png(**kwargs) -> bytes:
+    out = io.BytesIO()
+    _picture(**kwargs).save(out, "PNG")
+    return out.getvalue()
+
+
+def test_the_image_model_has_its_own_variable_and_deployments(image_wire):
+    assert embed.endpoint(image=True) == ("serving", "embedderimage", IMAGE_MODEL)
+    assert embed.endpoint(build=True, image=True) == (
+        "serving",
+        "embedderimagebuild",
+        IMAGE_MODEL,
+    )
+    assert embed.endpoint() == ("serving", "embedder", MODEL)
+
+
+def test_the_image_endpoint_needs_the_image_model_and_not_the_text_one(wire):
+    with pytest.raises(ValueError, match="HOPSABLE_EMBEDDING_IMAGE_MODEL") as raised:
+        embed.endpoint(build=True, image=True)
+    assert "HOPSABLE_EMBEDDING_MODEL" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"size": (90, 1200)}, {"mode": "RGBA"}, {"size": (224, 224)}]
+)
+def test_an_image_becomes_a_224_square_jpeg_under_64_kib(kwargs):
+    from PIL import Image
+
+    jpeg = embed.jpeg_224(_png(**kwargs))
+    picture = Image.open(io.BytesIO(jpeg))
+    assert (picture.format, picture.size, picture.mode) == ("JPEG", (224, 224), "RGB")
+    assert len(jpeg) <= 64 * 1024
+
+
+def test_a_pillow_image_is_taken_as_it_is():
+    from PIL import Image
+
+    jpeg = embed.jpeg_224(_picture((50, 80)))
+    assert Image.open(io.BytesIO(jpeg)).size == (224, 224)
+
+
+def test_a_jpeg_over_the_limit_lowers_the_quality_until_it_fits(monkeypatch):
+    # A noisy 224 by 224 picture is 45 KB at the first quality, under the real limit,
+    # so the limit is lowered to make the steps run.
+    from PIL import Image
+
+    noisy = _picture((224, 224), noise=True)
+    first = io.BytesIO()
+    noisy.save(first, "JPEG", quality=embed.IMAGE_QUALITIES[0])
+    monkeypatch.setattr(embed, "IMAGE_MAX_BYTES", 30_000)
+    assert first.tell() > embed.IMAGE_MAX_BYTES
+    jpeg = embed.jpeg_224(noisy)
+    assert len(jpeg) <= 30_000
+    assert Image.open(io.BytesIO(jpeg)).size == (224, 224)
+    monkeypatch.setattr(embed, "IMAGE_MAX_BYTES", 1_000)
+    with pytest.raises(ValueError, match="does not fit"):
+        embed.jpeg_224(noisy)
+
+
+def test_bytes_that_are_not_an_image_are_refused():
+    with pytest.raises(ValueError, match="not an image"):
+        embed.jpeg_224(b"not an image at all")
+
+
+def test_image_files_go_to_the_image_query_deployment_eight_a_call(
+    image_wire, tmp_path
+):
+    paths = []
+    for i in range(10):
+        path = tmp_path / f"{i}.png"
+        path.write_bytes(_png(size=(100 + i, 80)))
+        paths.append(path)
+    image_wire.script += [_ok(8, IMAGE_MODEL), _ok(2, IMAGE_MODEL)]
+    vectors = embed.embed_images(paths)
+    assert len(vectors) == 10
+    assert all(url.endswith("/embedderimage:predict") for url, _ in image_wire.sent)
+    assert [len(b["instances"][0]["input"]) for _, b in image_wire.sent] == [8, 2]
+    first = image_wire.sent[0][1]["instances"][0]
+    assert first["model"] == IMAGE_MODEL
+    from PIL import Image
+
+    sent = Image.open(io.BytesIO(base64.b64decode(first["input"][0]["image"])))
+    assert (sent.format, sent.size) == ("JPEG", (224, 224))
+
+
+def test_image_files_need_the_image_model_variable(wire, tmp_path):
+    path = tmp_path / "a.png"
+    path.write_bytes(_png())
+    with pytest.raises(ValueError, match="HOPSABLE_EMBEDDING_IMAGE_MODEL"):
+        embed.embed_images([path])
+    assert wire.sent == []
+
+
+def test_a_file_that_is_not_an_image_is_refused_before_it_is_sent(image_wire, tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("words")
+    with pytest.raises(ValueError, match="not an image"):
+        embed.embed_images([path])
+    assert image_wire.sent == []
+
+
+def test_a_batch_is_prepared_only_after_the_one_before_was_answered(wire):
+    wire.script += [_ok(64), _ok(64), _ok(2)]
+    seen = []
+
+    def prepare(chunk):
+        seen.append((len(chunk), len(wire.sent)))
+        return [str(i) for i in chunk]
+
+    vectors = embed.embed_prepared(list(range(130)), prepare)
+    assert len(vectors) == 130
+    assert seen == [(64, 0), (64, 1), (2, 2)]
+    assert all(url.endswith("/embedderbuild:predict") for url, _ in wire.sent)
+
+
+def test_a_query_of_the_image_model_goes_to_the_image_query_deployment(image_wire):
+    image_wire.script += [_ok(1, IMAGE_MODEL), _ok(1, MODEL)]
+    embed.embed_query("A Red Car", model=IMAGE_MODEL)
+    embed.embed_query("a red car", model=MODEL)
+    (url_image, body_image), (url_text, body_text) = image_wire.sent
+    assert url_image.endswith("/embedderimage:predict")
+    assert body_image == {"instances": [{"model": IMAGE_MODEL, "input": ["A Red Car"]}]}
+    assert url_text.endswith("/embedder:predict")
+    assert body_text["instances"][0]["model"] == MODEL
+
+
+def test_search_reads_the_model_from_the_description_of_the_group(image_wire):
+    from hopsworks.cli.commands import fg as fg_commands
+
+    def group(model):
+        return SimpleNamespace(
+            name="pics_emb",
+            description=embed_run.description(
+                "pics", 1, "path", model, 768, "pics_emb"
+            ),
+        )
+
+    image_wire.script += [_ok(1, IMAGE_MODEL), _ok(1, MODEL)]
+    fg_commands._embed_query(group(IMAGE_MODEL), "red car")
+    fg_commands._embed_query(group(MODEL), "red car")
+    assert [u.rsplit("/", 1)[1] for u, _ in image_wire.sent] == [
+        "embedderimage:predict",
+        "embedder:predict",
+    ]
+
+
+def test_search_by_text_refuses_a_group_hops_fg_embed_did_not_make(wire):
+    import click
+    from hopsworks.cli.commands import fg as fg_commands
+
+    other = SimpleNamespace(name="plain", description="my table")
+    with pytest.raises(click.ClickException, match="pass --vector"):
+        fg_commands._embed_query(other, "red car")
+    assert wire.sent == []
+
+
+def test_fg_search_by_text_embeds_with_the_model_of_the_group_and_searches(
+    image_wire, mock_project
+):
+    import json as _json
+
+    from click.testing import CliRunner
+    from hopsworks.cli.main import cli
+
+    group = mock.MagicMock()
+    group.name = "pics_emb"
+    group.description = embed_run.description(
+        "pics", 1, "path", IMAGE_MODEL, 768, "pics_emb"
+    )
+    group.find_neighbors.return_value = [(0.91, ("a", 0, "a.png"))]
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = group
+    image_wire.script.append(_ok(1, IMAGE_MODEL))
+    result = CliRunner().invoke(
+        cli, ["--json", "fg", "search", "pics_emb", "A Red Car", "--k", "3"]
+    )
+    assert result.exit_code == 0, result.output
+    (url, body) = image_wire.sent[0]
+    assert url.endswith("/embedderimage:predict")
+    assert body == {"instances": [{"model": IMAGE_MODEL, "input": ["A Red Car"]}]}
+    group.find_neighbors.assert_called_once_with(embedding=[0.0], col=None, k=3)
+    assert _json.loads(result.stdout) == [{"score": 0.91, "row": ["a", 0, "a.png"]}]
+
+
+def test_a_build_of_images_reads_each_batch_as_its_request_is_sent(
+    image_wire, tmp_path
+):
+    from hopsworks.cli.embed_media import Media
+
+    pics = tmp_path / "pics"
+    pics.mkdir()
+    for i in range(70):
+        (pics / f"{i}.png").write_bytes(_png(size=(40 + i, 30)))
+    media = Media("image", tmp_path)
+    items = [item for i in range(70) for item in media.measure(f"pics/{i}.png")]
+    image_wire.script += [_ok(64, IMAGE_MODEL), _ok(6, IMAGE_MODEL)]
+    reads = []
+    original = media.load
+
+    def load(batch):
+        reads.append((len(batch), len(image_wire.sent)))
+        return original(batch)
+
+    vectors = embed.embed_prepared(
+        items, load, deployment="embedderimagebuild", model=IMAGE_MODEL
+    )
+    assert len(vectors) == 70
+    assert reads == [(64, 0), (6, 1)]
+    assert all(
+        url.endswith("/embedderimagebuild:predict") for url, _ in image_wire.sent
+    )
+    sent = image_wire.sent[0][1]["instances"][0]["input"]
+    assert len(sent) == 64 and all(list(i) == ["image"] for i in sent)

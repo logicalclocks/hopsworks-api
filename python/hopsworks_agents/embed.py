@@ -20,8 +20,10 @@ and refreshes. Each is named by configuration, never by a key.
 
     HOPSABLE_EMBEDDING_PROJECT           the project serving the deployments
     HOPSABLE_EMBEDDING_MODEL             the model name sent in each request, and the one each answer must report
+    HOPSABLE_EMBEDDING_IMAGE_MODEL       the same for the image model, which serves images and texts in one vector space
     HOPSABLE_EMBEDDING_DEPLOYMENT        the query deployment, default ``embedder``
     HOPSABLE_EMBEDDING_BUILD_DEPLOYMENT  the build deployment, default ``embedderbuild``
+    (the image model's deployments are ``embedderimage`` for queries and ``embedderimagebuild`` for builds)
     HOPSABLE_EMBEDDING_QUERY_DEADLINE_S  seconds one query call may take in all, default 30
     HOPSABLE_EMBEDDING_BUILD_DEADLINE_S  seconds one build call may take in all, default 600
 
@@ -30,7 +32,9 @@ with the caller's own credentials: in a job or a deployment that is its
 serving API key (``Authorization: ApiKey``); outside a cluster it falls back to
 the Hopsworks inference route of the serving project. No other key is read.
 
-The request is OpenAI's embeddings body inside KServe's envelope::
+The request is OpenAI's embeddings body inside KServe's envelope. For the
+image model an input is also ``{"image": "<base64 JPEG>"}``, a JPEG of exactly
+224 by 224 pixels and at most 64 KiB (:func:`jpeg_224` makes one)::
 
     {"instances": [{"model": "<model>", "input": ["text", ...]}]}
     {"predictions": [{"model": "<model>", "data": [{"embedding": [...]}, ...]}]}
@@ -41,31 +45,47 @@ failed before a byte was sent, are the only retried failures: with the
 inside one deadline that counts the time each attempt took. Every attempt is
 one HTTP request: the transport underneath does not retry.
 
-``hops fg embed`` writes groups with :func:`embed_texts`, and the agent ``hops
+``hops fg embed`` writes groups with :func:`embed_texts` or :func:`embed_prepared`, and the agent ``hops
 agent init --search`` writes embeds its queries with :func:`embed_query`.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import random
 import time
+from base64 import b64encode
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import requests
 from hopsworks_apigen import public
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 PROJECT_ENV = "HOPSABLE_EMBEDDING_PROJECT"
 DEPLOYMENT_ENV = "HOPSABLE_EMBEDDING_DEPLOYMENT"
 BUILD_DEPLOYMENT_ENV = "HOPSABLE_EMBEDDING_BUILD_DEPLOYMENT"
 MODEL_ENV = "HOPSABLE_EMBEDDING_MODEL"
+IMAGE_MODEL_ENV = "HOPSABLE_EMBEDDING_IMAGE_MODEL"
 QUERY_DEADLINE_ENV = "HOPSABLE_EMBEDDING_QUERY_DEADLINE_S"
 BUILD_DEADLINE_ENV = "HOPSABLE_EMBEDDING_BUILD_DEADLINE_S"
 
 DEFAULT_QUERY_DEPLOYMENT = "embedder"
 DEFAULT_BUILD_DEPLOYMENT = "embedderbuild"
+IMAGE_QUERY_DEPLOYMENT = "embedderimage"
+IMAGE_BUILD_DEPLOYMENT = "embedderimagebuild"
+
+#: What the image deployments accept: a JPEG of IMAGE_SIDE by IMAGE_SIDE pixels, at most IMAGE_MAX_BYTES decoded.
+IMAGE_SIDE = 224
+IMAGE_MAX_BYTES = 64 * 1024
+#: JPEG qualities tried in turn until the image fits IMAGE_MAX_BYTES.
+IMAGE_QUALITIES = (90, 80, 70, 60, 50, 40, 30, 20, 10)
 
 #: Texts per request, as the deployments cap them: the query one takes 8, the build one 64.
 QUERY_BATCH = 8
@@ -97,29 +117,39 @@ def endpoint(
     model: str | None = None,
     *,
     build: bool = False,
+    image: bool = False,
 ) -> tuple[str, str, str]:
     """The (project, deployment, model) to embed with: the arguments, else the environment.
 
-    The deployment is the query one, or the build one with ``build``; each has a default.
+    The deployment is the query one, or the build one with ``build``; each has a
+    default. With ``image`` the model comes from ``HOPSABLE_EMBEDDING_IMAGE_MODEL``
+    and the deployments are ``embedderimage`` and ``embedderimagebuild``.
 
     Raises:
         ValueError: The project or the model is neither passed nor set in the environment.
     """
-    if build:
+    if image:
+        deployment = deployment or (
+            IMAGE_BUILD_DEPLOYMENT if build else IMAGE_QUERY_DEPLOYMENT
+        )
+        model_env = IMAGE_MODEL_ENV
+    elif build:
         deployment = (
             deployment
             or os.environ.get(BUILD_DEPLOYMENT_ENV)
             or DEFAULT_BUILD_DEPLOYMENT
         )
+        model_env = MODEL_ENV
     else:
         deployment = (
             deployment or os.environ.get(DEPLOYMENT_ENV) or DEFAULT_QUERY_DEPLOYMENT
         )
+        model_env = MODEL_ENV
     project = project or os.environ.get(PROJECT_ENV)
-    model = model or os.environ.get(MODEL_ENV)
+    model = model or os.environ.get(model_env)
     missing = [
         name
-        for name, value in ((PROJECT_ENV, project), (MODEL_ENV, model))
+        for name, value in ((PROJECT_ENV, project), (model_env, model))
         if not value
     ]
     if missing:
@@ -156,6 +186,36 @@ def embed_texts(
 
 
 @public
+def embed_prepared(
+    items: Sequence,
+    prepare: Callable[[list], list],
+    *,
+    project: str | None = None,
+    deployment: str | None = None,
+    model: str | None = None,
+) -> list[list[float]]:
+    """One vector per item, in order, from the build deployment, with each batch made as its request is sent.
+
+    ``prepare`` turns up to ``BUILD_BATCH`` items into as many inputs (texts or
+    ``{"image": ...}`` dicts). It runs once per request, after the one before
+    it was answered, so the files behind a large list are read at the pace of
+    the deployment and never ahead of it. Pass the image model's endpoint to
+    embed images.
+
+    Raises:
+        ValueError: No endpoint is configured, or the answer is not one vector per item of the model.
+        EmbedError: The deployment stayed busy past the deadline, or refused the call.
+    """
+    return _embed(
+        items,
+        endpoint(project, deployment, model, build=True),
+        BUILD_BATCH,
+        _deadline(BUILD_DEADLINE_ENV, BUILD_DEADLINE_S),
+        prepare,
+    )
+
+
+@public
 def embed_query(
     text: str,
     *,
@@ -165,16 +225,98 @@ def embed_query(
 ) -> list[float]:
     """The vector of one query text from the query deployment, within ``QUERY_DEADLINE_S``.
 
+    ``model`` names the model a group was built with. The image model, as
+    ``HOPSABLE_EMBEDDING_IMAGE_MODEL`` names it, goes to ``embedderimage``;
+    any other model goes to the text query deployment.
+
     Raises:
         ValueError: No endpoint is configured, or the answer is not one vector of the model.
         EmbedError: The deployment stayed busy past the deadline, or refused the call.
     """
+    image = bool(model) and model == os.environ.get(IMAGE_MODEL_ENV)
     return _embed(
         [text],
-        endpoint(project, deployment, model),
+        endpoint(project, deployment, model, image=image),
         QUERY_BATCH,
         _deadline(QUERY_DEADLINE_ENV, QUERY_DEADLINE_S),
     )[0]
+
+
+@public
+def embed_images(
+    paths: Sequence[str | os.PathLike],
+    *,
+    project: str | None = None,
+    deployment: str | None = None,
+    model: str | None = None,
+) -> list[list[float]]:
+    """One vector per image file, in order, from the image query deployment, for an app.
+
+    Each file is read, resized to 224 by 224 and sent as a JPEG, ``QUERY_BATCH``
+    files a request, each read just before its request. The vectors share a
+    space with the texts of :func:`embed_query`, so an image finds texts and a
+    text finds images.
+
+    Raises:
+        ValueError: No endpoint is configured, a file is not an image, or the answer is not one vector per image.
+        EmbedError: The deployment stayed busy past the deadline, or refused the call.
+    """
+
+    def prepare(chunk: list) -> list[dict]:
+        out = []
+        for path in chunk:
+            with open(path, "rb") as f:
+                out.append(image_input(jpeg_224(f.read())))
+        return out
+
+    return _embed(
+        list(paths),
+        endpoint(project, deployment, model, image=True),
+        QUERY_BATCH,
+        _deadline(QUERY_DEADLINE_ENV, QUERY_DEADLINE_S),
+        prepare,
+    )
+
+
+def jpeg_224(data: bytes | object) -> bytes:
+    """A JPEG of exactly 224 by 224 pixels and at most 64 KiB, from an image's bytes or a Pillow image.
+
+    The picture is squeezed to the square the way the model's own processor
+    does, not cropped. The quality drops in steps until the file fits.
+
+    Raises:
+        ValueError: The bytes are not an image Pillow reads, or no quality fits the limit.
+    """
+    try:
+        from PIL import Image  # noqa: PLC0415 - Pillow is needed by image callers only
+    except ImportError:
+        raise ValueError(
+            "Embedding images needs Pillow in this Python environment; it is not installed."
+        ) from None
+    try:
+        picture = (
+            Image.open(io.BytesIO(data))
+            if isinstance(data, bytes | bytearray)
+            else data
+        )
+        picture = picture.convert("RGB").resize(
+            (IMAGE_SIDE, IMAGE_SIDE), Image.Resampling.BICUBIC
+        )
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"The input is not an image Pillow can read: {exc}") from exc
+    for quality in IMAGE_QUALITIES:
+        out = io.BytesIO()
+        picture.save(out, "JPEG", quality=quality)
+        if out.tell() <= IMAGE_MAX_BYTES:
+            return out.getvalue()
+    raise ValueError(
+        f"The image does not fit {IMAGE_MAX_BYTES} bytes as a {IMAGE_SIDE} by {IMAGE_SIDE} JPEG."
+    )
+
+
+def image_input(jpeg: bytes) -> dict:
+    """The request input of one JPEG made by :func:`jpeg_224`."""
+    return {"image": b64encode(jpeg).decode("ascii")}
 
 
 def _deadline(env: str, default: float) -> float:
@@ -191,12 +333,18 @@ def _deadline(env: str, default: float) -> float:
 
 
 def _embed(
-    texts: list[str], target: tuple[str, str, str], batch: int, deadline_s: float
+    items: Sequence,
+    target: tuple[str, str, str],
+    batch: int,
+    deadline_s: float,
+    prepare: Callable[[list], list] | None = None,
 ) -> list[list[float]]:
     project, deployment, model = target
     vectors: list[list[float]] = []
-    for start in range(0, len(texts), batch):
-        chunk = list(texts[start : start + batch])
+    for start in range(0, len(items), batch):
+        chunk = list(items[start : start + batch])
+        if prepare is not None:
+            chunk = prepare(chunk)
         answer = _predict(
             project,
             deployment,

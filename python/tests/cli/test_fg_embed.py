@@ -489,6 +489,121 @@ def test_the_lease_options_are_gone():
         assert result.exit_code == 2 and "No such option" in result.output
 
 
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["fg", "embed", "pics"], "exactly one of --text, --image and --video"),
+        (
+            ["fg", "embed", "pics", "--image", "p", "--video", "v"],
+            "exactly one of --text, --image and --video",
+        ),
+        (
+            ["fg", "embed", "pics", "--text", "t", "--image", "p"],
+            "exactly one of --text, --image and --video",
+        ),
+        (
+            ["fg", "embed", "pics", "--image", "p", "--frame-every", "2"],
+            "--frame-every goes with --video only",
+        ),
+        (
+            ["fg", "embed", "pics", "--image", "p", "--max-frames", "9"],
+            "--max-frames goes with --video only",
+        ),
+        (
+            ["fg", "embed", "pics", "--video", "v", "--chunk-chars", "500"],
+            "--chunk-chars goes with --text only",
+        ),
+        (
+            ["fg", "embed", "pics", "--text", "t", "--frame-every", "2"],
+            "--frame-every goes with --video only",
+        ),
+    ],
+)
+def test_one_kind_of_column_is_given_with_only_its_own_options(
+    mock_project, monkeypatch, args, message
+):
+    monkeypatch.setenv("HOPSABLE_EMBEDDING_PROJECT", "serving")
+    monkeypatch.setenv("HOPSABLE_EMBEDDING_MODEL", "bge_small_en_v1_5")
+    monkeypatch.setenv("HOPSABLE_EMBEDDING_IMAGE_MODEL", "siglip2_base_patch16_224")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 2, result.output
+    assert message in result.output
+
+
+@pytest.mark.parametrize("kind", ["--image", "--video"])
+def test_an_image_or_video_build_needs_the_image_model_variable(
+    mock_project, monkeypatch, kind
+):
+    monkeypatch.setenv("HOPSABLE_EMBEDDING_PROJECT", "serving")
+    monkeypatch.setenv("HOPSABLE_EMBEDDING_MODEL", "bge_small_en_v1_5")
+    monkeypatch.delenv("HOPSABLE_EMBEDDING_IMAGE_MODEL", raising=False)
+    result = CliRunner().invoke(cli, ["fg", "embed", "pics", kind, "path"])
+    assert result.exit_code == 2, result.output
+    assert "HOPSABLE_EMBEDDING_IMAGE_MODEL" in result.output
+    assert "pass --embedding-project and --embedding-model" in result.output
+
+
+def test_the_embed_help_names_the_image_and_video_options():
+    output = CliRunner().invoke(cli, ["fg", "embed", "-h"]).output
+    for word in (
+        "--image",
+        "--video",
+        "--frame-every",
+        "--max-frames",
+        "25,000 images and frames",
+        "HOPSABLE_EMBEDDING_IMAGE_MODEL",
+    ):
+        assert word in output, word
+
+
+def test_a_new_video_job_runs_in_the_environment_that_has_a_decoder():
+    from hopsworks.cli.commands import embed
+
+    assert embed._job_environment("video", None, None) == "document-pipeline"
+    assert embed._job_environment("video", "mine", None) == "mine"
+    # An existing job keeps the environment it has.
+    assert embed._job_environment("video", None, object()) is None
+    for mode in ("text", "image"):
+        assert embed._job_environment(mode, None, None) is None
+
+
+def test_a_video_group_has_a_second_column_and_an_image_group_does_not(mock_project):
+    from hopsworks.cli.commands import embed
+
+    fs = mock_project.get_feature_store.return_value
+    src = SimpleNamespace(name="clips", version=1)
+    names = {}
+    for video in (False, True):
+        embed._create_group(
+            fs, "g", 1, src, "path", "siglip", 768, SimpleNamespace(id=5), video
+        )
+        features = fs.create_feature_group.call_args.kwargs["features"]
+        names[video] = {f.name: f.type for f in features}
+    assert "at_s" not in names[False]
+    assert names[True]["at_s"] == "double"
+    assert {k: v for k, v in names[True].items() if k != "at_s"} == names[False]
+
+
+def test_search_takes_exactly_one_of_a_text_and_a_vector(mock_project):
+    for args in (
+        ["fg", "search", "g"],
+        ["fg", "search", "g", "a car", "--vector", "1"],
+    ):
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 2, result.output
+        assert "exactly one of TEXT and --vector" in result.output
+
+
+def test_search_by_text_refuses_a_group_that_records_no_model(mock_project):
+    group = mock.MagicMock()
+    group.name, group.description = "plain", "my table"
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = group
+    result = CliRunner().invoke(cli, ["fg", "search", "plain", "a car"])
+    assert result.exit_code == 1, result.output
+    assert "pass --vector" in result.output
+    group.find_neighbors.assert_not_called()
+
+
 def test_the_job_script_runs_the_cli_with_the_job_arguments():
     from hopsworks.cli.commands import embed
 

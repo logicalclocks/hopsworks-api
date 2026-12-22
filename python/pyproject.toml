@@ -133,6 +133,10 @@ dev = [
     # Serving metrics and spans are recorded only when the deployment image provides these.
     "prometheus-client==0.26.0",
     "opentelemetry-sdk==1.45.1",
+    # The image and video tests of `hops fg embed` decode real files; the job image provides these at run time.
+    "pillow",
+    "opencv-python-headless",
+    "av",
 ]
 polars = [
     "polars>=0.20.31,<=1.40.1",

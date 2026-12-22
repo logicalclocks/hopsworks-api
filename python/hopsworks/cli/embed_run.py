@@ -1,4 +1,4 @@
-"""One run of ``hops fg embed``, in the group's job: chunk a text column, embed it, converge the group.
+"""One run of ``hops fg embed``, in the group's job: chunk a text column, or read an image or video column, embed it, converge the group.
 
 The group is keyed by ``(doc_id, chunk_ix)``; ``doc_id`` is the source row's
 primary key. ``hops fg embed`` makes the group, fenced, with this job as its
@@ -7,7 +7,9 @@ group is missing. A run converges the group onto the source in this order:
 
 1. Inputs. The source is read once from a pinned commit and the read stops
    past the input maximum. One chunk is embedded to check the model's
-   dimension against the group's. Nothing is written yet.
+   dimension against the group's. Nothing is written yet. For an image or
+   video column (``embed_media``) a chunk is an image or a frame, its hash is
+   that of its file, and the source's files are read once to hash them.
 2. Claim. The backend gives this execution its epoch e and the epochs below e
    whose runs did not settle. A newer run holding the group stops this one.
 3. Fence. An empty Delta commit recording e, then one fence record per
@@ -38,6 +40,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from hopsworks.cli import embed_media
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -57,11 +61,15 @@ READ_BATCH = 200
 #: vectors a run reads) and bytes of source text.
 MAX_CHUNKS = 50_000
 MAX_BYTES = 100_000_000
+#: The supported input of an image or video group, in images and frames: the vector
+#: bytes of MAX_CHUNKS at 384 dimensions, at the image model's 768.
+MAX_IMAGES = 25_000
 #: Source rows per Arrow batch of the source read.
 SOURCE_BATCH = 1_000
 #: Hopsworks variables an admin sets; each is a positive integer, absent for the default.
 VAR_MAX_CHUNKS = "platform_jobs_embed_max_chunks"
 VAR_MAX_BYTES = "platform_jobs_embed_max_source_bytes"
+VAR_MAX_IMAGES = "platform_jobs_embed_max_images"
 VAR_MIN_INTERVAL = "platform_jobs_embed_min_interval_minutes"
 #: The id of the job execution running this process, set by Hopsworks in the job's container.
 EXECUTION_ENV = "HOPSWORKS_JOB_EXECUTION_ID"
@@ -141,6 +149,11 @@ def embed_limits() -> tuple[int, int]:
     )
 
 
+def image_limit() -> int:
+    """The most images and frames, rows included, in one image or video group on this cluster."""
+    return variable_int(VAR_MAX_IMAGES, MAX_IMAGES)
+
+
 def chunks(
     text: Any, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP
 ) -> list[str]:
@@ -175,6 +188,11 @@ def chunks(
 
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def digest_of(chunk: Any) -> str:
+    """The content hash of a chunk: its text's, or the hash an image or frame was read with."""
+    return chunk.sha if isinstance(chunk, embed_media.Item) else sha(chunk)
 
 
 def doc_id(values: list[Any]) -> str:
@@ -274,6 +292,58 @@ def chunk_rows(
             if len(out) > max_chunks:
                 raise _over(name, max_chunks, max_bytes)
     return out
+
+
+def read_media(
+    source: Any,
+    primary_key: list[str],
+    column: str,
+    media: embed_media.Media,
+    max_images: int,
+) -> dict:
+    """(doc_id, chunk_ix) -> `Item` for every image or frame of the source, hashed with one read of each file."""
+    with source.select([*primary_key, column]).read_batches(
+        batch_size=SOURCE_BATCH
+    ) as batches:
+        return media_rows(batches, source.name, primary_key, column, media, max_images)
+
+
+def media_rows(
+    batches: Any,
+    name: str,
+    primary_key: list[str],
+    column: str,
+    media: embed_media.Media,
+    max_images: int,
+) -> dict:
+    """(doc_id, chunk_ix) -> `Item` of the rows of `batches`, Arrow record batches of feature group `name`.
+
+    Stops at the first row that takes the input past `max_images` images and
+    frames (rows count too), before it reads the files of any later row.
+    """
+    out: dict = {}
+    rows = 0
+    for batch in batches:
+        for row in batch.to_pylist():
+            rows += 1
+            if rows > max_images:
+                raise _over_images(name, max_images)
+            ref = row[column]
+            if ref is None or not str(ref).strip():
+                continue
+            doc = doc_id([row[k] for k in primary_key])
+            for ix, item in enumerate(media.measure(str(ref).strip())):
+                out[(doc, ix)] = item
+            if len(out) > max_images:
+                raise _over_images(name, max_images)
+    return out
+
+
+def _over_images(name: str, max_images: int) -> EmbedError:
+    return EmbedError(
+        f"Feature group '{name}' is over the supported input of {max_images} images and frames "
+        "(rows count too). Nothing was written or deleted."
+    )
 
 
 def _over(name: str, max_chunks: int, max_bytes: int) -> EmbedError:
@@ -392,7 +462,7 @@ def rewrite_set(want: dict, held: dict, online: dict, unsettled: list[int]) -> R
     floor = max(unsettled, default=None)
     changed, stale = [], []
     for key, chunk in want.items():
-        digest = sha(chunk)
+        digest = digest_of(chunk)
         if held.get(key) != digest:
             changed.append(key)
             continue
@@ -434,7 +504,7 @@ def converged(
             return False
         if key in deleted:
             return doc.deleted and doc.version == epoch
-        if doc.deleted or doc.sha != sha(want[key]):
+        if doc.deleted or doc.sha != digest_of(want[key]):
             return False
         if key in written:
             return doc.version == epoch
@@ -821,17 +891,19 @@ def run(
     text: str,
     group: str,
     version: int,
-    embed: Callable[[list[str]], list[list[float]]],
+    embed: Callable[[list], list[list[float]]],
     execution: int,
     size: int = CHUNK_CHARS,
     overlap: int = CHUNK_OVERLAP,
     readback_s: int = READBACK_S,
     max_chunks: int = MAX_CHUNKS,
     max_bytes: int = MAX_BYTES,
+    media: embed_media.Media | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] = lambda _: None,
 ) -> Plan:
+    """One run. With `media`, `text` names a column of image or video references and `max_chunks` counts images and frames."""
     plan = Plan(group=group, version=version)
     fg = _group(fs, group, version)
     info = described(fg)
@@ -849,11 +921,15 @@ def run(
         )
     pin = _pin(source)
     try:
-        want = read_source(
-            source, primary_key, text, size, overlap, max_chunks, max_bytes
+        want = (
+            read_source(source, primary_key, text, size, overlap, max_chunks, max_bytes)
+            if media is None
+            else read_media(source, primary_key, text, media, max_chunks)
         )
     except EmbedError:
         raise
+    except embed_media.MediaError as exc:
+        raise EmbedError(f"{exc} Nothing was written or deleted.") from exc
     except Exception as exc:  # noqa: BLE001 - any failed read is not an empty source
         raise EmbedError(
             f"Could not read feature group '{source.name}': {exc}. Nothing was written or deleted."
@@ -935,19 +1011,24 @@ def run(
     return plan
 
 
-def _row(key: Any, chunk: str, vector: Any, at: Any) -> dict:
-    return {
+def _row(key: Any, chunk: Any, vector: Any, at: Any) -> dict:
+    """One group row. For an image or frame `text` holds its reference without a URL's query, and a frame has `at_s`."""
+    item = isinstance(chunk, embed_media.Item)
+    row = {
         "doc_id": key[0],
         "chunk_ix": key[1],
-        "text": chunk,
+        "text": embed_media.shown_ref(chunk.ref) if item else chunk,
         "embedding": vector,
-        "content_sha": sha(chunk),
+        "content_sha": digest_of(chunk),
         "embedded_at": at,
     }
+    if item and chunk.at_s is not None:
+        row["at_s"] = chunk.at_s
+    return row
 
 
 def _embed_all(
-    embed, texts: list[str], first: str | None, probe: list[list[float]]
+    embed, texts: list, first: Any, probe: list[list[float]]
 ) -> list[list[float]]:
     if texts and texts[0] == first:
         return probe + (embed(texts[1:]) if len(texts) > 1 else [])

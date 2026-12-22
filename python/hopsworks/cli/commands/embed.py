@@ -1,6 +1,6 @@
-"""``hops fg embed``: a searchable embedding group over a feature group's text column.
+"""``hops fg embed``: a searchable embedding group over a feature group's text, image or video column.
 
-``hops fg embed SOURCE --text COL`` makes or updates the group's Python job
+``hops fg embed SOURCE --text COL`` (or ``--image COL``, or ``--video COL``) makes or updates the group's Python job
 ``GROUP_embed``, then the group itself when it needs a new version: fenced,
 with that job as its only writer. It starts one execution of the job; the build
 runs there (``embed_run``), never in the caller. ``hops fg embed delete GROUP``
@@ -21,7 +21,7 @@ import time
 from typing import Any
 
 import click
-from hopsworks.cli import embed_run, output, session
+from hopsworks.cli import embed_media, embed_run, output, session
 
 
 _RUNNER_CODE = (
@@ -34,6 +34,8 @@ _RUN = "run"
 MAX_CONCURRENT = "maxConcurrentExecutions"
 PLATFORM_CLASS_KEY = "platformClass"
 PLATFORM_CLASS = "embed"
+#: The environment of a new video job: of the stock Python environments only this one carries a video decoder (OpenCV).
+VIDEO_ENVIRONMENT = "document-pipeline"
 SCHEDULES = ("daily", "hourly")
 #: The backend's answer to a start of a job being deleted (RESTCodes.JobErrorCode.JOB_DELETING).
 JOB_DELETING = "130102"
@@ -72,14 +74,38 @@ class _RunCommand(click.Command):
 
 @click.group("embed", cls=_EmbedGroup)
 def fg_embed_group() -> None:
-    """Embed a text column into a searchable feature group."""
+    """Embed text, images or video into a feature group."""
 
 
 @fg_embed_group.command(_RUN, cls=_RunCommand, hidden=True)
 @click.argument("source")
 @click.option("--version", type=int, help="Version of SOURCE; the latest when omitted.")
-@click.option("--text", "text", required=True, help="The text column to embed.")
-@click.option("--to", "to", help="The embedding group; SOURCE_TEXT_emb by default.")
+@click.option("--text", "text", help="The text column to embed.")
+@click.option(
+    "--image",
+    "image",
+    help="The column of image references to embed: a path in the project or an https URL per row.",
+)
+@click.option(
+    "--video",
+    "video",
+    help="The column of video references to embed, one frame every --frame-every seconds.",
+)
+@click.option(
+    "--frame-every",
+    type=click.FloatRange(min=0.1),
+    default=embed_media.DEFAULT_FRAME_EVERY_S,
+    show_default=True,
+    help="Seconds between the frames sampled from a video.",
+)
+@click.option(
+    "--max-frames",
+    type=click.IntRange(min=1),
+    default=embed_media.DEFAULT_MAX_FRAMES,
+    show_default=True,
+    help="Most frames sampled from one video.",
+)
+@click.option("--to", "to", help="The embedding group; SOURCE_COLUMN_emb by default.")
 @click.option(
     "--embedding-project",
     envvar="HOPSABLE_EMBEDDING_PROJECT",
@@ -90,13 +116,13 @@ def fg_embed_group() -> None:
     "--embedding-deployment",
     envvar="HOPSABLE_EMBEDDING_BUILD_DEPLOYMENT",
     show_envvar=True,
-    help="The build embedding deployment's name; embedderbuild by default.",
+    help="The build embedding deployment's name; embedderbuild by default (embedderimagebuild for --image and --video).",
 )
 @click.option(
     "--embedding-model",
     envvar="HOPSABLE_EMBEDDING_MODEL",
     show_envvar=True,
-    help="The model name sent to the deployment.",
+    help="The model name sent to the deployment; for --image and --video the one in HOPSABLE_EMBEDDING_IMAGE_MODEL.",
 )
 @click.option(
     "--chunk-chars",
@@ -121,7 +147,11 @@ def fg_embed_group() -> None:
     "or a number of minutes. The minute and hour come from the project and group. "
     "Faster than daily needs an admin grant.",
 )
-@click.option("--env", "environment", help="Python environment of the job.")
+@click.option(
+    "--env",
+    "environment",
+    help="Python environment of the job; a new --video job runs in document-pipeline, which has the video decoder.",
+)
 @click.option(
     "--build-here",
     is_flag=True,
@@ -146,7 +176,11 @@ def fg_embed(
     ctx: click.Context,
     source: str,
     version: int | None,
-    text: str,
+    text: str | None,
+    image: str | None,
+    video: str | None,
+    frame_every: float,
+    max_frames: int,
     to: str | None,
     embedding_project: str | None,
     embedding_deployment: str | None,
@@ -159,7 +193,16 @@ def fg_embed(
     to_version: int | None,
     readback_timeout: int,
 ) -> None:
-    """Embed a text column of SOURCE into a searchable feature group.
+    """Embed a text, image or video column of SOURCE into a searchable feature group.
+
+    Give exactly one of --text, --image and --video. An image or video column
+    holds, per row, a path in the project (relative to the project root) or an
+    https URL. The job reads each file, resizes an image or a sampled frame
+    to a 224 by 224 JPEG and embeds it with the image model, whose vectors a
+    text query also finds (`hops fg search GROUP "a red car"`). A video gives
+    one row per frame: chunk_ix is the frame's number and at_s its second.
+    A URL is fetched in the job over https only, with a size cap and a
+    timeout, and is never followed to a non-https or private address.
 
     This command makes the embedding group and its Python job GROUP_embed,
     starts one execution, prints its id and returns; it does not wait. Before
@@ -177,7 +220,8 @@ def fg_embed(
     version. A rerun embeds only changed chunks and deletes the chunks of
     shortened or deleted rows, from both stores. A failed source read changes
     nothing. A source over the supported input (50,000 chunks and 100 MB of
-    text unless an admin granted more) is refused with nothing written.
+    text, or 25,000 images and frames, unless an admin granted more) is
+    refused with nothing written.
 
     Only the group's job writes the group, one execution at a time: each run
     takes the group over from every older run, so a stopped or stuck run never
@@ -192,6 +236,10 @@ def fg_embed(
         source: Source feature group.
         version: Source version.
         text: Text column.
+        image: Image reference column.
+        video: Video reference column.
+        frame_every: Seconds between sampled frames.
+        max_frames: Most frames sampled from one video.
         to: Embedding group name.
         embedding_project: Project serving the embedding deployment.
         embedding_deployment: Deployment name.
@@ -207,32 +255,57 @@ def fg_embed(
     from hopsworks.cli.commands import fg as fg_commands  # noqa: PLC0415
     from hopsworks_agents import embed as embed_client  # noqa: PLC0415
 
+    chosen = [
+        (m, c) for m, c in (("text", text), ("image", image), ("video", video)) if c
+    ]
+    if len(chosen) != 1:
+        raise click.UsageError("Give exactly one of --text, --image and --video.")
+    mode, column = chosen[0]
+    for option, only, applies in (
+        ("chunk_chars", "--text", mode == "text"),
+        ("chunk_overlap", "--text", mode == "text"),
+        ("frame_every", "--video", mode == "video"),
+        ("max_frames", "--video", mode == "video"),
+    ):
+        if not applies and _given(ctx, option):
+            raise click.UsageError(
+                f"--{option.replace('_', '-')} goes with {only} only."
+            )
     if chunk_overlap >= chunk_chars:
         raise click.BadParameter(
             "Must be less than --chunk-chars.", param_hint="--chunk-overlap"
         )
+    # The deployment and model variables of the text model do not apply to the image model.
+    own = mode == "text"
     try:
         endpoint = embed_client.endpoint(
-            embedding_project, embedding_deployment, embedding_model, build=True
+            embedding_project,
+            embedding_deployment
+            if own or _given(ctx, "embedding_deployment")
+            else None,
+            embedding_model if own or _given(ctx, "embedding_model") else None,
+            build=True,
+            image=not own,
         )
     except ValueError as exc:
         raise click.UsageError(
             f"{exc} Or pass --embedding-project and --embedding-model."
         ) from exc
     src = fg_commands._get_fg(ctx, source, version)
-    if text not in [f.name for f in getattr(src, "features", []) or []]:
+    if column not in [f.name for f in getattr(src, "features", []) or []]:
         raise click.BadParameter(
-            f"Feature group '{src.name}' has no column '{text}'.", param_hint="--text"
+            f"Feature group '{src.name}' has no column '{column}'.",
+            param_hint=f"--{mode}",
         )
-    group = (to or f"{src.name}_{text}_emb").lower()
+    group = (to or f"{src.name}_{column}_emb").lower()
     if build_here:
         if to_version is None:
             raise click.ClickException(
                 f"This job names no version of {group}: run hops fg embed again to update it. Nothing was written."
             )
         _build(
-            ctx, src, text, group, to_version, endpoint, chunk_chars, chunk_overlap,
-            readback_timeout,
+            ctx, src, column, group, to_version, endpoint, chunk_chars, chunk_overlap,
+            readback_timeout, mode, frame_every, max_frames,
         )  # fmt: skip
         return
 
@@ -250,26 +323,39 @@ def fg_embed(
         latest
         if latest is not None
         and existing is not None
-        and _holds(latest, endpoint[2], dimension)
+        and _holds(latest, endpoint[2], dimension, mode == "video")
         and embed_run.fenced_by(latest, existing.id)
         else None
     )
     target = reused.version if reused else (latest.version + 1 if latest else 1)
     args = [
-        "fg", "embed", src.name, "--version", str(src.version), "--text", text,
+        "fg", "embed", src.name, "--version", str(src.version), f"--{mode}", column,
         "--to", group,
         "--embedding-project", endpoint[0],
         "--embedding-deployment", endpoint[1],
         "--embedding-model", endpoint[2],
-        "--chunk-chars", str(chunk_chars), "--chunk-overlap", str(chunk_overlap),
         "--readback-timeout", str(readback_timeout),
         "--to-version", str(target),
         "--build-here",
     ]  # fmt: skip
-    job = _save_job(project, api, existing, group, src, text, args, environment)
+    if mode == "text":
+        args += [
+            "--chunk-chars",
+            str(chunk_chars),
+            "--chunk-overlap",
+            str(chunk_overlap),
+        ]
+    if mode == "video":
+        args += ["--frame-every", str(frame_every), "--max-frames", str(max_frames)]
+    job = _save_job(
+        project, api, existing, group, src, column, args,
+        _job_environment(mode, environment, existing),
+    )  # fmt: skip
     created = False
     if reused is None:
-        _create_group(fs, group, target, src, text, endpoint[2], dimension, job)
+        _create_group(
+            fs, group, target, src, column, endpoint[2], dimension, job, mode == "video"
+        )
         created = True
     execution = _start(job, group)
     if cron:
@@ -329,12 +415,25 @@ def _latest_owned(fs: Any, group: str) -> Any:
     return latest
 
 
-def _holds(fg: Any, model: str, dimension: int) -> bool:
+def _given(ctx: click.Context, name: str) -> bool:
+    """Whether the option was typed on the command line, not read from its variable or default."""
+    return ctx.get_parameter_source(name) == click.core.ParameterSource.COMMANDLINE
+
+
+def _holds(fg: Any, model: str, dimension: int, video: bool = False) -> bool:
+    """Whether `fg` was made for this model, dimension and shape: a video group has an `at_s` column."""
     info = embed_run.described(fg) or {}
-    return (info.get("model"), info.get("dimension")) == (model, dimension)
+    framed = any(f.name == "at_s" for f in getattr(fg, "features", []) or [])
+    return (info.get("model"), info.get("dimension"), framed) == (
+        model,
+        dimension,
+        video,
+    )
 
 
-def _create_group(fs, group, version, src, text, model, dimension, job) -> Any:
+def _create_group(
+    fs, group, version, src, text, model, dimension, job, video=False
+) -> Any:
     """A new fenced version of the group, whose only writer is `job`.
 
     Its Delta table is made with its properties here, before any claim: a
@@ -362,6 +461,7 @@ def _create_group(fs, group, version, src, text, model, dimension, job) -> Any:
                     Feature("embedding", "array<float>"),
                     Feature("content_sha", "string"),
                     Feature("embedded_at", "timestamp"),
+                    *([Feature("at_s", "double")] if video else []),
                 ],
                 embedding_index=index,
                 statistics_config=False,
@@ -377,24 +477,53 @@ def _create_group(fs, group, version, src, text, model, dimension, job) -> Any:
 
 
 def _build(
-    ctx, src, text, group, version, endpoint, chunk_chars, chunk_overlap, readback_s
+    ctx,
+    src,
+    text,
+    group,
+    version,
+    endpoint,
+    chunk_chars,
+    chunk_overlap,
+    readback_s,
+    mode="text",
+    frame_every=embed_media.DEFAULT_FRAME_EVERY_S,
+    max_frames=embed_media.DEFAULT_MAX_FRAMES,
 ) -> None:
     """The build itself: what the job's execution runs."""
+    from hopsworks.cli import pipeline_data  # noqa: PLC0415
     from hopsworks_agents import embed as embed_client  # noqa: PLC0415
 
     fs = session.get_feature_store(ctx)
+    media = None
+    if mode == "text":
 
-    def embed(texts: list[str]) -> list[list[float]]:
-        return embed_client.embed_texts(
-            texts,
-            project=endpoint[0],
-            deployment=endpoint[1],
-            model=endpoint[2],
-        )
+        def embed(texts: list[str]) -> list[list[float]]:
+            return embed_client.embed_texts(
+                texts,
+                project=endpoint[0],
+                deployment=endpoint[1],
+                model=endpoint[2],
+            )
+
+    else:
+        media = embed_media.Media(mode, pipeline_data._mount(), frame_every, max_frames)
+
+        def embed(items: list) -> list[list[float]]:
+            return embed_client.embed_prepared(
+                items,
+                media.load,
+                project=endpoint[0],
+                deployment=endpoint[1],
+                model=endpoint[2],
+            )
 
     try:
         execution = embed_run.execution_id()
-        max_chunks, max_bytes = embed_run.embed_limits()
+        if media is None:
+            max_chunks, max_bytes = embed_run.embed_limits()
+        else:
+            max_chunks, max_bytes = embed_run.image_limit(), embed_run.MAX_BYTES
         plan = embed_run.run(
             fs=fs,
             source=src,
@@ -408,10 +537,14 @@ def _build(
             readback_s=readback_s,
             max_chunks=max_chunks,
             max_bytes=max_bytes,
+            media=media,
             log=output.info,
         )
-    except embed_run.EmbedError as exc:
+    except (embed_run.EmbedError, embed_media.MediaError) as exc:
         raise click.ClickException(str(exc)) from exc
+    finally:
+        if media is not None:
+            media.close()
     summary = {
         "group": group,
         "version": plan.version,
@@ -426,10 +559,11 @@ def _build(
         output.print_json(summary)
         return
     output.success(
-        "✓ %s v%s: %d chunks, %d embedded, %d rewritten, %d deleted",
+        "✓ %s v%s: %d %s, %d embedded, %d rewritten, %d deleted",
         group,
         plan.version,
         plan.desired,
+        {"text": "chunks", "image": "images", "video": "frames"}[mode],
         plan.embedded,
         plan.rewritten,
         plan.removed,
@@ -525,6 +659,13 @@ def _find_job(api: Any, group: str) -> Any:
             f"Job '{name}' exists and was not made by hops fg embed: it is left alone and nothing was started."
         )
     return existing
+
+
+def _job_environment(mode: str, environment: str | None, existing: Any) -> str | None:
+    """The environment to set on the job: `--env`, else the video one for a new video job, else none (the job's own)."""
+    if environment or mode != "video" or existing is not None:
+        return environment
+    return VIDEO_ENVIRONMENT
 
 
 def _save_job(project, api, existing, group, src, text, args, environment) -> Any:
