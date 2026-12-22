@@ -443,3 +443,24 @@ class TestExecutionAttemptLogs:
         engine = self._engine(fresh=ex, existing=set())
 
         assert engine._download_logs(ex, str(tmp_path), attempt=3) == (None, None)
+
+    def test_logs_that_were_not_saved_say_why(self, tmp_path):
+        # read before the execution ended, so it does not have the reason yet
+        stale = self._execution()
+        stale._job.name = "j"
+        reason = (
+            "Crashed: The job exited with code 1. Logs not saved: The project has reached its"
+            " quota on the number of files. Delete files it no longer needs or ask an"
+            " administrator to raise the quota."
+        )
+        fresh = Execution.from_response_json(
+            dict(self.RERUN_RESPONSE, reason=reason), job=stale._job
+        )
+        engine = self._engine(fresh=fresh, existing=set())
+
+        with pytest.raises(JobExecutionException) as no_logs:
+            engine._download_logs(stale, str(tmp_path))
+
+        assert str(no_logs.value) == reason
+        # no empty logs-job-* directory is left behind
+        assert list(tmp_path.iterdir()) == []

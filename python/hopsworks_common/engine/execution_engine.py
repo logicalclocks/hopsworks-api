@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from hopsworks_apigen import also_available_as
+from hopsworks_common import constants
 from hopsworks_common.client.exceptions import JobExecutionException, RestAPIError
 from hopsworks_common.core import dataset_api, execution_api
 
@@ -56,7 +57,7 @@ class ExecutionEngine:
             Downloaded stdout and stderr log path.
 
         Raises:
-            hopsworks.client.exceptions.JobExecutionException: If path is provided but does not exist, the execution has no such attempt, or an earlier attempt left no log files.
+            hopsworks.client.exceptions.JobExecutionException: If path is provided but does not exist, the execution has no such attempt, an earlier attempt left no log files, or Hopsworks could not save the logs, for example because the project is out of storage quota.
         """
         if path is not None and not os.path.exists(path):
             raise JobExecutionException(f"Path {path} does not exist")
@@ -70,6 +71,23 @@ class ExecutionEngine:
             execution = self._execution_api._get(execution._job, execution.id)
         stdout_path, stderr_path = self._attempt_log_paths(execution, attempt)
 
+        has_stdout = stdout_path is not None and self._dataset_api.exists(stdout_path)
+        has_stderr = stderr_path is not None and self._dataset_api.exists(stderr_path)
+
+        earlier_attempt = attempt is not None and attempt <= execution.rerun_count
+        if earlier_attempt and not has_stdout and not has_stderr:
+            # Nothing more will be written for an attempt that is over, so this is not
+            # "not there yet": say so instead of returning two Nones.
+            raise JobExecutionException(
+                f"No log files were kept for attempt {attempt} of execution {execution.id} "
+                f"(looked for stdout at {stdout_path} and stderr at {stderr_path})."
+            )
+        if not earlier_attempt and not has_stdout and not has_stderr:
+            # The backend says why when it could not save them, possibly after this object was read.
+            current = self._execution_api._get(execution._job, execution.id)
+            if self._logs_not_saved(current):
+                raise JobExecutionException(current._reason)
+
         attempt_suffix = f"-attempt-{attempt}" if attempt is not None else ""
         job_logs_dir = f"logs-job-{execution.job_name}-exec-{str(execution.id)}{attempt_suffix}_{str(uuid.uuid4())[:16]}"
         download_log_dir = os.path.join(path, job_logs_dir)
@@ -78,23 +96,22 @@ class ExecutionEngine:
             os.mkdir(download_log_dir)
 
         out_path = None
-        if stdout_path is not None and self._dataset_api.exists(stdout_path):
+        if has_stdout:
             out_path = self._download_log(stdout_path, download_log_dir)
 
         err_path = None
-        if stderr_path is not None and self._dataset_api.exists(stderr_path):
+        if has_stderr:
             err_path = self._download_log(stderr_path, download_log_dir)
 
-        earlier_attempt = attempt is not None and attempt <= execution.rerun_count
-        if earlier_attempt and out_path is None and err_path is None:
-            # Nothing more will be written for an attempt that is over, so this is not
-            # "not there yet": say so instead of returning two Nones.
-            raise JobExecutionException(
-                f"No log files were kept for attempt {attempt} of execution {execution.id} "
-                f"(looked for stdout at {stdout_path} and stderr at {stderr_path})."
-            )
-
         return out_path, err_path
+
+    @staticmethod
+    def _logs_not_saved(execution: Execution) -> bool:
+        """Whether the backend could not save the execution's logs, so that they will never come.
+
+        Its reason then says why, after any other reason it has, such as a crash.
+        """
+        return constants.JOBS.LOGS_NOT_SAVED in (execution._reason or "")
 
     @staticmethod
     def _attempt_log_paths(
@@ -227,41 +244,49 @@ class ExecutionEngine:
                     )
             execution_state = updated_execution.state
 
-        # wait for log files to be aggregated, max 6 minutes
-        await_time = 6 * 60.0
-        log_aggregation_files_exist = self._dataset_api.exists(
-            updated_execution.stdout_path
-        ) and self._dataset_api.exists(updated_execution.stderr_path)
-        log_aggregation_files_exist_already = log_aggregation_files_exist
-        self._log.info("Waiting for log aggregation to finish.")
-        while not log_aggregation_files_exist and await_time >= 0:
-            if timeout and timeout <= passed() + MAX_LAG:
-                break
-            await_time -= MAX_LAG
-            time.sleep(MAX_LAG)
-            updated_execution = self._execution_api._get(job, execution.id)
-
+        logs_not_saved = self._logs_not_saved(updated_execution)
+        if logs_not_saved and updated_execution.success:
+            self._log.warning(updated_execution._reason)
+        elif not logs_not_saved:
+            # wait for log files to be aggregated, max 6 minutes
+            await_time = 6 * 60.0
             log_aggregation_files_exist = self._dataset_api.exists(
                 updated_execution.stdout_path
             ) and self._dataset_api.exists(updated_execution.stderr_path)
+            log_aggregation_files_exist_already = log_aggregation_files_exist
+            self._log.info("Waiting for log aggregation to finish.")
+            while not log_aggregation_files_exist and await_time >= 0:
+                if timeout and timeout <= passed() + MAX_LAG:
+                    break
+                await_time -= MAX_LAG
+                time.sleep(MAX_LAG)
+                updated_execution = self._execution_api._get(job, execution.id)
 
-        if not log_aggregation_files_exist_already and (
-            not timeout or timeout > passed() + 5
-        ):
-            time.sleep(5)  # Helps for log aggregation to flush to filesystem
+                log_aggregation_files_exist = self._dataset_api.exists(
+                    updated_execution.stdout_path
+                ) and self._dataset_api.exists(updated_execution.stderr_path)
+
+            if not log_aggregation_files_exist_already and (
+                not timeout or timeout > passed() + 5
+            ):
+                time.sleep(5)  # Helps for log aggregation to flush to filesystem
 
         if updated_execution.success is False:
             if is_spark_job:
                 status = updated_execution.final_status
             else:
                 status = updated_execution.state
-            self._log.error(
-                f"Execution failed with status: {status}. See the logs for more information."
+            # Without saved logs there is nothing to look at, and the reason says why.
+            see_the_logs = (
+                "" if logs_not_saved else " See the logs for more information."
             )
+            self._log.error(f"Execution failed with status: {status}.{see_the_logs}")
             if status == "KILLED":
                 raise JobExecutionException("The Hopsworks Job was stopped")
             if status == "FAILED":
-                message = "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+                message = "The Hopsworks Job failed"
+                if not logs_not_saved:
+                    message += ", use the Hopsworks UI to access the job logs"
                 if updated_execution._reason:
                     message += f". {updated_execution._reason}"
                 raise JobExecutionException(message)
@@ -270,7 +295,7 @@ class ExecutionEngine:
                     "The Hopsworks Job monitoring failed, could not determine the final status"
                 )
             raise JobExecutionException(
-                f"Execution failed with status: {status}. See the logs for more information."
+                f"Execution failed with status: {status}.{see_the_logs}"
             )
         self._log.info("Execution finished successfully.")
 

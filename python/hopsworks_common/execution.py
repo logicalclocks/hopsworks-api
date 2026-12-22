@@ -339,7 +339,7 @@ class Execution:
             stderr: Path to downloaded log for stderr.
 
         Raises:
-            hopsworks.client.exceptions.JobExecutionException: If `path` does not exist, the execution has no such attempt, or an earlier attempt left no log files.
+            hopsworks.client.exceptions.JobExecutionException: If `path` does not exist, the execution has no such attempt, an earlier attempt left no log files, or Hopsworks could not save the logs, for example because the project is out of storage quota.
         """
         return self._execution_engine._download_logs(self, path, attempt)
 

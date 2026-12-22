@@ -186,6 +186,92 @@ class TestJob:
         assert result is not None
         assert result.success is True
 
+    def test_run_await_termination_does_not_wait_for_logs_that_were_not_saved(
+        self, mocker, backend_fixtures, caplog
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        mock_dataset_api = mocker.patch("hopsworks_common.core.dataset_api.DatasetApi")
+        mock_dataset_api.return_value.exists.return_value = False
+        mock_sleep = mocker.patch("hopsworks_common.engine.execution_engine.time.sleep")
+        reason = (
+            "Logs not saved: The project's storage quota is full. Free up space in"
+            " the project or ask an administrator to raise the quota."
+        )
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            job=mocker.Mock()
+        )
+        mock_execution_api.return_value._get.return_value = (
+            execution.Execution.from_response_json(
+                {
+                    "id": 1,
+                    "state": "FINISHED",
+                    "finalStatus": "SUCCEEDED",
+                    "reason": reason,
+                },
+                mocker.Mock(),
+            )
+        )
+
+        json = backend_fixtures["job"]["get"]["response"]
+
+        # Act
+        result = job.Job.from_response_json(json).run(await_termination=True)
+
+        # Assert
+        assert result.success is True
+        mock_sleep.assert_not_called()
+        assert reason in caplog.text
+
+    def test_run_await_termination_failure_without_saved_logs_does_not_point_at_them(
+        self, mocker, backend_fixtures, caplog
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        mocker.patch("hopsworks_common.core.dataset_api.DatasetApi")
+        python_job_mock = mocker.Mock()
+        python_job_mock.job_type = "PYTHON"
+        reason = (
+            "Crashed: The job exited with code 1. Logs not saved: The project's storage"
+            " quota is full. Free up space in the project or ask an administrator to"
+            " raise the quota."
+        )
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            job=python_job_mock
+        )
+        mock_execution_api.return_value._get.return_value = (
+            execution.Execution.from_response_json(
+                {"id": 1, "state": "FAILED", "finalStatus": "FAILED", "reason": reason},
+                python_job_mock,
+            )
+        )
+
+        j = job.Job(
+            id="test_id",
+            name="test_name",
+            creation_time=None,
+            config={},
+            job_type="PYTHON",
+            creator=None,
+        )
+
+        # Act
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            j.run(await_termination=True)
+
+        # Assert
+        assert str(e_info.value) == f"The Hopsworks Job failed. {reason}"
+        assert "See the logs" not in caplog.text
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
     def test_wait_for_job_internal_raises_on_failed(self, mocker, backend_fixtures):
         # Arrange — _wait_for_job is used by feature store ingestion jobs
         mocker.patch("hopsworks_common.client._get_instance")
