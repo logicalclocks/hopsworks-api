@@ -472,6 +472,41 @@ class TestBaseClient:
 
         assert send.call_count == 2
 
+    def test_a_response_date_gives_the_server_clock(self, mocker):
+        # Arrange - Hopsworks' clock is two minutes ahead of this one
+        import email.utils
+
+        client = self._init_test_client()
+        response = self._ok_response()
+        response.headers["Date"] = email.utils.formatdate(
+            time.time() + 120, usegmt=True
+        )
+        mocker.patch("requests.sessions.Session.prepare_request")
+        mocker.patch("requests.sessions.Session.send", return_value=response)
+
+        # Act
+        client._send_request("GET", ["variables", "versions"])
+        server_now, uncertainty = client._server_time()
+
+        # Assert - the header has whole seconds, and the request took no time
+        assert abs(server_now - (time.time() + 120)) <= 1.5
+        assert uncertainty < 1
+
+    def test_without_a_response_the_server_clock_has_a_wide_margin(self):
+        server_now, uncertainty = self._init_test_client()._server_time()
+
+        assert abs(server_now - time.time()) < 1
+        assert uncertainty == Client.UNMEASURED_CLOCK_UNCERTAINTY_SECONDS
+
+    def test_a_response_without_a_date_leaves_the_clock_unmeasured(self, mocker):
+        client = self._init_test_client()
+        mocker.patch("requests.sessions.Session.prepare_request")
+        mocker.patch("requests.sessions.Session.send", return_value=self._ok_response())
+
+        client._send_request("GET", ["variables", "versions"])
+
+        assert client._server_time()[1] == Client.UNMEASURED_CLOCK_UNCERTAINTY_SECONDS
+
     def _init_test_client(self):
         client = Client()
         client._connected = True
