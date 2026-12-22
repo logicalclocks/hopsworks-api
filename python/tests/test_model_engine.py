@@ -15,9 +15,13 @@
 #
 
 import errno
+import json
 import os
+import shutil
 
 import pytest
+import requests
+from hopsworks_common.client.exceptions import RestAPIError
 from hsml import model as model_mod
 from hsml.engine import model_engine
 
@@ -488,3 +492,296 @@ class TestReadJson:
 
         assert engine._read_json(_make_model(mocker), "input_example.json") is None
         engine._dataset_api.read_content.assert_not_called()
+
+
+def refusal(status, code=None):
+    """An error answer of Hopsworks, or of a gateway in front of it when it has no code."""
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps({"errorCode": code} if code else {}).encode()
+    return RestAPIError("url", response)
+
+
+class TestSaveKeepsTheUsersFiles:
+    """A save moves model files that lie on HopsFS. HopsFS is a folder here, so each test reads where the files are."""
+
+    @pytest.fixture
+    def hopsfs(self, tmp_path):
+        model = tmp_path / "Projects/demo/Resources/churn/model"
+        (model / "weights").mkdir(parents=True)
+        (model / "weights/part-0").write_text("w")
+        (model / "config.json").write_text("c")
+        (tmp_path / "Projects/demo/Models/churn").mkdir(parents=True)
+        return tmp_path
+
+    @pytest.fixture
+    def engine(self, mocker, hopsfs):
+        def at(path):
+            path = str(path)
+            return hopsfs / (
+                path.lstrip("/")
+                if path.startswith("/Projects/")
+                else f"Projects/demo/{path}"
+            )
+
+        def move(source, destination):
+            assert at(source).exists() and not at(destination).exists()
+            at(source).rename(at(destination))
+
+        client = mocker.patch(
+            "hsml.engine.model_engine.client._get_instance"
+        ).return_value
+        client._project_name = client._project_backing_name = "demo"
+        mocker.patch("hsml.engine.model_engine.util._validate_metrics")
+        engine = model_engine.ModelEngine()
+        files = engine._dataset_api = mocker.Mock()
+        files.path_exists.side_effect = lambda path: at(path).exists()
+
+        def get(path):
+            if not at(path).exists():
+                raise refusal(400, 110018)
+            return {
+                "attributes": {
+                    "path": f"/Projects/demo/{path}",
+                    "dir": at(path).is_dir(),
+                }
+            }
+
+        files.get.side_effect = get
+        files._list_dataset_path.side_effect = lambda path, *_, **__: (
+            2,
+            [
+                mocker.Mock(path=f"/Projects/demo/{path}/{p.name}", dir=p.is_dir())
+                for p in sorted(at(path).iterdir())
+            ],
+        )
+        files.rm.side_effect = lambda path: shutil.rmtree(at(path))
+        engine._engine = mocker.Mock()
+
+        def mkdir(path):
+            if at(path).exists():
+                raise refusal(400, 110047)
+            at(path).mkdir()
+
+        engine._engine._mkdir.side_effect = mkdir
+        engine._engine._move.side_effect = move
+        engine._model_api = mocker.Mock()
+        engine._model_api._get.return_value = None
+        engine._model_api._put.side_effect = lambda model, _: model
+        mocker.patch.object(
+            engine, "_set_model_version", side_effect=lambda model, *_: model
+        )
+        mocker.patch.object(
+            engine, "_upload_additional_resources", side_effect=lambda model: model
+        )
+        mocker.patch.object(
+            engine, "_poll_model_available", side_effect=lambda model, _: model
+        )
+        return engine
+
+    @pytest.fixture
+    def model(self, mocker):
+        folder = "/Projects/demo/Models/churn/1"
+        return mocker.Mock(
+            _name="churn",
+            version=1,
+            shared_registry_project_name=None,
+            version_path=folder,
+            model_files_path=f"{folder}/Files",
+            get_url=lambda: "https://hopsworks/churn/1",
+        )
+
+    @staticmethod
+    def files(folder):
+        return sorted(
+            str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()
+        )
+
+    ALL = ["config.json", "weights/part-0"]
+
+    @pytest.mark.parametrize("path", ["Resources/churn/model", "/hopsfs"])
+    @pytest.mark.parametrize("error", [TypeError("UUID"), KeyboardInterrupt()])
+    @pytest.mark.parametrize("step", ["_upload_additional_resources", "_put"])
+    def test_a_save_that_fails_moves_them_back(
+        self, engine, model, hopsfs, mocker, path, error, step
+    ):
+        if path == "/hopsfs":
+            path = f"{hopsfs}/Projects/demo/Resources/churn/model"
+            mocker.patch(
+                "hsml.engine.model_engine._normalize_hopsfs_mount_path",
+                return_value="Resources/churn/model",
+            )
+        owner = engine if step == "_upload_additional_resources" else engine._model_api
+        getattr(owner, step).side_effect = error
+
+        with pytest.raises(type(error)):
+            engine._save(model, path)
+
+        assert self.files(hopsfs / "Projects/demo/Resources/churn/model") == self.ALL
+        assert not (hopsfs / "Projects/demo/Models/churn/1").exists()
+
+    def test_a_move_that_stops_half_way_moves_the_first_back(
+        self, engine, model, hopsfs
+    ):
+        move = engine._engine._move.side_effect
+
+        def second_fails(source, destination):
+            if source.endswith("/weights"):
+                raise OSError("namenode")
+            move(source, destination)
+
+        engine._engine._move.side_effect = second_fails
+
+        with pytest.raises(OSError, match="namenode"):
+            engine._save(model, "Resources/churn/model")
+
+        assert self.files(hopsfs / "Projects/demo/Resources/churn/model") == self.ALL
+
+    @pytest.mark.parametrize(
+        "error", [KeyboardInterrupt(), refusal(504), ConnectionError("reset")]
+    )
+    @pytest.mark.parametrize("lands", ["before", "after", "never"])
+    def test_a_move_without_an_answer_keeps_the_folder(
+        self, engine, model, hopsfs, error, lands
+    ):
+        """Hopsworks may end the move before the save looks, after it is over, or never."""
+        move, late = engine._engine._move.side_effect, []
+
+        def unanswered(source, destination):
+            if source.endswith("/config.json"):
+                if lands == "before":
+                    move(source, destination)
+                late.append((source, destination))
+                raise error
+            move(source, destination)
+
+        engine._engine._move.side_effect = unanswered
+
+        with pytest.raises(type(error)):
+            engine._save(model, "Resources/churn/model")
+        if lands == "after":
+            move(*late[0])
+
+        engine._dataset_api.rm.assert_not_called()
+        source = self.files(hopsfs / "Projects/demo/Resources/churn/model")
+        registry = self.files(hopsfs / "Projects/demo/Models/churn/1/Files")
+        assert sorted(source + registry) == self.ALL
+        assert registry == (["config.json"] if lands == "after" else [])
+
+    def test_a_refused_move_leaves_no_folder(self, engine, model, hopsfs):
+        engine._engine._move.side_effect = refusal(403, 110050)
+
+        with pytest.raises(RestAPIError):
+            engine._save(model, "Resources/churn/model")
+
+        assert self.files(hopsfs / "Projects/demo/Resources/churn/model") == self.ALL
+        assert not (hopsfs / "Projects/demo/Models/churn/1").exists()
+
+    @pytest.mark.parametrize(
+        "answer", [refusal(500, 120000), refusal(401, 200003), refusal(500)]
+    )
+    def test_an_error_is_no_proof_that_a_file_is_not_there(
+        self, engine, model, hopsfs, answer
+    ):
+        get = engine._dataset_api.get.side_effect
+        engine._dataset_api.get.side_effect = lambda path: (
+            get(path) if "Models" not in path else (_ for _ in ()).throw(answer)
+        )
+        engine._model_api._put.side_effect = TypeError("UUID")
+
+        with pytest.raises(RestAPIError):
+            engine._save(model, "Resources/churn/model")
+
+        assert self.files(hopsfs / "Projects/demo/Models/churn/1/Files") == self.ALL
+
+    def test_a_folder_that_cannot_be_removed_does_not_hide_the_error(
+        self, engine, model, hopsfs, capsys
+    ):
+        engine._model_api._put.side_effect = TypeError("UUID")
+        engine._dataset_api.rm.side_effect = refusal(500)
+
+        with pytest.raises(TypeError, match="UUID"):
+            engine._save(model, "Resources/churn/model")
+
+        assert "Could not remove" in capsys.readouterr().out
+        assert self.files(hopsfs / "Projects/demo/Resources/churn/model") == self.ALL
+
+    def test_a_version_that_another_save_took_keeps_its_folder(
+        self, engine, model, hopsfs
+    ):
+        theirs = hopsfs / "Projects/demo/Models/churn/1/Files"
+        theirs.mkdir(parents=True)
+        (theirs / "weights").write_text("theirs")
+
+        with pytest.raises(RestAPIError):
+            engine._save(model, "Resources/churn/model")
+
+        assert (theirs / "weights").read_text() == "theirs"
+        assert self.files(hopsfs / "Projects/demo/Resources/churn/model") == self.ALL
+
+    @pytest.mark.parametrize("moved_first", [True, False])
+    def test_a_move_back_that_is_cut_leaves_each_file_in_one_place(
+        self, engine, model, hopsfs, capsys, moved_first
+    ):
+        engine._upload_additional_resources.side_effect = TypeError("UUID")
+        move, calls = engine._engine._move.side_effect, []
+
+        def cut_on_the_way_back(source, destination):
+            calls.append(source)
+            if len(calls) < 3:
+                return move(source, destination)
+            if moved_first:
+                move(source, destination)
+            raise KeyboardInterrupt
+
+        engine._engine._move.side_effect = cut_on_the_way_back
+
+        with pytest.raises(KeyboardInterrupt):
+            engine._save(model, "Resources/churn/model")
+
+        source = self.files(hopsfs / "Projects/demo/Resources/churn/model")
+        registry = self.files(hopsfs / "Projects/demo/Models/churn/1/Files")
+        assert sorted(source + registry) == self.ALL
+        assert source == (["weights/part-0"] if moved_first else [])
+        assert (
+            "not in 'Resources/churn/model' is in '/Projects/demo/Models/churn/1/Files'"
+            in capsys.readouterr().out
+        )
+
+    def test_files_that_cannot_go_back_stay_in_the_registry(
+        self, engine, model, hopsfs
+    ):
+        def refuse(*_):
+            # The user wrote the file again while the save ran.
+            (hopsfs / "Projects/demo/Resources/churn/model/config.json").write_text(
+                "new"
+            )
+            raise TypeError("UUID")
+
+        engine._upload_additional_resources.side_effect = refuse
+
+        with pytest.raises(AssertionError):
+            engine._save(model, "Resources/churn/model")
+
+        registry = hopsfs / "Projects/demo/Models/churn/1/Files"
+        assert (registry / "config.json").read_text() == "c"
+        source = hopsfs / "Projects/demo/Resources/churn/model"
+        assert (source / "config.json").read_text() == "new"
+
+    def test_a_registered_model_keeps_its_files_when_the_wait_is_interrupted(
+        self, engine, model, hopsfs
+    ):
+        engine._poll_model_available.side_effect = KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            engine._save(model, "Resources/churn/model")
+
+        assert self.files(hopsfs / "Projects/demo/Models/churn/1/Files") == self.ALL
+
+    def test_a_save_that_works_leaves_the_files_in_the_registry(
+        self, engine, model, hopsfs
+    ):
+        engine._save(model, "Resources/churn/model")
+
+        assert self.files(hopsfs / "Projects/demo/Models/churn/1/Files") == self.ALL
+        assert self.files(hopsfs / "Projects/demo/Resources/churn/model") == []
