@@ -7262,6 +7262,7 @@ class TestSpark:
             _model_dependent_transformation_execution_graph=TransformationExecutionDAG(
                 functions
             ),
+            _feature_types=mocker.Mock(return_value={"x": "bigint"}),
         )
         training_dataset = mocker.Mock()
         statistics_engine = training_dataset._statistics_engine
