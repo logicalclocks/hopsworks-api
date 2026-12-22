@@ -16,6 +16,7 @@
 import decimal
 import threading
 import time
+import types
 from datetime import datetime
 
 import pytest
@@ -994,6 +995,174 @@ class TestSnowflakeOverlay:
         literals = ["'" + "a" * 40000 + "'", "'" + "b" * 40000 + "'"]
         chunks = VectorServer._chunk_ronsql_literals(literals)
         assert chunks == [[literals[0]], [literals[1]]]
+
+
+class TestScanVectorsOfPlainView:
+    """A view without RonSQL statements is scanned through /feature_store_scan."""
+
+    class _Query:
+        def __init__(self, filter=None, joins=()):
+            self._filter = filter
+            self._joins = joins
+
+    class _Join:
+        def __init__(self, query):
+            self.query = query
+
+    def _server(self, monkeypatch, features, status=None):
+        from hsfs import training_dataset_feature as tdf
+        from hsfs.core import online_store_rest_client_api
+        from hsfs.core.online_store_rest_client_engine import (
+            OnlineStoreRestClientEngine,
+        )
+
+        view_features = [
+            tdf.TrainingDatasetFeature(name="card", type="bigint", index=0),
+            tdf.TrainingDatasetFeature(name="amount", type="double", index=1),
+            tdf.TrainingDatasetFeature(name="country", type="string", index=2),
+        ]
+        for feature in view_features:
+            feature._feature_group = types.SimpleNamespace(id=1)
+        server = VectorServer(
+            feature_store_id=1,
+            features=view_features,
+            serving_keys=[_Key("card", "card_id", 0), _Key("ts", "ts", 0)],
+        )
+        server._ronsql_statements = []
+        server._query = self._Query()
+
+        class _Root:
+            name = "transactions"
+            event_time = "ts"
+
+        root = _Root()
+        root.columns = [
+            self._column("card", True),
+            self._column("amount", False),
+            self._column("ts", True),
+        ]
+        server._root_feature_group = root
+        server._which_client_and_ensure_initialised = lambda **_: "rest"
+        server._rest_client_engine = OnlineStoreRestClientEngine(
+            feature_store_name="fs_featurestore",
+            feature_view_name="cards",
+            feature_view_version=1,
+            features=view_features,
+        )
+        server._feature_to_handle_if_rest = set()
+        payloads = []
+
+        def scan(_self, payload):
+            payloads.append(payload)
+            return {
+                "features": features,
+                "status": status or ["COMPLETE"] * len(features),
+            }
+
+        monkeypatch.setattr(
+            online_store_rest_client_api.OnlineStoreRestClientApi,
+            "_scan_raw_feature_vectors",
+            scan,
+        )
+        return server, payloads
+
+    @staticmethod
+    def _column(name, primary):
+        column = _Feature(name, "bigint")
+        column.primary = primary
+        return column
+
+    def test_reads_the_most_recent_rows_with_joined_features(self, monkeypatch):
+        server, payloads = self._server(
+            monkeypatch, [[7, 2.5, "SE"], [7, 1.5, None]], ["COMPLETE", "MISSING"]
+        )
+
+        rows = server._scan_vectors({"card_id": 7}, limit=2, return_type="list")
+
+        assert rows == [
+            {"card": 7, "amount": 2.5, "country": "SE"},
+            {"card": 7, "amount": 1.5, "country": None},
+        ]
+        assert payloads == [
+            {
+                "featureStoreName": "fs",
+                "featureViewName": "cards",
+                "featureViewVersion": 1,
+                "options": {"includeStatus": True},
+                "index": {
+                    "name": "PRIMARY",
+                    "key_columns": ["card", "ts"],
+                    "ranges": [
+                        {
+                            "lower": {"values": [7], "inclusive": True},
+                            "upper": {"values": [7], "inclusive": True},
+                        }
+                    ],
+                    "order": "desc",
+                },
+                "limit": 2,
+            }
+        ]
+
+    def test_a_row_the_server_could_not_read_fails_the_scan(self, monkeypatch):
+        server, _ = self._server(monkeypatch, [[7, None, None]], ["ERROR"])
+
+        with pytest.raises(FeatureStoreException, match="could not read"):
+            server._scan_vectors({"card_id": 7}, limit=1, return_type="list")
+
+    def test_a_limit_is_required(self, monkeypatch):
+        server, payloads = self._server(monkeypatch, [])
+
+        with pytest.raises(ValueError, match="needs a limit"):
+            server._scan_vectors({"card_id": 7}, return_type="list")
+        assert payloads == []
+
+    def test_the_entity_key_is_required(self, monkeypatch):
+        server, _ = self._server(monkeypatch, [])
+
+        with pytest.raises(FeatureStoreException, match="Missing entity key 'card'"):
+            server._scan_vectors({"other": 7}, limit=1, return_type="list")
+
+    @pytest.mark.parametrize("on_the_join", [False, True])
+    def test_a_filtered_view_is_refused(self, monkeypatch, on_the_join):
+        server, _ = self._server(monkeypatch, [])
+        filtered = self._Query(filter=object())
+        server._query = (
+            self._Query(joins=[self._Join(filtered)]) if on_the_join else filtered
+        )
+
+        with pytest.raises(FeatureStoreException, match="filters"):
+            server._scan_vectors({"card_id": 7}, limit=1, return_type="list")
+
+    def test_a_root_without_history_is_refused(self, monkeypatch):
+        server, _ = self._server(monkeypatch, [])
+        server._root_feature_group.columns = [self._column("card", True)]
+
+        with pytest.raises(FeatureStoreException, match="keeps no history"):
+            server._scan_vectors({"card_id": 7}, limit=1, return_type="list")
+
+    def test_a_hash_only_key_names_the_online_config(self, monkeypatch):
+        server, _ = self._server(monkeypatch, [])
+        error = _rest_error(400)
+        error.response.text = "[Scan] Index does not exist. Index: PRIMARY"
+
+        def fail(*_args):
+            raise error
+
+        server._rest_client_engine._scan_feature_vectors = fail
+
+        with pytest.raises(FeatureStoreException, match="primary_key_index_type"):
+            server._scan_vectors({"card_id": 7}, limit=1, return_type="list")
+
+    def test_an_aggregate_view_is_refused(self, monkeypatch):
+        server, payloads = self._server(monkeypatch, [])
+        statement = make_statement()
+        statement._collect_n = None
+        server._ronsql_statements = [statement]
+
+        with pytest.raises(FeatureStoreException, match="aggregations"):
+            server._scan_vectors({"card_id": 7}, limit=1, return_type="list")
+        assert payloads == []
 
 
 class TestScanVectorsLimitValidation:

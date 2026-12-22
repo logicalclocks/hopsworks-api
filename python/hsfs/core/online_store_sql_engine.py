@@ -784,8 +784,8 @@ class OnlineStoreSqlClient:
         }
         if not collect_statements:
             raise FeatureStoreException(
-                "This feature view has no collected feature group; scan_vectors returns "
-                "the rows that Query.collect selects."
+                "This feature view has no collected feature group, so only the REST "
+                "client can serve scan_vectors: pass force_rest_client=True."
             )
         for index in collect_statements:
             for sk in self.serving_key_by_serving_index.get(index, []):

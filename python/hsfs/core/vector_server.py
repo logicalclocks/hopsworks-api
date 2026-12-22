@@ -330,6 +330,7 @@ class VectorServer:
 
         self._feature_view_logging_enabled = entity.logging_enabled
         self._root_feature_group = entity.query._left_feature_group
+        self._query = entity.query
         if options is not None:
             reset_rest_client = reset_rest_client or options.get(
                 self.RESET_REST_CLIENT_OPTIONS_KEY, False
@@ -2093,21 +2094,23 @@ class VectorServer:
         force_rest_client: bool = False,
         force_sql_client: bool = False,
     ) -> pd.DataFrame | pl.DataFrame | list[dict[str, Any]]:
-        """Return the most-recent rows of the collect feature group for an entity.
+        """Return the most-recent rows of an entity.
 
         Unlike `get_feature_vector`, which folds the collected rows into one array-typed
         feature, `scan_vectors` returns the rows themselves (up to the feature view's collect
         N, or `limit` if smaller), newest-first.
+        A feature view without history features returns a feature vector per row of its root
+        feature group instead, through the REST client only.
 
         Parameters:
             entry: Entity-key values, e.g. {"user_id": 123}.
-            limit: Optional client-side cap on the number of rows returned.
+            limit: Cap on the number of rows returned, optional for a collect.
             return_type: "pandas", "polars", or "list" (list of row dicts).
             force_rest_client: Force the REST online client.
             force_sql_client: Force the SQL online client.
 
         Returns:
-            The collected rows in the requested format.
+            The rows in the requested format.
         """
         if limit is not None and (
             isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
@@ -2119,7 +2122,12 @@ class VectorServer:
             force_rest_client=force_rest_client, force_sql_client=force_sql_client
         )
         if online_client_choice == self.DEFAULT_REST_CLIENT:
-            rows = self._scan_rows_ronsql(entry, limit=limit)
+            # RonSQL statements serve collects, aggregations and nested joins only
+            rows = (
+                self._scan_rows_ronsql(entry, limit=limit)
+                if self._get_ronsql_statements()
+                else self._scan_rows_feature_view(entry, limit=limit)
+            )
         else:
             rows = self.sql_client._get_scan_rows(entry, limit=limit)
         if return_type == "pandas":
@@ -2511,7 +2519,8 @@ class VectorServer:
             )
         if not statements:
             raise exceptions.FeatureStoreException(
-                "This feature view has no collect feature group, which scan_vectors requires."
+                "scan_vectors cannot read a feature view that has aggregations or nested "
+                "joins but no collect feature group."
             )
         statement = statements[0]
         rows = self._sort_collect_rows(
@@ -2526,14 +2535,88 @@ class VectorServer:
             )
         return self._decode_scan_rows(rows, statement)
 
-    _SCAN_FILTER_CONDS = {
-        "EQUALS": "EQ",
-        "NOT_EQUALS": "NE",
-        "GREATER_THAN": "GT",
-        "GREATER_THAN_OR_EQUAL": "GE",
-        "LESS_THAN": "LT",
-        "LESS_THAN_OR_EQUAL": "LE",
-    }
+    def _scan_rows_feature_view(
+        self, entry: dict[str, Any], limit: int | None
+    ) -> list[dict[str, Any]]:
+        """Serve the feature vectors of an entity's most recent root feature group rows through the RDRS /feature_store_scan endpoint.
+
+        One request reads the rows from the primary key index and joins the other feature groups to them, so no SQL statement is involved.
+
+        Parameters:
+            entry: Entity-key values, e.g. {"card_id": 123}.
+            limit: Maximum number of rows.
+
+        Returns:
+            The untransformed features of each row, newest first.
+        """
+        if limit is None:
+            raise ValueError(
+                "scan_vectors needs a limit for a feature view without a collect feature group."
+            )
+        if self._skip_fg_ids:
+            raise exceptions.FeatureStoreException(
+                "scan_vectors cannot read a feature view with embedding features."
+            )
+        if self._is_filtered(self._query):
+            raise exceptions.FeatureStoreException(
+                "scan_vectors does not apply the filters of a feature view without a "
+                "collect feature group, so it would return rows that they exclude."
+            )
+        root = self._root_feature_group
+        key_columns = [feature.name for feature in root.columns if feature.primary]
+        if len(key_columns) < 2 or key_columns[-1] != root.event_time:
+            raise exceptions.FeatureStoreException(
+                f"Feature group {root.name} keeps no history per entity in the online "
+                "store: scan_vectors requires a primary key that ends in the event time, "
+                f"after the entity key columns. Found ({', '.join(key_columns)})."
+            )
+        entity_values = []
+        for name in key_columns[:-1]:
+            value = self._root_entry_value(entry, name)
+            if value is None:
+                raise exceptions.FeatureStoreException(
+                    f"Missing entity key '{name}' in the serving keys of scan_vectors."
+                )
+            entity_values.append(value)
+        try:
+            rows = self.rest_client_engine._scan_feature_vectors(
+                key_columns, entity_values, limit
+            )
+        except exceptions.RestAPIError as err:
+            body = getattr(getattr(err, "response", None), "text", "") or ""
+            if "Index does not exist" not in body:
+                raise
+            raise exceptions.FeatureStoreException(
+                f"The online table of feature group {root.name} has a hash-only primary "
+                "key, which scan_vectors cannot read in order. Create the feature group "
+                "with OnlineConfig(primary_key_index_type='ORDERED')."
+            ) from err
+        return [
+            {
+                name: row.get(name)
+                for name in self._untransformed_feature_vector_col_name
+            }
+            for row in (
+                self._apply_return_value_handlers(row, client=self.DEFAULT_REST_CLIENT)
+                for row in rows
+            )
+        ]
+
+    @classmethod
+    def _is_filtered(cls, query) -> bool:
+        return query._filter is not None or any(
+            cls._is_filtered(join.query) for join in query._joins
+        )
+
+    def _root_entry_value(self, entry: dict[str, Any], name: str) -> Any:
+        for sk in self._serving_keys:
+            if (
+                sk.join_index == 0
+                and sk.feature_name == name
+                and sk.required_serving_key in entry
+            ):
+                return entry[sk.required_serving_key]
+        return entry.get(name)
 
     def _execute_ronsql_statement(
         self,

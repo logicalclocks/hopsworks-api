@@ -60,6 +60,7 @@ class NpDatetimeEncoder(json.JSONEncoder):
 class OnlineStoreRestClientApi:
     SINGLE_VECTOR_ENDPOINT = "feature_store"
     BATCH_VECTOR_ENDPOINT = "batch_feature_store"
+    SCAN_VECTORS_ENDPOINT = "feature_store_scan"
     RONSQL_ENDPOINT = "ronsql"
     PING_ENDPOINT = "ping"
 
@@ -206,6 +207,27 @@ class OnlineStoreRestClientApi:
                 headers={"Content-Type": "application/json"},
                 data=json.dumps(payload, cls=NpDatetimeEncoder),
                 timeout=timeout,
+            ),
+        )
+
+    def _scan_raw_feature_vectors(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Get the feature vectors of the root feature group rows that a scan selects.
+
+        Parameters:
+            payload: The feature view's name, version and feature store, and the `index` range and `limit` of the scan.
+
+        Returns:
+            The response of the batch read, with one vector per row in scan order.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the response status code is not 200.
+        """
+        return self._handle_rdrs_feature_store_response(
+            online_store_rest_client._get_instance()._send_request(
+                method="POST",
+                path_params=[self.SCAN_VECTORS_ENDPOINT],
+                headers={"Content-Type": "application/json"},
+                data=json.dumps(payload, cls=NpDatetimeEncoder),
             ),
         )
 

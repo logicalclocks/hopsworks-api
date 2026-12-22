@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import requests
 from hopsworks_common.client import online_store_rest_client
+from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core import native
 from hopsworks_common.core.constants import HAS_NUMPY
 from hsfs import training_dataset_feature as td_feature_mod
@@ -561,6 +562,47 @@ class OnlineStoreRestClientEngine:
                 )
             ]
         return response
+
+    def _scan_feature_vectors(
+        self, key_columns: list[str], entity_values: list[Any], limit: int
+    ) -> list[dict[str, Any]]:
+        """Get the feature vectors of an entity's most recent root feature group rows.
+
+        Parameters:
+            key_columns: All columns of the root feature group's online primary key, in key order.
+            entity_values: The values of the leading key columns, which select the entity.
+            limit: Maximum number of rows to read.
+
+        Returns:
+            One feature name to value mapping per row, in descending order of the remaining key columns.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the server could not read one of the rows.
+        """
+        payload = self._build_base_payload()
+        # The endpoint refuses the options of the sibling endpoints it does not have.
+        payload["options"] = {"includeStatus": True}
+        bound = {"values": entity_values, "inclusive": True}
+        payload["index"] = {
+            "name": "PRIMARY",
+            "key_columns": key_columns,
+            "ranges": [{"lower": bound, "upper": bound}],
+            "order": "desc",
+        }
+        payload["limit"] = limit
+        response = self._online_store_rest_client_api._scan_raw_feature_vectors(payload)
+        if "ERROR" in (response.get("status") or []):
+            raise FeatureStoreException(
+                "The online store could not read every feature of the scanned rows."
+            )
+        return [
+            self._convert_rdrs_response_to_feature_value_row(
+                row_feature_values=row,
+                drop_missing=False,
+                return_type=self.RETURN_TYPE_FEATURE_VALUE_DICT,
+            )
+            for row in response["features"]
+        ]
 
     def _native_read(
         self,

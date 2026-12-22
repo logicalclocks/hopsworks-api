@@ -1372,10 +1372,15 @@ class FeatureView:
         force_sql_client: bool = False,
         entry: dict[str, Any] | None = None,
     ) -> pd.DataFrame | pl.DataFrame | list[dict[str, Any]]:
-        """Returns the most recent rows of the collect feature group for one entity.
+        """Returns the most recent rows of one entity.
 
         [`FeatureView.get_feature_vector`][hsfs.feature_view.FeatureView.get_feature_vector] folds the rows that `collect(N)` selects into one array-typed feature.
         This method returns the rows themselves, newest first by the collect order column.
+
+        For a feature view without `collect`, it returns one feature vector per row of the root feature group, newest first by event time, with the features of the joined feature groups.
+        The vectors are not transformed and hold no on-demand features.
+        This needs the REST client, a `limit`, and a root feature group whose primary key ends in its event time and has an ordered online index (`OnlineConfig(primary_key_index_type="ORDERED")`).
+        Every joined feature group has to be joined on the entity key, and the feature view cannot have filters, aggregations or embedding features.
 
         Example:
             ```python
@@ -1383,13 +1388,20 @@ class FeatureView:
 
             # the 100 most recent transactions of user 123
             rows = feature_view.scan_vectors({"user_id": 123}, limit=100)
+
+            # the same without a collect in the feature view, with the joined features
+            vectors = cards_fv.scan_vectors(
+                {"card_id": 123}, limit=100, force_rest_client=True
+            )
             ```
 
         Parameters:
             serving_keys:
                 Dictionary of the entity key and its values.
-                The collect order column is not part of it.
-            limit: Maximum number of rows to return; the feature view's collect N when unset or larger.
+                The collect order column, or the event time, is not part of it.
+            limit:
+                Maximum number of rows to return; the feature view's collect N when unset or larger.
+                Required for a feature view without `collect`.
             return_type: The format of the returned rows; `"list"` returns one dictionary per row.
             external:
                 If set to `True`, the connection to the online feature store is established using the same host as for the `host` parameter in the [`hopsworks.login()`][hopsworks.login] method.
@@ -1400,10 +1412,11 @@ class FeatureView:
             entry: Deprecated name of `serving_keys`.
 
         Returns:
-            The collected rows of the entity.
+            The rows of the entity.
 
         Raises:
-            hopsworks.client.exceptions.FeatureStoreException: When the feature view has more than one collect feature group.
+            hopsworks.client.exceptions.FeatureStoreException: When the feature view has more than one collect feature group, or has none and cannot be scanned.
+            ValueError: When `limit` is not a positive integer, or is unset for a feature view without `collect`.
         """
         serving_keys = self._resolve_serving_keys(serving_keys, entry, "scan_vectors")
         if not self._vector_server._serving_initialized:
