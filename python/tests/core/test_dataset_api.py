@@ -569,6 +569,39 @@ class TestOverwriteKeepsItsSource:
 
         api.remove.assert_not_called()
 
+    @pytest.mark.parametrize("into", ["other::data", "/Projects/other/data"])
+    def test_upload_of_a_shared_datasets_file_onto_itself_removes_nothing(
+        self, api, mocker, monkeypatch, tmp_path, into
+    ):
+        self.serve(mocker, tmp_path, "fuse.hopsfs")
+        shared = tmp_path / "shared-datasets"
+        monkeypatch.setenv("SHARED_DATASETS_DIR", str(shared))
+        script = shared / "other/data/run.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("theirs")
+
+        assert api.upload(str(script), into, overwrite=True) == f"{into}/run.py"
+        api.remove.assert_not_called()
+
+        link = script.parent.parent / "run.py"
+        link.symlink_to(script)
+        api.upload(str(link), into, overwrite=True)
+        api.download(f"{into}/run.py", str(script), overwrite=True)
+        api.remove.assert_not_called()
+        assert script.read_text() == "theirs"
+
+        api.upload(str(script), "Resources", overwrite=True)
+        api.remove.assert_called_once_with("Resources/run.py")
+
+    def test_colons_in_a_files_name_name_no_share(self, api, mocker, tmp_path):
+        self.serve(mocker, tmp_path, "fuse.hopsfs")
+        script = tmp_path / "a::b.txt"
+        script.write_text("mine")
+
+        api.upload(str(script), "Resources/jobs/daily", overwrite=True)
+
+        api.remove.assert_not_called()
+
     def test_upload_from_the_mount_to_another_place_goes_on(self, api, script):
         api.upload(str(script), "Resources/jobs/weekly", overwrite=True)
 

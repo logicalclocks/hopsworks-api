@@ -1108,6 +1108,35 @@ class TestHopsfsPath:
 
         assert util._hopsfs_path(path, "demo") == expected
 
+    @pytest.mark.parametrize(
+        ("path", "location", "own"),
+        [
+            ("/hopsfs/Resources/run.py", "/Projects/demo/Resources/run.py", True),
+            ("/hopsfs/shared-datasets/other/ds/a", "/Projects/other/ds/a", False),
+            ("/hopsfs/shared-datasets-2/a", "/Projects/demo/shared-datasets-2/a", True),
+            ("/mnt/hopsfs/other/ds/a", "/Projects/other/ds/a", False),
+            ("/mnt/hopsfs/demo", "/Projects/demo", True),
+            ("/tmp/a", None, False),
+        ],
+    )
+    def test_a_shared_dataset_belongs_to_its_own_project(
+        self, mocker, monkeypatch, path, location, own
+    ):
+        monkeypatch.setenv("SHARED_DATASETS_DIR", "/hopsfs/shared-datasets")
+        mocker.patch("os.path.realpath", side_effect=lambda p: p)
+        mocker.patch(
+            "hopsworks_common.util.open",
+            mocker.mock_open(
+                read_data="20 1 8:1 / / rw - ext4 /dev/vda rw\n"
+                "25 20 0:41 / /mnt/hopsfs rw - fuse.hopsfs hopsfs rw\n"
+                "26 20 0:42 / /hopsfs rw - fuse.hopsfs hopsfs rw\n"
+            ),
+            create=True,
+        )
+
+        assert util._hopsfs_location(path, "demo") == location
+        assert (util._hopsfs_path(path, "demo") is not None) is own
+
     def test_without_a_mount_table_the_projects_path_counts(self, mocker):
         mocker.patch("os.path.realpath", side_effect=lambda p: p)
         mocker.patch("hopsworks_common.util.open", side_effect=OSError, create=True)

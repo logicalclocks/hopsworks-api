@@ -18,6 +18,7 @@ import os
 
 from hopsworks_common import client, util
 from hopsworks_common.constants import MODEL_REGISTRY, MODEL_SERVING
+from hopsworks_common.util import _shared_dataset_path
 
 
 def _normalize_hopsfs_mount_path(path: str) -> str | None:
@@ -25,7 +26,11 @@ def _normalize_hopsfs_mount_path(path: str) -> str | None:
 
     Recognizes ``/hopsfs/<rest>`` (per-project mount in Jobs/Jupyter pods)
     and ``/mnt/hopsfs/<project>/<rest>`` (cluster-wide mount).
+    A dataset shared by another project is none of the project's own paths: its
+    files are read through the mount and uploaded, never moved out of it.
     """
+    if _shared_dataset_path(path) is not None:
+        return None
     if path.startswith(MODEL_REGISTRY.HOPSFS_MOUNT_PREFIX):
         return path.replace(MODEL_REGISTRY.HOPSFS_MOUNT_PREFIX, "", 1)
     # /mnt/hopsfs/ is rooted at HopsFS root; strip the next path segment

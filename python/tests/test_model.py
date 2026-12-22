@@ -923,6 +923,41 @@ class TestModelEngine:
         copy_or_move.assert_not_called()
 
 
+class TestModelEngineOtherProject:
+    @pytest.mark.parametrize(
+        ("path", "copied"),
+        [
+            ("other::data/model.pkl", True),
+            ("/Projects/other/data/model.pkl", True),
+            ("Resources/model.pkl", False),
+            ("/Projects/demo/Resources/model.pkl", False),
+        ],
+    )
+    def test_a_model_of_another_project_is_copied_and_never_moved(
+        self, mocker, path, copied
+    ):
+        client = mocker.patch("hopsworks_common.client._get_instance").return_value = (
+            mocker.Mock(spec=["_project_name"], _project_name="demo")
+        )
+        engine = model_engine.ModelEngine()
+        engine._engine = mocker.Mock()
+        mocker.patch.object(
+            engine._dataset_api,
+            "get",
+            return_value={"attributes": {"path": path, "dir": False}},
+        )
+
+        engine._copy_or_move_hopsfs_model(
+            from_hdfs_model_path=path,
+            to_model_files_path=f"/Projects/{client._project_name}/Models/m/1/Files",
+            keep_original_files=False,
+            update_upload_progress=mocker.Mock(),
+        )
+
+        assert engine._engine._copy.called is copied
+        assert engine._engine._move.called is not copied
+
+
 class TestModelEngineExportFastSlowPath:
     """Pin the slow/fast-path dispatch through to the leaf I/O calls.
 

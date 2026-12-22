@@ -680,7 +680,35 @@ def _convert_to_project_rel_path(path, current_proj_name):
 
 
 def _hopsfs_path(path: str, project_name: str) -> str | None:
-    """Where HopsFS holds the local file or folder `path`, relative to the project; None when no HopsFS mount serves it.
+    """Where HopsFS holds the local file or folder `path`, relative to the project; None when it is not a file of the project on a HopsFS mount.
+
+    Parameters:
+        path: The local path, absolute or relative to the working directory; it need not exist.
+        project_name: The project's name.
+    """
+    location = _hopsfs_location(path, project_name)
+    own = f"/Projects/{project_name}/"
+    if location is None or not f"{location}/".startswith(own):
+        return None
+    return location[len(own) :]
+
+
+def _shared_dataset_path(path: str) -> str | None:
+    """The `/Projects/<project>/<dataset>/...` of a local `path` in a dataset that another project shared; None for any other path.
+
+    Hopsworks names the folder where a pod shows these datasets, `<folder>/<project>/<dataset>`, in `SHARED_DATASETS_DIR`.
+    """
+    folder = os.environ.get("SHARED_DATASETS_DIR")
+    if not folder:
+        return None
+    folder, path = os.path.realpath(folder), os.path.realpath(path)
+    if not path.startswith(folder + "/"):
+        return None
+    return "/Projects" + path[len(folder) :]
+
+
+def _hopsfs_location(path: str, project_name: str) -> str | None:
+    """Where HopsFS holds the local file or folder `path`, as `/Projects/<its project>/...`; None when no HopsFS mount serves it.
 
     The mount table decides, not the text of the path: a sandbox can hold a local folder under `/Projects/<project>/`
     beside the mount, and a folder of the mount can be bound to another place. Without a mount table (macOS) a path
@@ -688,15 +716,14 @@ def _hopsfs_path(path: str, project_name: str) -> str | None:
 
     Parameters:
         path: The local path, absolute or relative to the working directory; it need not exist.
-        project_name: The project's name.
+        project_name: The name of the project that is mounted.
     """
     path = os.path.realpath(path)
     try:
         with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
             table = f.read().rstrip("\n").split("\n")
     except OSError:
-        prefix = f"/Projects/{project_name}/"
-        return path[len(prefix) :] if path.startswith(prefix) else None
+        return path if path.startswith(f"/Projects/{project_name}/") else None
     root, point, kind = "/", "", ""
     for line in table:
         mount, _, system = line.partition(" - ")
@@ -713,10 +740,8 @@ def _hopsfs_path(path: str, project_name: str) -> str | None:
     inside = os.path.normpath(f"{root}/{path[len(point) :]}").strip("/")
     if point == MODEL_REGISTRY.HOPSFS_MOUNT_PREFIX_BASE:
         # The cluster-wide mount holds every project under its name.
-        project, _, inside = inside.partition("/")
-        if project != project_name:
-            return None
-    return inside
+        return f"/Projects/{inside}"
+    return _shared_dataset_path(path) or f"/Projects/{project_name}/{inside}"
 
 
 def _refuse_local_path(path: str, project_name: str, instead: str) -> None:

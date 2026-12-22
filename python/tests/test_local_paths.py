@@ -83,6 +83,12 @@ class TestNormalizeHopsfsMountPath:
         assert _normalize_hopsfs_mount_path("foo.py") is None
         assert _normalize_hopsfs_mount_path("local/model.pkl") is None
 
+    def test_a_dataset_of_another_project_is_none_of_our_paths(self, monkeypatch):
+        monkeypatch.setenv("SHARED_DATASETS_DIR", "/hopsfs/shared-datasets")
+        shared = "/hopsfs/shared-datasets/other/data/model"
+        assert _normalize_hopsfs_mount_path(shared) is None
+        assert _normalize_hopsfs_mount_path("/hopsfs/Resources/a") == "Resources/a"
+
 
 class TestResolveServingFile:
     def test_none_returns_none(self, local_engine):

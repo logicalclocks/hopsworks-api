@@ -138,7 +138,7 @@ class DatasetApi:
         # Before the removal: a path that Hopsworks does not have costs no local file.
         file_size = int(self._get(path)["attributes"]["size"])
         if overwrite and self._is_source(
-            path, util._hopsfs_path(local_path, _client._project_name)
+            path, util._hopsfs_location(local_path, _client._project_name)
         ):
             return local_path
         # The local file goes only once Hopsworks has answered.
@@ -180,7 +180,8 @@ class DatasetApi:
         """The one spelling `/Projects/<project>/...` of a HopsFS path, whichever of its forms the caller gave."""
         path = re.sub(r"^(hdfs|hopsfs):(//[^/]*)?", "", path)
         owner, shared, inside = path.partition("::")
-        if shared:
+        # A share is named in the first part of a path; elsewhere "::" belongs to a file's name.
+        if shared and "/" not in owner.lstrip("/"):
             path = f"Projects/{owner}/{inside}"
         path = path.lstrip("/")
         if not path.startswith("Projects/"):
@@ -274,7 +275,7 @@ class DatasetApi:
                         "overwrite=True not supported on a top-level dataset"
                     )
                 # The file on the project's own mount: HopsFS holds these bytes already.
-                source = util._hopsfs_path(
+                source = util._hopsfs_location(
                     local_path, client._get_instance()._project_name
                 )
                 if self._is_source(source, destination_path):
