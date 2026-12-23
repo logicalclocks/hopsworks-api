@@ -1,0 +1,53 @@
+{
+  "kubeMonitor": {
+    "job": {
+      "name": "python-494dptjzxf0n--hopsabl2--exec-42537",
+      "namespace": "494dptjzxf0n",
+      "activePods": 0,
+      "succeededPods": 0,
+      "failedPods": 0,
+      "lastCondition": {
+        "type": "Suspended",
+        "reason": "JobSuspended",
+        "lastTransitionTime": "2026-12-23T12:10:00Z",
+        "message": "Job suspended",
+        "age": "3m26s"
+      },
+      "events": {
+        "items": [
+          {
+            "type": "Normal",
+            "reason": "Suspended",
+            "age": "3m26s",
+            "from": "job-controller",
+            "message": "Job suspended"
+          },
+          {
+            "type": "Normal",
+            "reason": "CreatedWorkload",
+            "age": "3m26s",
+            "message": "Created Workload: 494dptjzxf0n/job-python-494dptjzxf0n--hopsabl2--exec-42537-3dcb8"
+          }
+        ]
+      },
+      "pods": {
+        "items": [],
+        "count": 0
+      }
+    },
+    "workload": {
+      "name": "job-python-494dptjzxf0n--hopsabl2--exec-42537-3dcb8",
+      "namespace": "494dptjzxf0n",
+      "lastCondition": {
+        "type": "PodsReady",
+        "reason": "WaitForStart",
+        "lastTransitionTime": "2026-12-23T12:10:00Z",
+        "message": "Not all pods are ready or succeeded",
+        "age": "3m26s"
+      },
+      "events": {
+        "items": []
+      }
+    }
+  }
+}

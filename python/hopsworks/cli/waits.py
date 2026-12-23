@@ -41,6 +41,24 @@ def kube_reason(monitor: dict | None) -> str | None:
     return None
 
 
+def unplaced_reason(monitor: dict | None) -> str:
+    """What is known of a run that waits with no reason from ``kube_reason``.
+
+    Kueue writes no condition and no event on a workload it has not judged yet.
+    """
+    monitor = monitor or {}
+    if any(
+        isinstance(part, dict) and _items(part.get("pods")) for part in monitor.values()
+    ):
+        return "its pod is starting"
+    workload = monitor.get("workload")
+    if not isinstance(workload, dict):
+        return "Hopsworks gives no reason"
+    if any(e.get("reason") == "Admitted" for e in _items(workload.get("events"))):
+        return "the cluster's queue (Kueue) let it through, and its pod is not up yet"
+    return "it waits in the cluster's queue (Kueue), which gives no reason yet"
+
+
 def _untokened(message: str) -> str:
     # A readiness probe event quotes the probe URL, and Jupyter's carries the server's token.
     return _TOKEN.sub(r"\1<hidden>", message)
@@ -105,6 +123,14 @@ class Watch:
             return
         line = f"{self.label}: {state}" + (f": {reason}" if reason else "")
         click.echo(f"{line} ({self.elapsed():.0f} s)")
+
+    def still(self, reason: str) -> None:
+        """Print that the wait goes on in the same state, and why."""
+        self.reason = reason
+        if not output.JSON_MODE:
+            click.echo(
+                f"{self.label}: still {self.state} after {self.elapsed():.0f} s: {reason}"
+            )
 
     def sleep(self) -> None:
         time.sleep(self.interval_s)

@@ -28,7 +28,9 @@ _start_timeout_option = click.option(
     "--start-timeout",
     type=int,
     default=START_TIMEOUT,
+    envvar="HOPS_START_TIMEOUT",
     show_default=True,
+    show_envvar=True,
     help="Seconds to wait for the execution to reach RUNNING; past it the command fails and leaves the execution as is.",
 )
 
@@ -439,6 +441,10 @@ def _await(
 _STARTING = ("INITIALIZING", "QUEUED", "DEPLOYING")
 _STARTED = ("RUNNING", "AGGREGATING_LOGS")
 _POLL_SECONDS = 3.0
+# A run still without its pod after the first is held: the wait says why, and again at each second.
+_HELD_SECONDS = 10.0
+_HELD_AGAIN_SECONDS = 60.0
+_HOLDERS_SHOWN = 5
 
 
 def _execution_json(name: str, ident: int, kube: bool) -> dict:
@@ -465,6 +471,63 @@ def _execution_json(name: str, ident: int, kube: bool) -> dict:
     return _client._send_request("GET", path) or {}
 
 
+def _project_use(ident: int) -> list[str]:
+    """What the project uses of its quota, and its other runs in progress, waiting ones first.
+
+    A waiting run has no pod, and the quota counts it all the same.
+    """
+    import requests  # noqa: PLC0415 - SDK loaded on use
+    from hopsworks_common.client.exceptions import (  # noqa: PLC0415 - SDK loaded on use
+        RestAPIError,
+    )
+    from hopsworks_common.core import rest  # noqa: PLC0415 - SDK loaded on use
+
+    unread = (RestAPIError, requests.exceptions.RequestException)
+    lines = []
+    try:
+        quota = rest._send_request("GET", rest._project_path("kube", "quota"))
+        used = [
+            f"{limit['used'] / scale:.3g} of {limit['limit'] / scale:.4g} {unit}"
+            for key, scale, unit in (
+                ("cpu", 1, "CPU cores"),
+                ("memory", 1024**3, "GiB of memory"),
+            )
+            if (limit := quota.get(key))
+            and None not in (limit.get("used"), limit.get("limit"))
+        ]
+        if used:
+            lines.append(f"  The project uses {' and '.join(used)}.")
+    except unread:
+        lines.append("  The project's quota could not be read.")
+    try:
+        jobs = rest._send_request(
+            "GET",
+            rest._project_path("jobs"),
+            query_params={
+                "expand": "executions(offset=0;limit=1;sort_by=submissiontime:desc)"
+            },
+        )
+        runs = [
+            (run["state"] not in _STARTING, job["jobType"], job["name"], run["state"])
+            for job in jobs.get("items") or []
+            for run in (job.get("executions") or {}).get("items") or []
+            if run["id"] != ident and run["state"] in (*_STARTING, *_STARTED)
+        ]
+        if runs:
+            shown = ", ".join(
+                f"{'app' if kind == 'PYTHON_APP' else 'job'} {name} ({state})"
+                for _, kind, name, state in sorted(runs)[:_HOLDERS_SHOWN]
+            )
+            more = len(runs) - _HOLDERS_SHOWN
+            lines.append(
+                f"  Also in progress here: {shown}"
+                + (f" and {more} more." if more > 0 else ".")
+            )
+    except unread:
+        lines.append("  The project's other runs could not be read.")
+    return lines
+
+
 def _follow(
     name: str, ident: int, window: str, start_timeout: int, timeout: int | None
 ) -> float | None:
@@ -477,20 +540,32 @@ def _follow(
     )
     started = False
     kube = True
+    held_at = _HELD_SECONDS
     while True:
         execution = _execution_json(name, ident, kube)
         state = execution.get("state") or "?"
         kube = state in _STARTING
-        watch.see(
-            state, waits.kube_reason(execution.get("kubeMonitor")) if kube else None
-        )
+        monitor = execution.get("kubeMonitor")
+        reason = waits.kube_reason(monitor) if kube else None
+        if reason:
+            # A caller reads the last line of a wait, and a pull error can hold a line break.
+            reason = " ".join(reason.split())
+        watch.see(state, reason)
+        if kube and watch.elapsed() >= held_at:
+            watch.still(reason or waits.unplaced_reason(monitor))
+            if held_at == _HELD_SECONDS and not output.JSON_MODE:
+                for line in _project_use(ident):
+                    click.echo(line)
+            held_at = watch.elapsed() + _HELD_AGAIN_SECONDS
         started = started or state in _STARTED
         if state in final:
             break
         if not started and watch.expired():
+            if kube:
+                watch.reason = reason or waits.unplaced_reason(monitor)
             watch.fail(
-                f"The execution is left as is: `hops job stop {name}` ends it, "
-                "or raise --start-timeout."
+                f"The execution is left as is: `hops job wait {name} --execution {ident}` "
+                f"waits again, `hops job stop {name}` ends it, or raise --start-timeout."
             )
         if timeout is not None and watch.elapsed() >= timeout:
             break

@@ -1,0 +1,66 @@
+{
+  "kubeMonitor": {
+    "job": {
+      "name": "python-14l8i9b0vghv--hopsabl2--exec-42536",
+      "namespace": "14l8i9b0vghv",
+      "activePods": 0,
+      "succeededPods": 0,
+      "failedPods": 0,
+      "lastCondition": {
+        "type": "Suspended",
+        "reason": "JobSuspended",
+        "lastTransitionTime": "2026-12-23T12:06:23Z",
+        "message": "Job suspended",
+        "age": "6m46s"
+      },
+      "events": {
+        "items": [
+          {
+            "type": "Normal",
+            "reason": "Suspended",
+            "age": "6m46s",
+            "from": "job-controller",
+            "message": "Job suspended"
+          },
+          {
+            "type": "Normal",
+            "reason": "CreatedWorkload",
+            "age": "6m46s",
+            "message": "Created Workload: 14l8i9b0vghv/job-python-14l8i9b0vghv--hopsabl2--exec-42536-9e59c"
+          }
+        ]
+      },
+      "pods": {
+        "items": [],
+        "count": 0
+      }
+    },
+    "workload": {
+      "name": "job-python-14l8i9b0vghv--hopsabl2--exec-42536-9e59c",
+      "namespace": "14l8i9b0vghv",
+      "lastCondition": {
+        "type": "Admitted",
+        "reason": "NoReservation",
+        "lastTransitionTime": "2026-12-23T12:09:59Z",
+        "message": "The workload has no reservation",
+        "age": "3m10s"
+      },
+      "events": {
+        "items": [
+          {
+            "type": "Warning",
+            "reason": "WaitingForQuota",
+            "age": "3m10s",
+            "message": "couldn't assign flavors to pod set main: insufficient unused quota for memory in flavor default-flavor, 928Mi more needed"
+          },
+          {
+            "type": "Warning",
+            "reason": "WaitingForQuota",
+            "age": "3m3s",
+            "message": "couldn't assign flavors to pod set main: insufficient unused quota for memory in flavor default-flavor, 928Mi more needed"
+          }
+        ]
+      }
+    }
+  }
+}

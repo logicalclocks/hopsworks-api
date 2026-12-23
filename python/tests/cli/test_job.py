@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest import mock
 
+import click
 import pytest
 from click.testing import CliRunner
 from hopsworks.cli import session, waits
@@ -12,7 +13,7 @@ from hopsworks.cli.commands import job as job_cmd
 from hopsworks.cli.main import cli
 from hopsworks_common.client.exceptions import RestAPIError
 
-from tests.cli.conftest import PENDING_REASON, execution
+from tests.cli.conftest import PENDING_REASON, backend, execution
 
 
 def _project(created: list):
@@ -147,3 +148,102 @@ def test_execution_json_lets_any_other_error_through():
         pytest.raises(RestAPIError),
     ):
         job_cmd._execution_json("train", 3, kube=True)
+
+
+QUOTA = {
+    "method": "RESOURCE_QUOTA",
+    "source": "hopsworks-compute",
+    "cpu": {"limit": 4.15, "used": 2.2},
+    "memory": {"limit": 17985175552.0, "used": 4966055936.0},
+}
+
+
+def _in_progress(name, job_type, ident, state):
+    return {
+        "name": name,
+        "jobType": job_type,
+        "executions": {"items": [{"id": ident, "state": state}]},
+    }
+
+
+JOBS_HERE = {
+    "items": [
+        _in_progress("transitmap", "PYTHON_APP", 3, "RUNNING"),
+        _in_progress("etl", "PYTHON", 7, "QUEUED"),
+        _in_progress("copy", "PYSPARK", 5, "QUEUED"),
+        _in_progress("old", "PYTHON", 2, "FINISHED"),
+    ]
+}
+
+
+def _held(states, monitor=None, reads=None, start_timeout=600):
+    """`_follow` while the backend reports `states`, one per poll; only HTTP is fake."""
+    polls = iter(states)
+
+    def send(method, path, query_params=None, headers=None, data=None):
+        if path[-1] in ("quota", "jobs"):
+            if reads is None:
+                raise _rest_error(500, {})
+            return reads[path[-1]]
+        return {"id": 7, "state": next(polls), "kubeMonitor": monitor or {}}
+
+    fake = mock.MagicMock(_project_id=7)
+    fake._send_request.side_effect = send
+    with mock.patch("hopsworks_common.client._get_instance", return_value=fake):
+        job_cmd._follow("etl", 7, "", start_timeout, None)
+
+
+def test_a_held_wait_says_so_with_what_the_project_runs(clock, capsys):
+    _held(
+        [*["QUEUED"] * 30, "RUNNING", "FINISHED"],
+        backend("job_held_unjudged")["kubeMonitor"],
+        {"quota": QUOTA, "jobs": JOBS_HERE},
+    )
+    unjudged = "it waits in the cluster's queue (Kueue), which gives no reason yet"
+    assert capsys.readouterr().out.splitlines() == [
+        "etl: execution #7: QUEUED (0 s)",
+        f"etl: execution #7: still QUEUED after 12 s: {unjudged}",
+        "  The project uses 2.2 of 4.15 CPU cores and 4.62 of 16.75 GiB of memory.",
+        "  Also in progress here: job copy (QUEUED), app transitmap (RUNNING).",
+        f"etl: execution #7: still QUEUED after 72 s: {unjudged}",
+        "etl: execution #7: RUNNING (90 s)",
+        "etl: execution #7: FINISHED (93 s)",
+    ]
+
+
+def test_a_failed_project_read_is_said_and_ends_nothing(clock, capsys):
+    _held([*["QUEUED"] * 6, "RUNNING", "FINISHED"])
+    out = capsys.readouterr().out
+    assert "still QUEUED after 12 s: Hopsworks gives no reason" in out
+    assert "  The project's quota could not be read." in out
+    assert "  The project's other runs could not be read." in out
+    assert "FINISHED" in out
+
+
+def test_a_held_wait_that_ends_says_why_on_one_line(clock):
+    monitor = backend("job_held")["kubeMonitor"]
+    for event in monitor["workload"]["events"]["items"]:
+        event.update(reason="Failed", message="failed to pull image\nrpc error: NotFound")
+    with pytest.raises(click.ClickException) as ended:
+        _held(["DEPLOYING"] * 20, monitor, start_timeout=30)
+    assert ended.value.message == (
+        "etl: execution #7 still DEPLOYING after 30 s: Failed: failed to pull image rpc error: NotFound. "
+        "The execution is left as is: `hops job wait etl --execution 7` waits again, "
+        "`hops job stop etl` ends it, or raise --start-timeout."
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "seconds"), [([], 30), (["--start-timeout", "60"], 60)]
+)
+def test_the_environment_sets_the_start_timeout_and_the_option_wins(
+    monkeypatch, args, seconds
+):
+    monkeypatch.setenv("HOPS_START_TIMEOUT", "30")
+
+    @click.command()
+    @job_cmd._start_timeout_option
+    def command(start_timeout):
+        click.echo(start_timeout)
+
+    assert CliRunner().invoke(command, args).output == f"{seconds}\n"
