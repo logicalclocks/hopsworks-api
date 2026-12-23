@@ -1,0 +1,2 @@
+# The app runs in python-app-pipeline, which ships fastapi, uvicorn, httpx, the
+# Hopsworks client and the @hopsworks/agent-chat package; nothing else is needed.

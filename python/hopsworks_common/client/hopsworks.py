@@ -170,9 +170,13 @@ class Client(base.Client):
             url: The URL to replace the host in.
 
         Returns:
-            The URL with the host replaced.
+            The URL with the host replaced, or the URL as it is when no public hostname is set.
         """
-        return url._replace(netloc=os.environ[self.HOPSWORKS_PUBLIC_HOST])
+        public_host = os.environ.get(self.HOPSWORKS_PUBLIC_HOST)
+        if not public_host:
+            # Not `https:///...`: the address the backend was reached at works inside the cluster at least.
+            return url
+        return url._replace(netloc=public_host)
 
     def _is_external(self):
         return False

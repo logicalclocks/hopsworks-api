@@ -14,6 +14,8 @@
 #   limitations under the License.
 #
 
+import json
+
 import pytest
 from hopsworks_common.core import sink_job_configuration
 from hopsworks_common.job_schedule import JobSchedule
@@ -31,8 +33,6 @@ class TestSinkJobConfiguration:
             ),
             "transformScriptPath": None,
             "writeMode": sink_job_configuration.WriteMode.APPEND.value,
-            "batchSize": 100000,
-            "sqlSourceFetchChunkSize": 50000,
             "sourceReadWorkers": 1,
             "dataProcessingWorkers": 1,
             "maxUploadBatchSizeMB": 128,
@@ -331,8 +331,46 @@ class TestSinkJobConfigurationMultiTable:
         assert d["targets"][1]["writeMode"] == "MERGE"
         # multi-table jobs carry no single feature group at the top level
         assert "featuregroupId" not in d
-        # job-level scalars stay as defaults for targets to inherit
-        assert d["batchSize"] == 100000
+        # unset job-level sizes are left out; the server picks the source's default
+        assert "batchSize" not in d
+        assert "sqlSourceFetchChunkSize" not in d
+
+    @pytest.mark.parametrize("multi_table", [False, True])
+    @pytest.mark.parametrize(
+        "batch_size, chunk_size, expected",
+        [
+            (None, None, {}),
+            (400, None, {"batchSize": 400}),
+            (None, 1000, {"sqlSourceFetchChunkSize": 1000}),
+            (400, 1000, {"batchSize": 400, "sqlSourceFetchChunkSize": 1000}),
+        ],
+    )
+    def test_batch_sizes_on_the_wire(
+        self, multi_table, batch_size, chunk_size, expected
+    ):
+        # A null would overwrite an older server's 100000/50000 field defaults, so unset
+        # sizes must not be sent at all, in either payload shape.
+        targets = (
+            [sink_job_configuration.TableIngestionTarget(feature_group_id=1)]
+            if multi_table
+            else None
+        )
+        config = sink_job_configuration.SinkJobConfiguration(
+            name="job",
+            batch_size=batch_size,
+            sql_source_fetch_chunk_size=chunk_size,
+            targets=targets,
+        )
+
+        wire = json.loads(config.json())
+
+        assert ("targets" in wire) is multi_table
+        sizes = {
+            key: wire[key]
+            for key in ("batchSize", "sqlSourceFetchChunkSize")
+            if key in wire
+        }
+        assert sizes == expected
 
     def test_no_targets_keeps_single_table_payload(self):
         config = sink_job_configuration.SinkJobConfiguration(name="single")
@@ -353,3 +391,89 @@ class TestTableIngestionTargetRoundTrip:
             target.to_dict()
         )
         assert restored.to_dict()["endpointConfig"] == {"relativeUrl": "v1/events"}
+
+
+class TestFileColumns:
+    def test_absent_unless_set(self):
+        config = sink_job_configuration.SinkJobConfiguration()
+        assert "fileColumns" not in config.to_dict()
+
+    def test_names_get_their_default_features(self):
+        config = sink_job_configuration.SinkJobConfiguration(
+            write_mode="MERGE",
+            file_columns=[
+                "Body",
+                {"source_column": "Scan", "path_feature": "scan_path"},
+                {"sourceColumn": "Thumb", "pathFeature": "t", "sizeFeature": "t_bytes"},
+            ],
+            files_directory="Resources/erp/docs",
+        )
+        assert config.to_dict()["fileColumns"] == {
+            "directory": "Resources/erp/docs",
+            "columns": [
+                {
+                    "sourceColumn": "Body",
+                    "pathFeature": "body",
+                    "sizeFeature": "body_size",
+                },
+                {
+                    "sourceColumn": "Scan",
+                    "pathFeature": "scan_path",
+                    "sizeFeature": "scan_path_size",
+                },
+                {"sourceColumn": "Thumb", "pathFeature": "t", "sizeFeature": "t_bytes"},
+            ],
+        }
+
+    def test_a_directory_alone_asks_for_the_filestream_columns(self):
+        config = sink_job_configuration.SinkJobConfiguration(
+            files_directory="Resources/docs"
+        )
+        assert config.to_dict()["fileColumns"] == {
+            "directory": "Resources/docs",
+            "columns": [],
+        }
+
+    def test_an_entry_without_a_source_column_is_refused(self):
+        config = sink_job_configuration.SinkJobConfiguration(
+            file_columns=[{"path_feature": "x"}]
+        )
+        with pytest.raises(ValueError, match="source_column"):
+            config.to_dict()
+
+    def test_round_trip(self):
+        response = {
+            "fileColumns": {
+                "directory": "Resources/erp/docs",
+                "columns": [
+                    {
+                        "sourceColumn": "Body",
+                        "pathFeature": "body",
+                        "sizeFeature": "body_size",
+                    }
+                ],
+            }
+        }
+        config = sink_job_configuration.SinkJobConfiguration.from_response_json(
+            response
+        )
+        assert config.files_directory == "Resources/erp/docs"
+        assert config.to_dict()["fileColumns"] == response["fileColumns"]
+
+    def test_per_target(self):
+        target = sink_job_configuration.TableIngestionTarget(
+            feature_group_id=3, file_columns=["Body"], files_directory="Resources/a"
+        )
+        assert (
+            target.to_dict()["fileColumns"]["columns"][0]["sizeFeature"] == "body_size"
+        )
+        assert (
+            "fileColumns"
+            not in sink_job_configuration.TableIngestionTarget(
+                feature_group_id=3
+            ).to_dict()
+        )
+        again = sink_job_configuration.TableIngestionTarget.from_response_json(
+            target.to_dict()
+        )
+        assert again.to_dict()["fileColumns"] == target.to_dict()["fileColumns"]

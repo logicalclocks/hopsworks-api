@@ -23,7 +23,7 @@ from hopsworks_common.client.istio import external, hopsworks
 _client: hopsworks.Client | external.Client | None = None
 
 
-def init(host, port, project=None, api_key_value=None, scheme="http"):
+def init(host, port, project=None, api_key_value=None, scheme="http", url=None):
     global _client
 
     if _client:
@@ -31,7 +31,9 @@ def init(host, port, project=None, api_key_value=None, scheme="http"):
     if not _main._is_external():
         _client = hopsworks.Client(host, port)
     else:
-        _client = external.Client(host, port, project, api_key_value, scheme=scheme)
+        _client = external.Client(
+            host, port, project, api_key_value, scheme=scheme, url=url
+        )
 
 
 def _get_instance() -> hopsworks.Client | external.Client | None:

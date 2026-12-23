@@ -14,9 +14,13 @@
 #   limitations under the License.
 #
 
+import warnings
 
+import pytest
+from hopsworks_common.client import exceptions
 from hsfs import feature_group as feature_group_mod
 from hsfs import feature_store as feature_store_mod
+from hsfs import storage_connector
 
 
 class TestFeatureStore:
@@ -332,6 +336,60 @@ class TestFeatureStore:
         assert fg_res is existing
         assert [t._feature_group_id for t in shared_job.targets] == [55]
 
+    def test_the_factories_take_a_sink_configuration_with_a_shared_job(
+        self, backend_fixtures, mocker
+    ):
+        """The annotations admit what the guides pass.
+
+        The unit-test job runs with `HOPSWORKS_RUN_WITH_TYPECHECK`, under which a `SinkJobConfiguration` for `sink_job_conf`, or the shared job on the feature group, was refused.
+        """
+        from hopsworks_common.core.sink_job_configuration import SinkJobConfiguration
+        from hsfs import feature as feature_mod
+        from hsfs.core.data_source import DataSource
+        from hsfs.storage_connector import RedshiftConnector
+
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        mocker.patch(
+            "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
+        json = backend_fixtures["feature_store"]["get"]["response"]
+        fs = feature_store_mod.FeatureStore.from_response_json(json)
+        ds = DataSource(storage_connector=RedshiftConnector(9, "sc", fs.id))
+        shared_job = ds.new_ingestion_job("crm_ingestion", write_mode="MERGE")
+        existing = feature_group_mod.FeatureGroup(
+            name="accounts",
+            version=1,
+            featurestore_id=fs.id,
+            primary_key=[],
+            foreign_key=[],
+            partition_key=[],
+            features=[feature_mod.Feature("id", "int")],
+            sink_enabled=True,
+            data_source=ds,
+        )
+        existing._id = 55
+        mocker.patch.object(fs._feature_group_api, "_get", return_value=existing)
+        appends = SinkJobConfiguration(write_mode="APPEND")
+
+        fs.get_or_create_feature_group(
+            "accounts", version=1, sink_job=shared_job, sink_job_conf=appends
+        )
+        created = fs.create_feature_group(
+            "contacts",
+            version=1,
+            primary_key=["id"],
+            features=[feature_mod.Feature("id", "int")],
+            data_source=ds,
+            sink_enabled=True,
+            sink_job=shared_job,
+            sink_job_conf=appends,
+        )
+
+        assert [t.to_dict().get("writeMode") for t in shared_job.targets] == ["APPEND"]
+        assert created.sink_job is shared_job
+        assert created.sink_job_conf is appends
+
     def test_get_or_create_feature_view_forwards_tags_when_missing(
         self, backend_fixtures, mocker
     ):
@@ -517,3 +575,112 @@ class TestFeatureStore:
 
         # Assert
         assert fv_res is None
+
+
+class TestFeatureStoreDataSourceMandatoryTags:
+    @staticmethod
+    def _fs(mocker, backend_fixtures):
+        mocker.patch("hopsworks_common.client._get_instance")
+        return feature_store_mod.FeatureStore.from_response_json(
+            backend_fixtures["feature_store"]["get"]["response"]
+        )
+
+    @staticmethod
+    def _connector(backend_fixtures, missing):
+        return storage_connector.StorageConnector.from_response_json(
+            {
+                **backend_fixtures["storage_connector"]["get_s3"]["response"],
+                "missingMandatoryTags": missing,
+            }
+        )
+
+    def test_get_data_source_warns_on_missing_mandatory_tags(
+        self, mocker, backend_fixtures
+    ):
+        fs = self._fs(mocker, backend_fixtures)
+        get = mocker.patch.object(
+            fs._storage_connector_api,
+            "_get",
+            return_value=self._connector(backend_fixtures, [{"name": "owner"}]),
+        )
+
+        with pytest.warns(UserWarning, match=r"Missing mandatory tags: \['owner'\]"):
+            fs.get_data_source("test_s3")
+
+        get.assert_called_once_with(fs._id, "test_s3", with_mandatory_tags=True)
+
+    def test_get_storage_connector_warns_on_missing_mandatory_tags(
+        self, mocker, backend_fixtures
+    ):
+        fs = self._fs(mocker, backend_fixtures)
+        mocker.patch.object(
+            fs._storage_connector_api,
+            "_get",
+            return_value=self._connector(backend_fixtures, [{"name": "owner"}]),
+        )
+
+        with pytest.warns(UserWarning, match="Missing mandatory tags"):
+            fs.get_storage_connector("test_s3")
+
+    def test_get_data_source_is_silent_when_nothing_is_missing(
+        self, mocker, backend_fixtures
+    ):
+        fs = self._fs(mocker, backend_fixtures)
+        mocker.patch.object(
+            fs._storage_connector_api,
+            "_get",
+            return_value=self._connector(backend_fixtures, []),
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fs.get_data_source("test_s3")
+
+        assert not [w for w in caught if "Missing mandatory tags" in str(w.message)]
+
+    def test_get_data_source_not_found_does_not_warn(self, mocker, backend_fixtures):
+        fs = self._fs(mocker, backend_fixtures)
+        mocker.patch.object(fs._storage_connector_api, "_get", return_value=None)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            data_source = fs.get_data_source("missing")
+
+        assert data_source.storage_connector is None
+        assert len(caught) == 0
+
+    def test_create_data_source_passes_tags(self, mocker, backend_fixtures):
+        fs = self._fs(mocker, backend_fixtures)
+        connector = self._connector(backend_fixtures, [])
+        create = mocker.patch.object(
+            fs._storage_connector_api, "_create", return_value=connector
+        )
+        tags = [{"name": "owner", "value": "risk"}]
+
+        fs.create_data_source(connector, tags=tags)
+
+        create.assert_called_once_with(connector, tags)
+
+    def test_create_data_source_refuses_a_response_without_the_endpoint(
+        self, mocker, backend_fixtures
+    ):
+        fs = self._fs(mocker, backend_fixtures)
+        connector = storage_connector.S3Connector(
+            id=None,
+            name="ecs",
+            featurestore_id=None,
+            bucket="landing",
+            endpoint="https://s3.example.com:9021",
+        )
+        mocker.patch.object(
+            fs._storage_connector_api,
+            "_create",
+            return_value=storage_connector.S3Connector(
+                id=1, name="ecs", featurestore_id=fs.id, bucket="landing"
+            ),
+        )
+
+        with pytest.raises(
+            exceptions.FeatureStoreException, match="saved without its endpoint"
+        ):
+            fs.create_data_source(connector)

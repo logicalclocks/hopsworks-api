@@ -420,6 +420,7 @@ class Query:
         if online and self._left_feature_group.embedding_index:
             return engine._get_instance()._read_vector_db(
                 self._left_feature_group,
+                n=self._limit,
                 dataframe_type=dataframe_type,
                 filter=self._filter,
             )
@@ -454,14 +455,33 @@ class Query:
                     "Pandas types casting only supported for feature_group.read()/query.select_all()"
                 )
 
-        return engine._get_instance()._sql(
+        # Spark limits the DataFrame before it converts it to the requested type: converting first would
+        # collect every row on the driver.
+        limit_in_spark = self._limit is not None and engine._get_type().startswith(
+            "spark"
+        )
+        result = engine._get_instance()._sql(
             sql_query,
             self._feature_store_name,
             online_conn,
-            dataframe_type,
+            "default" if limit_in_spark else dataframe_type,
             read_options,
             schema,
         )
+        if limit_in_spark:
+            return engine._get_instance()._return_dataframe_type(
+                result.limit(self._limit), dataframe_type
+            )
+        return self._apply_limit(result)
+
+    def _apply_limit(self, result):
+        # The query service stops at the limit itself; the Python engine, when it falls back from the query
+        # service, runs the backend's SQL, which carries no limit.
+        if self._limit is None or result is None:
+            return result
+        if hasattr(result, "head"):
+            return result.head(self._limit)
+        return result[: self._limit]
 
     @public
     @contextlib.contextmanager
@@ -768,7 +788,8 @@ class Query:
         ```
 
         Warning:
-            This function only works for queries on feature groups with time_travel_format='HUDI'.
+            This function only works for queries on feature groups with time_travel_format
+            'HUDI', 'DELTA' or 'ICEBERG', and only with the Spark engine.
 
         Warning:
             Excluding commits via exclude_until is only possible within the range of the Hudi active timeline.
@@ -933,6 +954,11 @@ class Query:
             "limit": self._limit,
             "hiveEngine": self._python_engine,
         }
+        # Only a backend that sent the commit id reads it, so an older one never sees the field.
+        if getattr(self, "_left_feature_group_end_commit_id", None) is not None:
+            payload["leftFeatureGroupEndCommitId"] = (
+                self._left_feature_group_end_commit_id
+            )
         if self._lookback is not None:
             payload["lookback"] = self._lookback.to_dict()
         if self._inference_spine is not None:
@@ -976,6 +1002,9 @@ class Query:
             ],
             filter=json_decamelized.get("filter", None),
             limit=json_decamelized.get("limit", None),
+        )
+        q._left_feature_group_end_commit_id = json_decamelized.get(
+            "left_feature_group_end_commit_id", None
         )
         # Restore Lookback from the wire payload so cross-process consumers
         # that reconstruct a Query from JSON keep the lookback. Local-process
@@ -1115,6 +1144,8 @@ class Query:
         self, left_feature_group_end_time: str | int | date | datetime | None
     ) -> None:
         self._left_feature_group_end_time = left_feature_group_end_time
+        # a time set here names no commit, so the backend resolves it by time again
+        self._left_feature_group_end_commit_id = None
 
     @public
     @property

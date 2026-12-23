@@ -17,7 +17,7 @@
 import pytest
 import requests
 from hopsworks_common import command
-from hopsworks_common.client.exceptions import EnvironmentException
+from hopsworks_common.client.exceptions import EnvironmentException, RestAPIError
 from hopsworks_common.engine import environment_engine
 
 
@@ -53,6 +53,77 @@ def clock(*readings):
 
 
 class TestEnvironmentEngine:
+    @pytest.mark.parametrize("timeout", [0, 0.1, 0.5])
+    def test_does_not_start_http_work_after_sleep_exhausts_the_budget(
+        self, mocker, timeout
+    ):
+        engine = environment_engine.EnvironmentEngine()
+        now = [0]
+        mocker.patch.object(
+            environment_engine.time, "monotonic", side_effect=lambda: now[0]
+        )
+        mocker.patch.object(
+            environment_engine.time,
+            "sleep",
+            side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        )
+        poll = mocker.Mock(return_value=None)
+
+        with pytest.raises(EnvironmentException, match="Timed out"):
+            engine._await_command(poll, "test command", timeout)
+
+        poll.assert_not_called()
+        assert now[0] == timeout
+
+    @pytest.mark.parametrize("result", [None, Artifact("SUCCESS"), Artifact("ONGOING")])
+    def test_http_budget_is_clipped_and_late_results_do_not_hide_expiry(
+        self, mocker, result
+    ):
+        engine = environment_engine.EnvironmentEngine()
+        now = [0]
+        mocker.patch.object(
+            environment_engine.time, "monotonic", side_effect=lambda: now[0]
+        )
+        mocker.patch.object(
+            environment_engine.time,
+            "sleep",
+            side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        )
+
+        def poll(request_timeout):
+            assert request_timeout == 6.5
+            now[0] += request_timeout
+            return result
+
+        with pytest.raises(EnvironmentException, match="Timed out"):
+            engine._await_command(poll, "test command", 7)
+
+        assert now[0] == 7
+
+    def test_sleeps_a_tenth_of_the_time_waited_between_the_two_bounds(self, mocker):
+        """A short command is seen within half a second; a long one is polled every POLL_INTERVAL."""
+        engine = environment_engine.EnvironmentEngine()
+        now = [0.0]
+        sleeps = []
+        mocker.patch.object(
+            environment_engine.time, "monotonic", side_effect=lambda: now[0]
+        )
+
+        def sleep(seconds):
+            sleeps.append(round(seconds, 3))
+            now[0] += seconds
+
+        mocker.patch.object(environment_engine.time, "sleep", side_effect=sleep)
+        results = iter([Artifact("ONGOING")] * 40 + [Artifact("SUCCESS")])
+
+        engine._await_command(lambda request_timeout: next(results), "test command")
+
+        assert sleeps[:11] == [0.5] * 11  # until 5 s have passed
+        assert sleeps[11] == 0.55
+        assert sleeps == sorted(sleeps)
+        assert sleeps[-1] == 5
+        assert max(sleeps) == 5
+
     def test_returns_when_the_command_succeeds(self, mocker):
         engine = environment_engine.EnvironmentEngine()
         mocker.patch.object(environment_engine.time, "sleep")
@@ -208,7 +279,7 @@ class TestEnvironmentEngine:
         engine._await_environment_command("myenv")
 
         library_poll.assert_called_once_with(
-            "myenv", "matplotlib", engine.POLL_REQUEST_TIMEOUT
+            "myenv", "matplotlib", engine.POLL_REQUEST_TIMEOUT, None
         )
         environment_poll.assert_called_once_with("myenv", engine.POLL_REQUEST_TIMEOUT)
 
@@ -245,3 +316,49 @@ class TestEnvironmentEngine:
         engine._poll_commands_library("myenv", "matplotlib", 30)
 
         assert mock_client._send_request.call_args.kwargs["timeout"] == 30
+
+
+class TestPollCommandsLibrary:
+    def test_names_the_ecosystem_and_splits_a_scoped_name(self, mocker):
+        # Arrange
+        mock_client = mocker.MagicMock()
+        mock_client._project_id = 7
+        mock_client._send_request.return_value = {
+            "library": "@scope/tool",
+            "version": "1.0.0",
+            "channel": "npm",
+            "packageSource": "NPM",
+        }
+        mocker.patch("hopsworks_common.client._get_instance", return_value=mock_client)
+        engine = environment_engine.EnvironmentEngine()
+
+        # Act
+        engine._poll_commands_library("myenv", "@scope/tool", 60, package_source="NPM")
+
+        # Assert: the same name can exist on PyPI, so the poll says which row it means.
+        call = mock_client._send_request.call_args
+        assert call.args[1][-2:] == ["@scope", "tool"]
+        assert call.kwargs["query_params"] == {
+            "expand": "commands",
+            "packageSource": "NPM",
+        }
+
+    def test_only_a_missing_library_ends_the_wait(self, mocker):
+        # Arrange
+        mock_client = mocker.MagicMock()
+        mock_client._project_id = 7
+        mocker.patch("hopsworks_common.client._get_instance", return_value=mock_client)
+        engine = environment_engine.EnvironmentEngine()
+
+        def error(status, code):
+            response = mocker.MagicMock()
+            response.status_code = status
+            response.json.return_value = {"errorCode": code}
+            return RestAPIError("url", response)
+
+        # Act / Assert: gone is an answer, an ambiguous name is not.
+        mock_client._send_request.side_effect = error(404, 300003)
+        assert engine._poll_commands_library("myenv", "lib", 60) is None
+        mock_client._send_request.side_effect = error(400, 300028)
+        with pytest.raises(RestAPIError):
+            engine._poll_commands_library("myenv", "lib", 60)

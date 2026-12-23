@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import warnings
 import weakref
 from typing import TYPE_CHECKING
@@ -56,6 +57,8 @@ HOPSWORKS_HOSTNAME_VERIFICATION_DEFAULT = HOSTNAME_VERIFICATION_DEFAULT
 # Backwards compatibility alias
 CERT_FOLDER_DEFAULT = constants.CLIENT.CERT_FOLDER_DEFAULT
 PROJECT_ID = "HOPSWORKS_PROJECT_ID"
+# Re-entrant: loading reads the serving settings through the same entry point.
+_SERVING_DEFAULTS_LOCK = threading.RLock()
 PROJECT_NAME = "HOPSWORKS_PROJECT_NAME"
 
 
@@ -239,7 +242,7 @@ class Connection:
 
     @usage._method_logger
     @_connected
-    def _get_model_serving(self) -> ModelServing:
+    def _get_model_serving(self, project_namespace: str | None = None) -> ModelServing:
         """Get a reference to model serving to perform operations on. Model serving operates on top of a model registry, defaulting to the project's default model registry.
 
         Example:
@@ -255,7 +258,7 @@ class Connection:
             A model serving handle object to perform operations on.
         """
         self._load_serving_defaults()
-        return self._model_serving_api._get()
+        return self._model_serving_api._get(project_namespace)
 
     @usage._method_logger
     @_connected
@@ -275,6 +278,7 @@ class Connection:
         description: str | None = None,
         feature_store_topic: str | None = None,
         namespace: str | None = None,
+        department: str | None = None,
     ) -> Project:
         """Create a new project.
 
@@ -293,12 +297,14 @@ class Connection:
             feature_store_topic: Feature store topic name.
             namespace: Kubernetes namespace to use for the project. If ``None``
                 the backend derives one from the project name.
+            department: Name of the department to create the project in.
+                If ``None`` the project goes to the default department.
 
         Returns:
             A project handle object to perform operations on.
         """
         return self._project_api._create_project(
-            name, description, feature_store_topic, namespace
+            name, description, feature_store_topic, namespace, department
         )
 
     @usage._method_logger
@@ -496,6 +502,11 @@ class Connection:
         ``client._load_serving_defaults``) rather than during login, so a caller
         that never deploys a model pays neither the requests nor the import.
         """
+        # Another thread's first use waits for the load instead of finding no istio client.
+        with _SERVING_DEFAULTS_LOCK:
+            self._load_serving_defaults_locked()
+
+    def _load_serving_defaults_locked(self) -> None:
         if (
             self._serving_defaults_loaded
             or self._serving_defaults_loading

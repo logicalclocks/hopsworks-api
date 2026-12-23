@@ -13,11 +13,13 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
+import os
 import sys
 from unittest import mock
 
 import pytest
-from hopsworks_common.client.exceptions import FeatureStoreException
+import requests
+from hopsworks_common.client.exceptions import FeatureStoreException, RestAPIError
 from hopsworks_common.core.constants import HAS_PYICEBERG
 from hsfs import feature_group
 from hsfs.core import feature_group_engine, partition_transforms
@@ -72,6 +74,7 @@ def _make_alias(start_timestamp=None, end_timestamp=None, alias="fg_1"):
     fg_alias.alias = alias
     fg_alias.left_feature_group_start_timestamp = start_timestamp
     fg_alias.left_feature_group_end_timestamp = end_timestamp
+    fg_alias.left_feature_group_end_version = None
     return fg_alias
 
 
@@ -1680,13 +1683,25 @@ class TestPyIcebergEngine:
         mocker.patch("hopsworks_common.decorators.HAS_PYICEBERG", True)
         return _make_engine(mocker, fg=fg, spark_session=_NO_SPARK)
 
-    def test_get_pyiceberg_properties_gcs_sets_credentials_env(
-        self, mocker, monkeypatch
-    ):
+    def test_get_pyiceberg_location_external_empty_namenode_lb(self, mocker):
+        # Arrange
+        client = mocker.patch("hopsworks_common.client._get_instance")
+        client.return_value._is_external.return_value = True
+        iceberg_engine = _make_engine(mocker, spark_session=_NO_SPARK)
+        iceberg_engine._variable_api._get_loadbalancer_external_domain.return_value = ""
+
+        # Act & Assert
+        with pytest.raises(FeatureStoreException) as e:
+            iceberg_engine._get_pyiceberg_location()
+        assert "namenode load balancer" in str(e.value)
+        assert "contact your system administrator" in str(e.value.__cause__)
+
+    def test_get_pyiceberg_properties_gcs_sets_credentials_env(self, mocker):
         # Arrange
         from hsfs import storage_connector as sc
 
-        monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+        mocker.patch.dict(os.environ)
+        os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
         fg = _make_fg()
         connector = mocker.Mock()
         connector.type = sc.StorageConnector.GCS
@@ -1702,8 +1717,6 @@ class TestPyIcebergEngine:
         # Assert
         # GCS auth goes through the application-default chain; without this
         # env var the client stalls probing the GCP metadata server
-        import os
-
         assert props == {}
         assert os.environ["GOOGLE_APPLICATION_CREDENTIALS"] == "/tmp/key.json"
 
@@ -1731,6 +1744,219 @@ class TestPyIcebergEngine:
             "adls.client-secret": "secret",
             "adls.tenant-id": "tenant",
         }
+
+    @pytest.mark.parametrize(
+        ("endpoint", "path_style", "expected_endpoint_props"),
+        [
+            (None, None, {}),
+            (
+                "https://s3.example.com:9021",
+                True,
+                {
+                    "s3.endpoint": "https://s3.example.com:9021",
+                    "s3.force-virtual-addressing": "false",
+                    "py-io-impl": "hsfs.core.iceberg_file_io._WhenRequiredChecksumFileIO",
+                },
+            ),
+            (
+                "http://minio.example.com:9000",
+                None,
+                {
+                    "s3.endpoint": "http://minio.example.com:9000",
+                    "s3.force-virtual-addressing": "true",
+                    "py-io-impl": "hsfs.core.iceberg_file_io._WhenRequiredChecksumFileIO",
+                },
+            ),
+        ],
+    )
+    def test_get_pyiceberg_properties_s3(
+        self, mocker, endpoint, path_style, expected_endpoint_props
+    ):
+        from hsfs import storage_connector as sc
+
+        mocker.patch.dict(os.environ)
+        environment = dict(os.environ)
+        fg = _make_fg()
+        fg.storage_connector = sc.S3Connector(
+            id=1,
+            name="s3",
+            featurestore_id=1,
+            bucket="landing",
+            access_key="ak",
+            secret_key="sk",
+            region="us-east-1",
+            endpoint=endpoint,
+            path_style_access=path_style,
+        )
+        iceberg_engine = _make_engine(mocker, fg=fg, spark_session=_NO_SPARK)
+
+        props = iceberg_engine._get_pyiceberg_properties()
+
+        assert props == {
+            "s3.access-key-id": "ak",
+            "s3.secret-access-key": "sk",
+            "s3.region": "us-east-1",
+            **expected_endpoint_props,
+        }
+        assert dict(os.environ) == environment
+
+    @pytest.mark.skipif(not HAS_PYICEBERG, reason="pyiceberg not installed")
+    def test_endpoint_file_io_is_what_pyiceberg_loads(self):
+        from hsfs.core import iceberg_file_io
+        from hsfs.core.iceberg_engine import _WHEN_REQUIRED_CHECKSUM_FILE_IO
+        from pyiceberg.io import load_file_io
+
+        io = load_file_io(
+            {"py-io-impl": _WHEN_REQUIRED_CHECKSUM_FILE_IO}, "s3://landing/fg"
+        )
+
+        assert type(io) is iceberg_file_io._WhenRequiredChecksumFileIO
+
+    @pytest.mark.skipif(not HAS_PYICEBERG, reason="pyiceberg not installed")
+    def test_endpoint_file_io_sets_checksum_variables_only_while_building_s3_fs(
+        self, mocker
+    ):
+        from hsfs.core import iceberg_file_io
+
+        mocker.patch.dict(
+            os.environ, {"AWS_REQUEST_CHECKSUM_CALCULATION": "when_supported"}
+        )
+        os.environ.pop("AWS_RESPONSE_CHECKSUM_VALIDATION", None)
+        seen = {}
+
+        def build(self, netloc):
+            seen["request"] = os.environ.get("AWS_REQUEST_CHECKSUM_CALCULATION")
+            seen["response"] = os.environ.get("AWS_RESPONSE_CHECKSUM_VALIDATION")
+            raise OSError("unreachable store")
+
+        mocker.patch(
+            "pyiceberg.io.pyarrow.PyArrowFileIO._initialize_s3_fs",
+            autospec=True,
+            side_effect=build,
+        )
+
+        with pytest.raises(OSError, match="unreachable store"):
+            iceberg_file_io._WhenRequiredChecksumFileIO()._initialize_s3_fs("landing")
+
+        assert seen == {"request": "when_supported", "response": "when_required"}
+        assert os.environ["AWS_REQUEST_CHECKSUM_CALCULATION"] == "when_supported"
+        assert "AWS_RESPONSE_CHECKSUM_VALIDATION" not in os.environ
+
+    @pytest.mark.skipif(not HAS_PYICEBERG, reason="pyiceberg not installed")
+    def test_endpoint_file_io_keeps_a_value_set_while_it_builds(self, mocker):
+        from hsfs.core import iceberg_file_io
+
+        mocker.patch.dict(os.environ)
+        os.environ.pop("AWS_REQUEST_CHECKSUM_CALCULATION", None)
+        os.environ.pop("AWS_RESPONSE_CHECKSUM_VALIDATION", None)
+
+        def build(self, netloc):
+            # Another thread, or the caller, sets its own value meanwhile.
+            os.environ["AWS_RESPONSE_CHECKSUM_VALIDATION"] = "when_supported"
+            return "fs"
+
+        mocker.patch(
+            "pyiceberg.io.pyarrow.PyArrowFileIO._initialize_s3_fs",
+            autospec=True,
+            side_effect=build,
+        )
+
+        fs = iceberg_file_io._WhenRequiredChecksumFileIO()._initialize_s3_fs("landing")
+
+        assert fs == "fs"
+        assert "AWS_REQUEST_CHECKSUM_CALCULATION" not in os.environ
+        assert os.environ["AWS_RESPONSE_CHECKSUM_VALIDATION"] == "when_supported"
+
+    @pytest.mark.skipif(not HAS_PYICEBERG, reason="pyiceberg not installed")
+    def test_endpoint_file_io_builds_a_nested_filesystem(self, mocker):
+        from hsfs.core import iceberg_file_io
+
+        mocker.patch.dict(os.environ)
+        os.environ.pop("AWS_REQUEST_CHECKSUM_CALCULATION", None)
+        os.environ.pop("AWS_RESPONSE_CHECKSUM_VALIDATION", None)
+        io = iceberg_file_io._WhenRequiredChecksumFileIO()
+        calls = []
+
+        def build(self, netloc):
+            calls.append(os.environ.get("AWS_REQUEST_CHECKSUM_CALCULATION"))
+            if len(calls) == 1:
+                io._initialize_s3_fs("other")
+            return "fs"
+
+        mocker.patch(
+            "pyiceberg.io.pyarrow.PyArrowFileIO._initialize_s3_fs",
+            autospec=True,
+            side_effect=build,
+        )
+
+        io._initialize_s3_fs("landing")
+
+        assert calls == ["when_required", "when_required"]
+        assert "AWS_REQUEST_CHECKSUM_CALCULATION" not in os.environ
+
+    @pytest.mark.skipif(not HAS_PYICEBERG, reason="pyiceberg not installed")
+    @pytest.mark.parametrize(
+        ("endpoint", "write_options", "expected"),
+        [
+            (
+                "https://s3.example.com:9021",
+                {"iceberg.catalog": "prod", "iceberg.catalog.uri": "http://rest:8181"},
+                {
+                    "py-io-impl": "hsfs.core.iceberg_file_io._WhenRequiredChecksumFileIO",
+                    "uri": "http://rest:8181",
+                },
+            ),
+            (
+                "https://s3.example.com:9021",
+                {"iceberg.catalog": "prod", "iceberg.catalog.py-io-impl": "my.FileIO"},
+                {"py-io-impl": "my.FileIO"},
+            ),
+            (
+                None,
+                {"iceberg.catalog": "prod", "iceberg.catalog.uri": "http://rest:8181"},
+                {"uri": "http://rest:8181"},
+            ),
+        ],
+    )
+    def test_write_pyiceberg_dataset_catalog_endpoint_file_io(
+        self, mocker, endpoint, write_options, expected
+    ):
+        import pyarrow as pa
+        from hsfs import storage_connector as sc
+
+        fg = _make_fg(primary_key=["pk"])
+        fg.storage_connector = sc.S3Connector(
+            id=1,
+            name="s3",
+            featurestore_id=1,
+            bucket="landing",
+            access_key="ak",
+            secret_key="sk",
+            region="us-east-1",
+            endpoint=endpoint,
+            path_style_access=True,
+        )
+        iceberg_engine = _make_engine(mocker, fg=fg, spark_session=_NO_SPARK)
+        catalog = mocker.MagicMock()
+        catalog.table_exists.return_value = True
+        table = catalog.load_table.return_value
+        table.schema.return_value.as_arrow.return_value = pa.schema([])
+        table.upsert.return_value = mocker.Mock(rows_inserted=1, rows_updated=0)
+        load_catalog_mock = mocker.patch(
+            "pyiceberg.catalog.load_catalog", return_value=catalog
+        )
+        arrow_table = pa.table({"pk": pa.array([1], type=pa.int64())})
+        mocker.patch.object(
+            iceberg_engine, "_prepare_arrow_table", return_value=arrow_table
+        )
+        mocker.patch.object(iceberg_engine, "_pyiceberg_snapshots", return_value=[])
+        mocker.patch.object(iceberg_engine, "_build_fg_commit")
+
+        iceberg_engine._write_pyiceberg_dataset(
+            mocker.Mock(), write_options=write_options, operation="upsert"
+        )
+
+        load_catalog_mock.assert_called_once_with("prod", **expected)
 
     def test_pyiceberg_write_supported(self, mocker):
         # Arrange
@@ -2118,3 +2344,81 @@ class TestPyIcebergEngine:
         assert version == 3
         rows = table.scan().to_arrow().sort_by("id").to_pydict()
         assert rows["id"] == [2, 3]
+
+
+class TestIcebergMetastoreSync:
+    @staticmethod
+    def _rest_error(status_code):
+        response = mock.MagicMock()
+        response.status_code = status_code
+        response.json.return_value = {}
+        return RestAPIError("url", response)
+
+    def test_sync_calls_the_backend(self, mocker):
+        iceberg_engine = _make_engine(mocker)
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=None)
+
+        iceberg_engine._sync_metastore()
+
+        iceberg_engine._feature_group_api._sync_metastore.assert_called_once_with(
+            iceberg_engine._feature_group
+        )
+
+    def test_sync_skips_glue(self, mocker):
+        iceberg_engine = _make_engine(mocker)
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=mocker.Mock())
+
+        iceberg_engine._sync_metastore()
+
+        iceberg_engine._feature_group_api._sync_metastore.assert_not_called()
+
+    @pytest.mark.parametrize("status_code", [400, 404, 500])
+    def test_sync_failure_does_not_raise(self, mocker, status_code):
+        iceberg_engine = _make_engine(mocker)
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=None)
+        iceberg_engine._feature_group_api._sync_metastore.side_effect = (
+            self._rest_error(status_code)
+        )
+
+        iceberg_engine._sync_metastore()
+
+    def test_sync_connection_failure_does_not_raise(self, mocker):
+        iceberg_engine = _make_engine(mocker)
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=None)
+        iceberg_engine._feature_group_api._sync_metastore.side_effect = (
+            requests.exceptions.ConnectionError("reset")
+        )
+
+        iceberg_engine._sync_metastore()
+
+    def test_optimize_syncs(self, mocker):
+        iceberg_engine = _make_engine(mocker, spark_context=mocker.MagicMock())
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=None)
+        sync = mocker.patch.object(iceberg_engine, "_sync_metastore")
+
+        iceberg_engine._optimize()
+
+        sync.assert_called_once_with()
+
+    def test_update_partition_spec_syncs_only_after_a_commit(self, mocker):
+        iceberg_engine = _make_engine(mocker, spark_context=mocker.MagicMock())
+        mocker.patch.object(iceberg_engine, "_glue_catalog", return_value=None)
+        mocker.patch.object(IcebergEngine, "_spec_expressions", return_value=[])
+        sync = mocker.patch.object(iceberg_engine, "_sync_metastore")
+
+        iceberg_engine._update_partition_spec([], [])
+        sync.assert_not_called()
+
+        iceberg_engine._update_partition_spec(
+            partition_transforms._parse(["hour(ts)"]), []
+        )
+        sync.assert_called_once_with()
+
+    def test_save_empty_table_syncs(self, mocker):
+        iceberg_engine = _make_engine(mocker)
+        mocker.patch.object(iceberg_engine, "_save_empty_iceberg_table_pyspark")
+        sync = mocker.patch.object(iceberg_engine, "_sync_metastore")
+
+        iceberg_engine._save_empty_table()
+
+        sync.assert_called_once_with()

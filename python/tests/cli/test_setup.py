@@ -6,7 +6,9 @@ so the test can exercise branching without pulling in ``hopsworks``.
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 from unittest import mock
 
 import pytest
@@ -64,6 +66,17 @@ def test_prefer_host_scheme():
     )
     assert f("http://other/x", "https://c.example") == "http://other/x"
     assert f("https://c.example/x", "https://c.example") == "https://c.example/x"
+    # The ingress names the server without the port the user gave.
+    assert f("http://c.example/x", "https://c.example:443") == "https://c.example:443/x"
+    assert f("http://c.example/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert f("http://c.example:28181/x", "https://c.example:28181") == (
+        "https://c.example:28181/x"
+    )
+    assert (
+        f("http://c.example:8080/x", "https://c.example") == "http://c.example:8080/x"
+    )
 
 
 def test_resolve_host_prefers_explicit_flag():
@@ -155,6 +168,41 @@ def test_setup_short_circuits_when_cached_key_works(tmp_home, monkeypatch):
     assert result.exit_code == 0, result.output
     mock_verify.assert_called_once()
     assert "Connected" in result.output or "Connected" in (result.stderr or "")
+
+
+@pytest.mark.parametrize(
+    ("variable", "args", "expected"),
+    [
+        (None, ["setup"], False),
+        ("true", ["setup"], True),
+        (None, ["setup", "--verify"], True),
+        ("true", ["setup", "--no-verify"], False),
+    ],
+)
+def test_setup_checks_a_key_with_the_tls_setting_given(
+    tmp_home, monkeypatch, variable, args, expected
+):
+    config.save(
+        config.HopsConfig(
+            host="https://c.app.hopsworks.ai", api_key="K", project="demo"
+        )
+    )
+    monkeypatch.delenv("HOPSWORKS_HOSTNAME_VERIFICATION", raising=False)
+    if variable:
+        monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", variable)
+    with (
+        mock.patch.object(setup_mod.requests, "post", side_effect=_flow_post()),
+        mock.patch.object(setup_mod, "_open_browser", return_value=True),
+        mock.patch.object(setup_mod.auth, "verify") as verify,
+    ):
+        verify.return_value = mock.Mock()
+        verify.return_value.name = "demo"
+        cached = CliRunner().invoke(cli, args)
+        fresh = CliRunner().invoke(cli, [*args, "--force"])
+    assert cached.exit_code == 0, cached.output
+    assert fresh.exit_code == 0, fresh.output
+    checks = [call.kwargs["hostname_verification"] for call in verify.call_args_list]
+    assert checks == [expected, expected]
 
 
 def test_setup_runs_token_flow_when_forced(tmp_home):
@@ -384,6 +432,43 @@ def test_setup_internal_mode_does_not_write_config(tmp_home, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert not (tmp_home / ".hops.toml").exists()
+
+
+@pytest.mark.parametrize(
+    ("env", "args", "verified"),
+    [
+        ("true", [], "True"),
+        ("false", ["--verify"], "True"),
+        ("true", ["--no-verify"], "False"),
+    ],
+    ids=["environment", "root-flag", "no-verify"],
+)
+def test_setup_in_a_pod_verifies_as_the_resolved_setting(
+    tmp_home, monkeypatch, env, args, verified
+):
+    """In a pod the SDK lets HOPSWORKS_HOSTNAME_VERIFICATION override its argument, so the CLI sets it to the resolved setting while the SDK reads it."""
+    secrets = tmp_home / "secrets"
+    secrets.mkdir()
+    (secrets / "token.jwt").write_text("jwt-here")
+    monkeypatch.setenv("REST_ENDPOINT", "https://cluster.internal")
+    monkeypatch.setenv("SECRETS_DIR", str(secrets))
+    monkeypatch.setenv("PROJECT_NAME", "inside_project")
+    monkeypatch.setenv("HOPSWORKS_HOSTNAME_VERIFICATION", env)
+    seen = []
+
+    def login(**kwargs):
+        seen.append(os.environ["HOPSWORKS_HOSTNAME_VERIFICATION"])
+        project = mock.Mock()
+        project.name = "inside_project"
+        return project
+
+    fake_hopsworks = mock.MagicMock()
+    fake_hopsworks.login.side_effect = login
+    monkeypatch.setitem(sys.modules, "hopsworks", fake_hopsworks)
+    result = CliRunner().invoke(cli, [*args, "setup", "--no-scaffold"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [verified]
 
 
 def test_setup_signs_in_again_when_the_cached_key_is_dead(tmp_home):

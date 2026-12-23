@@ -15,6 +15,8 @@
 #
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import logging
 import os
@@ -30,7 +32,7 @@ from typing import (
 import humps
 import pandas as pd
 from hopsworks_apigen import public
-from hopsworks_common import client
+from hopsworks_common import client, tracing
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core import alerts_api
 from hopsworks_common.core.constants import HAS_NUMPY, HAS_POLARS
@@ -128,6 +130,39 @@ DeprecatedSpineTypes = (
 
 
 _logger = logging.getLogger(__name__)
+
+
+def _timed_stage(kind: str):
+    """Time a feature view method as stage `kind` of the current request, named by this feature view, while tracing is on.
+
+    Only a call inside a request is timed: the default predictor's log worker calls `log` after the response, on its own thread.
+    Inside the default predictor's stage of the same kind the method is not timed again.
+    """
+
+    def decorate(method):
+        # The class-level @typechecked finds no annotations on the wrapper, so the method is checked here.
+        method = typechecked(method)
+        if inspect.iscoroutinefunction(method):
+
+            @functools.wraps(method)
+            async def timed_async(self, *args, **kwargs):
+                if not tracing._enabled or tracing._request_stages_ns.get() is None:
+                    return await method(self, *args, **kwargs)
+                with tracing._stage(kind, f"{self.name}:{self.version}"):
+                    return await method(self, *args, **kwargs)
+
+            return timed_async
+
+        @functools.wraps(method)
+        def timed(self, *args, **kwargs):
+            if not tracing._enabled or tracing._request_stages_ns.get() is None:
+                return method(self, *args, **kwargs)
+            with tracing._stage(kind, f"{self.name}:{self.version}"):
+                return method(self, *args, **kwargs)
+
+        return timed
+
+    return decorate
 
 
 @public
@@ -520,6 +555,9 @@ class FeatureView:
     ) -> None:
         """Initialise feature view to retrieve feature vector from online and offline feature store.
 
+        Calling this again replaces the clients and closes the previous SQL client.
+        Do not call it while other threads are reading feature vectors from this feature view, because their in-flight reads fail.
+
         Example:
             ```python
             # get feature store instance
@@ -855,6 +893,7 @@ class FeatureView:
             )
 
     @public
+    @_timed_stage("feature_lookup")
     def get_feature_vector(
         self,
         serving_keys: dict[str, Any] | None = None,
@@ -867,7 +906,7 @@ class FeatureView:
         transform: bool | None = True,
         on_demand_features: bool | None = True,
         request_parameters: dict[str, Any] | None = None,
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         logging_data: bool = False,
         n_processes: int | None = None,
         timeout: float | None = None,
@@ -889,6 +928,10 @@ class FeatureView:
         Warning: Missing primary key entries
             If the provided `serving_keys` can't be found in one or more of the feature groups used by this feature view the call to this method will raise an exception.
             Alternatively, setting `allow_missing` to `True` returns a feature vector with missing values.
+
+        Note: Supplied serving keys
+            A serving key passed in the entry is returned in its slot of the feature vector when it is a feature of the vector, also when `allow_missing` is `True` and no row matches it.
+            A key with a `None` value is treated as not provided.
 
         Example:
             ```python
@@ -1045,6 +1088,7 @@ class FeatureView:
         )
 
     @public
+    @_timed_stage("feature_lookup")
     async def get_feature_vector_async(self, **kwargs: Any) -> Any:
         """Awaitable [`get_feature_vector`][hsfs.feature_view.FeatureView.get_feature_vector].
 
@@ -1086,6 +1130,7 @@ class FeatureView:
         )
 
     @public
+    @_timed_stage("feature_lookup")
     async def get_feature_vectors_async(self, **kwargs: Any) -> Any:
         """Awaitable [`get_feature_vectors`][hsfs.feature_view.FeatureView.get_feature_vectors].
 
@@ -1121,6 +1166,7 @@ class FeatureView:
         )
 
     @public
+    @_timed_stage("feature_lookup")
     def get_feature_vectors(
         self,
         serving_keys: list[dict[str, Any]] | None = None,
@@ -1133,7 +1179,7 @@ class FeatureView:
         transform: bool | None = True,
         on_demand_features: bool | None = True,
         request_parameters: list[dict[str, Any]] | None = None,
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         logging_data: bool = False,
         n_processes: int | None = None,
         timeout: float | None = None,
@@ -1156,6 +1202,10 @@ class FeatureView:
             If any of the rows in `serving_keys` can't be found in any of the feature groups, no feature vector for that primary key value will be returned.
             If it can be found in at least one but not all feature groups used by this feature view the call to this method will raise an exception.
             Alternatively, setting `allow_missing` to `True` returns feature vectors with missing values.
+
+        Note: Supplied serving keys
+            A serving key passed in the entry is returned in its slot of the feature vector when it is a feature of the vector, also when `allow_missing` is `True` and no row matches it.
+            A key with a `None` value is treated as not provided.
 
         Example:
             ```python
@@ -1425,7 +1475,7 @@ class FeatureView:
             serving_keys, entry, "get_inference_helpers"
         )
 
-        if self._vector_server is None:
+        if not self._vector_server._serving_initialized:
             self.init_serving(external=external, init_rest_client=force_rest_client)
         return self._vector_server._get_inference_helpers(
             serving_keys, return_type, force_rest_client, force_sql_client
@@ -1493,6 +1543,13 @@ class FeatureView:
         filter: Filter | Logic | None = None,
         external: bool | None = None,
         return_type: Literal["list", "polars", "pandas"] = "list",
+        *,
+        ef_search: int | None = None,
+        max_distance: float | None = None,
+        min_score: float | None = None,
+        rescore: bool | None = None,
+        oversample_factor: float | None = None,
+        exact: bool = False,
     ) -> list[list[Any]]:
         """Finds the nearest neighbors for a given embedding in the vector database.
 
@@ -1504,7 +1561,9 @@ class FeatureView:
             To avoid this, set `return_type` to `"list"` or `"pandas"`.
 
         Parameters:
-            embedding: The target embedding for which neighbors are to be found.
+            embedding:
+                The target embedding for which neighbors are to be found.
+                For a `byte` embedding feature, integers from -128 to 127; for a `binary` one, its bits packed 8 to each such integer.
             feature:
                 The feature used to compute similarity score.
                 Required only if there are multiple embeddings.
@@ -1515,6 +1574,30 @@ class FeatureView:
                 If set to `False`, the online feature store storage connector is used which relies on the private IP.
                 Defaults to `True` if connection to Hopsworks is established from external environment (e.g AWS Sagemaker or Google Colab), otherwise to `False`.
             return_type: The format in which to return the neighbors.
+            ef_search:
+                How many candidates the approximate search keeps while walking the HNSW graph; higher finds more of the true nearest neighbors and is slower.
+                It replaces, for this search, the `ef_search` the embedding feature was created with, or OpenSearch's default of 100.
+            max_distance:
+                Return the neighbors within this distance instead of the `k` nearest, still at most `k` of them.
+                With `exact=True` they are every row within it; the approximate search can miss rows its graph walk does not reach, and OpenSearch runs it only on vectors compressed at most `2x` (not `on_disk`).
+                The distance is OpenSearch's: the squared L2 distance for `L2`, one minus the cosine similarity for `COSINE`, the negated dot product for `DOT_PRODUCT`, and the number of differing bits for `HAMMING`.
+                For `L2` and `HAMMING` it is the score this method returns.
+                OpenSearch takes no bound on a binary embedding feature unless `exact` is set.
+            min_score:
+                Return the neighbors whose OpenSearch k-NN score is at least this value instead of the `k` nearest, still at most `k` of them, with the same limits as `max_distance`.
+                Pass either `max_distance` or `min_score`.
+            rescore:
+                Whether to rescore the candidates of a compressed embedding feature with its full-precision vectors.
+                OpenSearch rescores `on_disk` features by default; `False` skips it for speed.
+                It applies to the `k` nearest and cannot be combined with `max_distance` or `min_score`.
+            oversample_factor:
+                Rescore this many times `k` candidates of a compressed embedding feature, to find more of the true nearest neighbors.
+                It cannot be combined with `max_distance` or `min_score`.
+            exact:
+                Score every row that passes `filter` instead of searching the HNSW graph.
+                It returns the true nearest neighbors, which makes it the reference for the recall of the approximate search, and it is faster when `filter` leaves few rows.
+                It cannot be combined with `ef_search`, `rescore` or `oversample_factor`.
+                It needs every shard of the index, and raises when one is unavailable rather than answering from the rest.
 
         Returns:
             The nearest neighbor feature vectors.
@@ -1553,6 +1636,12 @@ class FeatureView:
             feature=(feature if feature else None),
             k=k,
             filter=filter,
+            ef_search=ef_search,
+            max_distance=max_distance,
+            min_score=min_score,
+            rescore=rescore,
+            oversample_factor=oversample_factor,
+            exact=exact,
         )
         if len(results) == 0:
             return []
@@ -1599,7 +1688,7 @@ class FeatureView:
             "default", "spark", "pandas", "polars", "numpy", "python"
         ] = "default",
         transformed: bool | None = True,
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         logging_data: bool = False,
         extra_filter: filter.Filter | filter.Logic | None = None,
         lookback: FeatureGroupLookback | Lookback | dict[str, Any] | None = None,
@@ -2116,7 +2205,7 @@ class FeatureView:
         statistics_config: StatisticsConfig | bool | dict | None = None,
         write_options: dict[Any, Any] | None = None,
         spine: DeprecatedSpineTypes | None = None,
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         data_source: ds.DataSource | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         lookback: FeatureGroupLookback | Lookback | dict[str, Any] | None = None,
@@ -2385,7 +2474,7 @@ class FeatureView:
         statistics_config: StatisticsConfig | bool | dict | None = None,
         write_options: dict[Any, Any] | None = None,
         spine: DeprecatedSpineTypes | None = None,
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         data_source: ds.DataSource | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         lookback: FeatureGroupLookback | Lookback | dict[str, Any] | None = None,
@@ -2713,7 +2802,7 @@ class FeatureView:
         statistics_config: StatisticsConfig | bool | dict | None = None,
         write_options: dict[Any, Any] | None = None,
         spine: DeprecatedSpineTypes | None = None,
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         data_source: ds.DataSource | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         lookback: FeatureGroupLookback | Lookback | dict[str, Any] | None = None,
@@ -3022,9 +3111,13 @@ class FeatureView:
         write_options: dict[Any, Any] | None = None,
         spine: DeprecatedSpineTypes | None = None,
         spine_df: SpineDataFrameTypes | None = None,
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
     ) -> job.Job:
         """Recreate a training dataset.
+
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
 
         Example:
             ```python
@@ -3128,7 +3221,7 @@ class FeatureView:
         event_time: bool = False,
         training_helper_columns: bool = False,
         dataframe_type: str | None = "default",
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         lookback: FeatureGroupLookback | Lookback | dict[str, Any] | None = None,
         n_processes: int | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
@@ -3323,11 +3416,12 @@ class FeatureView:
         event_time: bool = False,
         training_helper_columns: bool = False,
         dataframe_type: str | None = "default",
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         lookback: FeatureGroupLookback | Lookback | dict[str, Any] | None = None,
         n_processes: int | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         spine_df: SpineDataFrameTypes | None = None,
+        seed: int | None = None,
         **kwargs,
     ) -> tuple[
         TrainingDatasetDataFrameTypes,
@@ -3467,6 +3561,9 @@ class FeatureView:
                 recreating that version later requires the same `spine_df` again.
                 Cannot be combined with `spine`.
                 Accepts a pandas or polars DataFrame, a list of dicts, or, under the Spark engine, a Spark DataFrame.
+            seed:
+                Seed for the random split.
+                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
 
         Returns:
             (X_train, X_test, y_train, y_test):
@@ -3483,6 +3580,7 @@ class FeatureView:
             name=self.name,
             version=None,
             splits={},
+            seed=seed,
             test_size=test_size,
             train_start=train_start,
             train_end=train_end,
@@ -3555,11 +3653,12 @@ class FeatureView:
         event_time: bool = False,
         training_helper_columns: bool = False,
         dataframe_type: str | None = "default",
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         lookback: FeatureGroupLookback | Lookback | dict[str, Any] | None = None,
         n_processes: int | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         spine_df: SpineDataFrameTypes | None = None,
+        seed: int | None = None,
         **kwargs,
     ) -> tuple[
         TrainingDatasetDataFrameTypes,
@@ -3714,6 +3813,9 @@ class FeatureView:
                 recreating that version later requires the same `spine_df` again.
                 Cannot be combined with `spine`.
                 Accepts a pandas or polars DataFrame, a list of dicts, or, under the Spark engine, a Spark DataFrame.
+            seed:
+                Seed for the random split.
+                Without one, the backend generates a seed and stores it with the training dataset, so every read of this version splits the same rows the same way.
 
         Returns:
             (X_train, X_val, X_test, y_train, y_val, y_test):
@@ -3735,6 +3837,7 @@ class FeatureView:
             name=self.name,
             version=None,
             splits={},
+            seed=seed,
             validation_size=validation_size,
             test_size=test_size,
             time_split_size=3,
@@ -3811,7 +3914,7 @@ class FeatureView:
         event_time: bool = False,
         training_helper_columns: bool = False,
         dataframe_type: str | None = "default",
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         n_processes: int | None = None,
         spine_df: SpineDataFrameTypes | None = None,
         **kwargs,
@@ -3820,6 +3923,10 @@ class FeatureView:
         TrainingDatasetDataFrameTypes | None,
     ]:
         """Get training data created by `feature_view.create_training_data` or `feature_view.training_data`.
+
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
 
         Example:
             ```python
@@ -3894,6 +4001,30 @@ class FeatureView:
         util._check_missing_mandatory_tags(td.missing_mandatory_tags)
         return df
 
+    def _get_training_data_split(
+        self,
+        training_dataset_version: int,
+        split: str,
+        dataframe_type: str | None = "default",
+    ) -> tuple[
+        TrainingDatasetDataFrameTypes,
+        TrainingDatasetDataFrameTypes | None,
+    ]:
+        """Get the features and labels of one named split of a split training dataset version.
+
+        A materialized version reads only that split.
+        An in-memory version computes its usual splits and transformations before selecting the result.
+        """
+        td, df = self._feature_view_engine._get_training_data(
+            self,
+            training_dataset_version=training_dataset_version,
+            dataframe_type=dataframe_type,
+            selected_split=split,
+        )
+        self.update_last_accessed_training_dataset(td.version)
+        util._check_missing_mandatory_tags(td.missing_mandatory_tags)
+        return df
+
     @public
     @usage._method_logger
     def get_train_test_split(
@@ -3904,7 +4035,7 @@ class FeatureView:
         event_time: bool = False,
         training_helper_columns: bool = False,
         dataframe_type: str | None = "default",
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         n_processes: int | None = None,
         spine_df: SpineDataFrameTypes | None = None,
         **kwargs,
@@ -3915,6 +4046,10 @@ class FeatureView:
         TrainingDatasetDataFrameTypes | None,
     ]:
         """Get training data created by `feature_view.create_train_test_split` or `feature_view.train_test_split`.
+
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
 
         Example:
             ```python
@@ -3994,7 +4129,7 @@ class FeatureView:
         event_time: bool = False,
         training_helper_columns: bool = False,
         dataframe_type: str = "default",
-        transformation_context: dict[str, Any] = None,
+        transformation_context: dict[str, Any] | None = None,
         n_processes: int | None = None,
         spine_df: SpineDataFrameTypes | None = None,
         **kwargs,
@@ -4007,6 +4142,10 @@ class FeatureView:
         TrainingDatasetDataFrameTypes | None,
     ]:
         """Get training data created by `feature_view.create_train_validation_test_split` or `feature_view.train_validation_test_split`.
+
+        A training dataset version reads each feature group at the snapshot recorded when the version was created, so this returns the rows and splits of its first read even after later inserts, updates and deletes.
+        If vacuum, log cleanup or snapshot expiry has since removed a recorded snapshot, it raises an error naming it; create a new version to read the current data.
+        A version that cannot be re-created exactly says why in `training_dataset.not_reproducible_reasons`.
 
         Example:
             ```python
@@ -4450,6 +4589,8 @@ class FeatureView:
     def purge_training_data(self, training_dataset_version: int) -> None:
         """Delete a training dataset (data only).
 
+        The recorded feature group snapshots stay, so `recreate_training_dataset` writes the same rows again, as long as table maintenance has not removed those snapshots.
+
         Example:
             ```python
             # get feature store instance
@@ -4780,6 +4921,7 @@ class FeatureView:
         start_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         end_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         cron_expression: str | None = "0 0 12 ? * * *",
+        event_time: str | bool | None = None,
     ) -> fmc.FeatureMonitoringConfig:
         """Create a job to compute statistics on snapshot of feature data on a schedule.
 
@@ -4809,12 +4951,16 @@ class FeatureView:
             description: Description of the feature monitoring configuration.
             start_date_time: Start date and time from which to start computing statistics.
             end_date_time: End date and time at which to stop computing statistics.
-            cron_expression: Cron expression to use to schedule the job. The cron expression
-                must be in UTC and follow the Quartz specification. Default is '0 0 12 ? * * *',
-                every day at 12pm UTC.
+            cron_expression: Cron expression to use to schedule the job.
+                The cron expression must be in UTC and follow the Quartz specification.
+                The default value means "every day at 12pm UTC".
+            event_time: The feature the detection window is sliced by.
+                When `None`, uses the left feature group's own event-time feature if one is defined, otherwise commit time.
+                Pass a feature name to slice by a different feature instead; it must exist on this feature view, and may come from a joined feature group, with an offline type of TIMESTAMP, DATE or BIGINT.
+                Pass `False` to force commit-time windows even when the left feature group declares an event-time feature.
 
         Raises:
-            hopsworks.client.exceptions.FeatureStoreException: If the feature view is not registered in Hopsworks
+            hopsworks.client.exceptions.FeatureStoreException: If the feature view is not registered in Hopsworks, or if event_time names a feature that does not exist or has an unsupported type.
 
         Returns:
             Configuration with minimal information about the feature monitoring.
@@ -4834,6 +4980,14 @@ class FeatureView:
         elif not isinstance(feature_names, list):
             feature_names = [feature_names]
 
+        resolved_event_time = (
+            self._feature_monitoring_config_engine._resolve_event_time(
+                event_time=event_time,
+                default_event_time=self._root_feature_group_event_time_column_name,
+                valid_features=self._event_time_valid_features(valid_features),
+            )
+        )
+
         return self._feature_monitoring_config_engine._build_default_scheduled_statistics_config(
             name=name,
             feature_names=feature_names,
@@ -4843,6 +4997,7 @@ class FeatureView:
             cron_expression=cron_expression,
             end_date_time=end_date_time,
             valid_features=valid_features,
+            event_time=resolved_event_time,
         )
 
     @public
@@ -4853,6 +5008,7 @@ class FeatureView:
         start_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         end_date_time: int | str | datetime | date | pd.Timestamp | None = None,
         cron_expression: str | None = "0 0 12 ? * * *",
+        event_time: str | bool | None = None,
     ) -> fmc.FeatureMonitoringConfig:
         """Enable feature monitoring to compare statistics on snapshots of feature data over time.
 
@@ -4892,9 +5048,13 @@ class FeatureView:
             cron_expression: Cron expression to use to schedule the job.
                 The cron expression must be in UTC and follow the Quartz specification.
                 The default value means "every day at 12pm UTC".
+            event_time: The feature the detection and reference windows are sliced by.
+                When `None`, uses the left feature group's own event-time feature if one is defined, otherwise commit time.
+                Pass a feature name to slice by a different feature instead; it must exist on this feature view, and may come from a joined feature group, with an offline type of TIMESTAMP, DATE or BIGINT.
+                Pass `False` to force commit-time windows even when the left feature group declares an event-time feature.
 
         Raises:
-            hopsworks.client.exceptions.FeatureStoreException: If the feature view is not registered in Hopsworks.
+            hopsworks.client.exceptions.FeatureStoreException: If the feature view is not registered in Hopsworks, or if event_time names a feature that does not exist or has an unsupported type.
 
         Returns:
             Configuration with minimal information about the feature monitoring.
@@ -4906,6 +5066,13 @@ class FeatureView:
             )
 
         valid_features = {feat.name: feat.type for feat in self._features}
+        resolved_event_time = (
+            self._feature_monitoring_config_engine._resolve_event_time(
+                event_time=event_time,
+                default_event_time=self._root_feature_group_event_time_column_name,
+                valid_features=self._event_time_valid_features(valid_features),
+            )
+        )
         return self._feature_monitoring_config_engine._build_default_feature_monitoring_config(
             name=name,
             description=description,
@@ -4914,6 +5081,7 @@ class FeatureView:
             end_date_time=end_date_time,
             cron_expression=cron_expression,
             valid_features=valid_features,
+            event_time=resolved_event_time,
         )
 
     @public
@@ -4932,6 +5100,7 @@ class FeatureView:
         env_vars: dict[str, str] | None = None,
         tags: Any = None,
         feature_logging: Any = None,
+        tracing: Any = None,
     ) -> Any:
         """Deploy this feature view as an online endpoint that returns transformed feature vectors.
 
@@ -4967,6 +5136,8 @@ class FeatureView:
             env_vars: Environment variables to set on the predictor.
             tags: Tags to attach to the deployment when it is created.
             feature_logging: Feature logging configuration for the predictor and its feature-log sidecar, a [`DeploymentLoggingConfig`][hsml.deployment_logging_config.DeploymentLoggingConfig] or an equivalent dict.
+            tracing: Transformation tracing for the deployment, a [`DeploymentTracingConfig`][hsml.deployment_tracing_config.DeploymentTracingConfig] or an equivalent dict such as `{"enabled": True, "sampling_percentage": 10}`.
+                Off by default.
 
         Returns:
             The deployment metadata object, created but not started.
@@ -4993,6 +5164,7 @@ class FeatureView:
             env_vars=env_vars,
             tags=tags,
             feature_logging=feature_logging,
+            tracing=tracing,
         )
         return predictor.deploy()
 
@@ -5113,12 +5285,15 @@ class FeatureView:
             )
 
         logging_fg = self.feature_logging.get_feature_group()
+        # Model monitoring always slices by the logging FG's log_time
+        # column — the basis is not a user choice here, unlike create_feature_monitoring.
         config = logging_fg.create_feature_monitoring(
             name=name,
             description=description,
             start_date_time=start_date_time,
             end_date_time=end_date_time,
             cron_expression=cron_expression,
+            event_time="log_time",
         )
         # Stamp model fields onto the config — they are persisted via to_dict() and
         # threaded through to the FM job, where they become a Filter on the logging FG.
@@ -5551,6 +5726,7 @@ class FeatureView:
             self._feature_logger = None
 
     @public
+    @_timed_stage("feature_log")
     def log(
         self,
         logging_data: pd.DataFrame
@@ -5703,6 +5879,7 @@ class FeatureView:
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: in case the backend fails to log features.
+            hopsworks.client.exceptions.FeatureStoreException: If only one of `model_name` and `model_version` is passed on a logging feature group created before Hopsworks 4.6, which stores the model as a single `<model_name>_<model_version>` value.
         """
         if not self.logging_enabled:
             warnings.warn(
@@ -5725,31 +5902,79 @@ class FeatureView:
                 )
             )
             self.enable_logging(extra_log_columns=logging_features)
-        return self._feature_view_engine._log_features(
-            self,
-            feature_logging=self.feature_logging,
-            logs=logging_data,
-            untransformed_features=untransformed_features,
-            transformed_features=transformed_features,
-            predictions=predictions,
-            inference_helper_columns=inference_helper_columns,
-            request_parameters=request_parameters,
-            event_time=event_time,
-            serving_keys=serving_keys,
-            request_id=request_id,
-            write_options=write_options,
-            training_dataset_version=(
-                training_dataset_version
-                or self._serving_training_dataset_version
-                or (model.training_dataset_version if model else None)
-                or self.get_last_accessed_training_dataset()
-            ),
-            extra_logging_features=extra_logging_features,
-            hsml_model=model,
-            logger=self._feature_logger,
-            model_name=model_name,
-            model_version=model_version,
+
+        if (
+            logging_data is not None
+            and untransformed_features is not None
+            and transformed_features is None
+            and self._looks_like_prediction_data(untransformed_features)
+        ):
+            if self.feature_logging is not None and self.feature_logging._is_legacy:
+                # Pre-FSTORE-1871 call style log(features, predictions[, transformed_features]):
+                # the current signature prepends logging_data, shifting every positional argument
+                # by one. The legacy dual-feature-group row is proof the calling code predates the
+                # shift, so re-bind the arguments to the old order.
+                _logger.info(
+                    "Detected the pre-4.6 `log(features, predictions)` call style on a feature view "
+                    "with legacy logging feature groups. Re-binding the arguments accordingly. "
+                    "Update the call to `log(features, predictions=...)` to silence this message."
+                )
+                (
+                    untransformed_features,
+                    predictions,
+                    transformed_features,
+                    logging_data,
+                ) = (
+                    logging_data,
+                    untransformed_features,
+                    predictions,
+                    None,
+                )
+            else:
+                warnings.warn(
+                    "The second positional argument of `log()` is `untransformed_features`, but the "
+                    "passed value matches this feature view's label schema. If you meant to log "
+                    "predictions (pre-4.6 call style `log(features, predictions)`), pass them "
+                    "explicitly as `log(features, predictions=...)`.",
+                    stacklevel=1,
+                )
+        span = (
+            tracing._child_span(
+                "feature_view.log",
+                {
+                    "hopsworks.feature_view.name": self.name,
+                    "hopsworks.feature_view.version": str(self.version),
+                },
+            )
+            if tracing._enabled
+            else tracing._NO_SPAN
         )
+        with span:
+            return self._feature_view_engine._log_features(
+                self,
+                feature_logging=self.feature_logging,
+                logs=logging_data,
+                untransformed_features=untransformed_features,
+                transformed_features=transformed_features,
+                predictions=predictions,
+                inference_helper_columns=inference_helper_columns,
+                request_parameters=request_parameters,
+                event_time=event_time,
+                serving_keys=serving_keys,
+                request_id=request_id,
+                write_options=write_options,
+                training_dataset_version=(
+                    training_dataset_version
+                    or self._serving_training_dataset_version
+                    or (model.training_dataset_version if model else None)
+                    or self.get_last_accessed_training_dataset()
+                ),
+                extra_logging_features=extra_logging_features,
+                hsml_model=model,
+                logger=self._feature_logger,
+                model_name=model_name,
+                model_version=model_version,
+            )
 
     @public
     def get_log_timeline(
@@ -5825,11 +6050,16 @@ class FeatureView:
             log_entries = feature_view.read_log(filter=fg.feature1 > 10)
             ```
 
+        Info: Logging feature groups created before Hopsworks 4.6
+            These groups store the model as a single `<model_name>_<model_version>` value instead of separate `model_name` and `model_version` columns.
+            On them, `model_name` and `model_version` filter only when passed together, because a prefix match on that value cannot express "any version": `_` is a wildcard and sibling model names share the prefix.
+
         Returns:
             The dataframe containing the feature data.
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: in case the backend fails to read the log entries.
+            hopsworks.client.exceptions.FeatureStoreException: If only one of `model_name` and `model_version` is passed on a logging feature group created before Hopsworks 4.6.
         """
         return self._feature_view_engine._read_feature_logs(
             self,
@@ -5921,6 +6151,11 @@ class FeatureView:
             # drop the log and switch to the job transport
             feature_view.delete_log(transport="job")
             ```
+
+        Info: Logging feature groups created before Hopsworks 4.6
+            A feature view that still has the separate transformed and untransformed logging feature groups gets both deleted and replaced by one combined logging feature group, whatever `transformed` is set to.
+            The pair is replaced as a whole because a mixed layout cannot be written to by any client.
+            A deployment that still runs a pre-4.6 client cannot write to the combined group and its logs are lost, so update the deployment's environment before deleting the log.
 
         Raises:
              hopsworks.client.exceptions.RestAPIError: in case the backend fails to delete the log.
@@ -6629,11 +6864,8 @@ class FeatureView:
         Idempotent, and safe on a feature view that never initialised serving.
         `init_serving` can be called again afterwards.
 
-        Needed because the pools cannot be reclaimed by garbage collection: each
-        one is owned by a client that its own running task thread keeps
-        reachable. A pool holds one connection per feature group in the view, so
-        a long-lived process that initialises serving for many feature views can
-        exhaust the online store's `max_connections`.
+        Releases them now; otherwise they are released only after this feature view is garbage collected.
+        A pool holds one connection per feature group in the view, so a long-lived process that keeps many feature views alive can exhaust the online store's `max_connections`.
         """
         for server in (self.__vector_server, self.__batch_scoring_server):
             if server is not None:
@@ -6785,6 +7017,29 @@ class FeatureView:
             ]
         return self.__untransformed_feature_names[version]
 
+    def _event_time_valid_features(
+        self, valid_features: dict[str, str]
+    ) -> dict[str, str]:
+        """Features a monitoring configuration may slice its windows by.
+
+        The left feature group's event time is included even when the view does not select it.
+        It is the default time basis, so naming it explicitly must be accepted as well.
+
+        Parameters:
+            valid_features: Mapping of the view's selected feature names to their offline types.
+
+        Returns:
+            A new mapping with the left feature group's event-time column added when missing.
+        """
+        root_event_time = self._root_feature_group_event_time_column_name
+        if not root_event_time or root_event_time in valid_features:
+            return valid_features
+        left_fg = self.query._left_feature_group
+        feature = left_fg.get_feature(root_event_time) if left_fg is not None else None
+        if feature is None:
+            return valid_features
+        return {**valid_features, root_event_time: feature.type}
+
     @property
     def _label_column_names(self) -> set[str]:
         """Label column names for the training dataset version currently in use."""
@@ -6824,3 +7079,34 @@ class FeatureView:
                 else []
             )
         return self.__extra_logging_column_names
+
+    def _looks_like_prediction_data(self, data) -> bool:
+        """Whether `data` matches this feature view's label schema.
+
+        Used to detect the pre-4.6 positional call style `log(features, predictions)`, whose second
+        positional argument binds to `untransformed_features` in the current signature.
+        """
+        label_names = self._label_column_names
+        if not label_names:
+            return False
+        columns = getattr(data, "columns", None)
+        if columns is not None:
+            return set(columns) == set(label_names)
+        if isinstance(data, dict):
+            return set(data.keys()) == set(label_names)
+        if isinstance(data, pd.Series) or (HAS_POLARS and isinstance(data, pl.Series)):
+            return len(label_names) == 1
+        if isinstance(data, (list, tuple)) or (
+            HAS_NUMPY and isinstance(data, np.ndarray)
+        ):
+            if len(data) == 0:
+                return False
+            first_row = data[0]
+            if isinstance(first_row, dict):
+                return set(first_row.keys()) == set(label_names)
+            if isinstance(first_row, (list, tuple)) or (
+                HAS_NUMPY and isinstance(first_row, np.ndarray)
+            ):
+                return len(first_row) == len(label_names)
+            return len(label_names) == 1
+        return False

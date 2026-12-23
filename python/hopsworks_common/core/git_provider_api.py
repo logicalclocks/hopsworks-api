@@ -18,8 +18,16 @@ import json
 
 from hopsworks_apigen import also_available_as
 from hopsworks_common import client, git_provider
-from hopsworks_common.client.exceptions import GitException
+from hopsworks_common.client.exceptions import GitException, RestAPIError
 from hopsworks_common.engine import git_engine
+
+
+# The host each provider's credential is for when its secrets are named without one.
+_DEFAULT_HOSTS = {
+    "github": "github.com",
+    "gitlab": "gitlab.com",
+    "bitbucket": "bitbucket.org",
+}
 
 
 @also_available_as("hopsworks.core.git_provider_api.GitProviderApi")
@@ -54,8 +62,9 @@ class GitProviderApi:
         )
         matching = []
         for p in providers:
+            # A host's case says nothing, and the backend returns it in lower case whatever was saved.
             if p.git_provider.lower() == provider.lower() and (
-                host is None or p.host == host
+                host is None or (p.host or "").lower() == host.strip().lower()
             ):
                 matching.append(p)
         if len(matching) == 1:
@@ -66,9 +75,19 @@ class GitProviderApi:
             )
         return None
 
-    def _set_provider(self, provider: str, username: str, token: str, host: str):
+    def _set_provider(
+        self,
+        provider: str,
+        username: str,
+        token: str,
+        host: str,
+        create_only: bool = False,
+    ):
         _client = client._get_instance()
         path_params = ["users", "git", "provider"]
+        # With createOnly the backend saves the credential only when the user has none for the provider and host, and answers 409 otherwise.
+        # A backend from before the parameter ignores it and replaces the credential.
+        query_params = {"createOnly": "true"} if create_only else None
 
         provider_config = {
             "gitProvider": provider,
@@ -80,17 +99,42 @@ class GitProviderApi:
         headers = {"content-type": "application/json"}
         return git_provider.GitProvider.from_response_json(
             _client._send_request(
-                "POST", path_params, headers=headers, data=json.dumps(provider_config)
+                "POST",
+                path_params,
+                query_params=query_params,
+                headers=headers,
+                data=json.dumps(provider_config),
             )
         )
 
     def _delete_provider(self, provider: str, host: str):
         _client = client._get_instance()
-        path_params = ["users", "secrets", f"{provider.lower()}_token_{host}"]
-        _client._send_request("DELETE", path_params)
-        path_params = [
-            "users",
-            "secrets",
-            f"{provider.lower()}_username_{host}",
-        ]
-        _client._send_request("DELETE", path_params)
+        try:
+            # The token and the user name in one transaction: removed by two requests, a credential saved between them loses its user name.
+            _client._send_request(
+                "DELETE",
+                ["users", "git", "provider"],
+                query_params={"provider": provider, "host": host},
+            )
+            return
+        except RestAPIError as exc:
+            # A backend from before the route answers that the path has no such method, or is not there.
+            if getattr(exc.response, "status_code", None) not in (404, 405):
+                raise
+        prefix = provider.lower()
+        names = [f"{prefix}_token_{host}", f"{prefix}_username_{host}"]
+        if host.strip().lower() == _DEFAULT_HOSTS.get(prefix):
+            # The provider's default host may hold its credential under the names from before hosts were part of them, which such a backend reads for it and does not remove with the others.
+            names += [f"{prefix}_token", f"{prefix}_username"]
+        removed, missing = 0, None
+        for name in names:
+            try:
+                _client._send_request("DELETE", ["users", "secrets", name])
+                removed += 1
+            except RestAPIError as exc:
+                # One name of several is expected not to be there; none of them is nothing to remove, which the caller is told.
+                if getattr(exc.response, "status_code", None) != 404:
+                    raise
+                missing = exc
+        if not removed and missing is not None:
+            raise missing

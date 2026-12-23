@@ -15,9 +15,11 @@
 #
 from __future__ import annotations
 
+import logging
 import warnings
 
 from hopsworks_common import client
+from hopsworks_common.client.exceptions import FeatureStoreException
 from hsfs import decorators, feature_group_commit, util
 from hsfs import feature_group as fg_mod
 from hsfs.core import (
@@ -26,6 +28,9 @@ from hsfs.core import (
     ingestion_job_conf,
     job,
 )
+
+
+_logger = logging.getLogger(__name__)
 
 
 class FeatureGroupApi:
@@ -47,7 +52,23 @@ class FeatureGroupApi:
 
         Returns:
             updated metadata object of the feature group
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If the embedding index sets index options and the backend predates Hopsworks 5.3.
         """
+        embedding_index = getattr(feature_group_instance, "embedding_index", None)
+        requested_options = (
+            embedding_index._requested_options() if embedding_index else []
+        )
+        if requested_options:
+            # An older backend ignores the options and creates the index with OpenSearch's defaults, which cannot be changed afterwards.
+            backend_version = client._backend_before_5_3()
+            if backend_version:
+                raise FeatureStoreException(
+                    f"Hopsworks {backend_version} cannot set the embedding index options {', '.join(requested_options)}; "
+                    "they need Hopsworks 5.3 or later. "
+                    "Leave them out to create the index with OpenSearch's defaults."
+                )
         _client = client._get_instance()
         path_params = [
             "project",
@@ -158,18 +179,9 @@ class FeatureGroupApi:
         # In principle unique names are enforced across fg type and this should therefore
         # return only list of the same type. But it cost nothing to check in case this gets forgotten.
         for fg_json in fgs_json:
-            if (
-                fg_json["type"] == FeatureGroupApi.BACKEND_FG_STREAM
-                or fg_json["type"] == FeatureGroupApi.BACKEND_FG_BATCH
-            ):
-                fg_objs.append(fg_mod.FeatureGroup.from_response_json(fg_json))
-            elif fg_json["type"] == FeatureGroupApi.BACKEND_FG_EXTERNAL:
-                if fg_json.get("spine", False):
-                    fg_objs.append(fg_mod.SpineGroup.from_response_json(fg_json))
-                else:
-                    fg_objs.append(
-                        fg_mod.ExternalFeatureGroup.from_response_json(fg_json)
-                    )
+            fg_obj = self._from_json(fg_json)
+            if fg_obj is not None:
+                fg_objs.append(fg_obj)
             else:
                 list_of_types = [
                     FeatureGroupApi.BACKEND_FG_STREAM,
@@ -222,16 +234,36 @@ class FeatureGroupApi:
             ]
         }
         fg_json = _client._send_request("GET", path_params, query_params)
-        if (
-            fg_json["type"] == FeatureGroupApi.BACKEND_FG_STREAM
-            or fg_json["type"] == FeatureGroupApi.BACKEND_FG_BATCH
+        return self._from_json(fg_json)
+
+    @staticmethod
+    def _group_class(
+        fg_json: dict,
+    ) -> (
+        type[fg_mod.FeatureGroup | fg_mod.SpineGroup | fg_mod.ExternalFeatureGroup]
+        | None
+    ):
+        kind = fg_json.get("type")
+        if kind in (
+            FeatureGroupApi.BACKEND_FG_STREAM,
+            FeatureGroupApi.BACKEND_FG_BATCH,
         ):
-            return fg_mod.FeatureGroup.from_response_json(fg_json)
-        if fg_json["type"] == FeatureGroupApi.BACKEND_FG_EXTERNAL:
-            if fg_json.get("spine", False):
-                return fg_mod.SpineGroup.from_response_json(fg_json)
-            return fg_mod.ExternalFeatureGroup.from_response_json(fg_json)
+            return fg_mod.FeatureGroup
+        if kind == FeatureGroupApi.BACKEND_FG_EXTERNAL:
+            return (
+                fg_mod.SpineGroup
+                if fg_json.get("spine")
+                else fg_mod.ExternalFeatureGroup
+            )
         return None
+
+    @staticmethod
+    def _from_json(
+        fg_json: dict,
+    ) -> fg_mod.FeatureGroup | fg_mod.SpineGroup | fg_mod.ExternalFeatureGroup | None:
+        """Build the feature group class matching the backend type, or None for an unknown type."""
+        cls = FeatureGroupApi._group_class(fg_json)
+        return cls.from_response_json(fg_json) if cls is not None else None
 
     def _get_all(
         self,
@@ -247,6 +279,15 @@ class FeatureGroupApi:
         Returns:
             List of feature group metadata objects.
         """
+        return [
+            self._from_json(item)
+            for item in self._get_all_metadata(feature_store_id, with_features)
+        ]
+
+    def _get_all_metadata(
+        self, feature_store_id: int, with_features: bool = False
+    ) -> list[dict]:
+        """Get the supported feature groups in backend order without building SDK objects."""
         _client = client._get_instance()
         path_params = [
             "project",
@@ -261,13 +302,17 @@ class FeatureGroupApi:
 
         res = _client._send_request("GET", path_params, query_params)
 
-        if "items" not in res:
-            try:
-                return [fg_mod.FeatureGroup.from_response_json(res)]
-            except TypeError:
-                return []
-
-        return [fg_mod.FeatureGroup.from_response_json(r) for r in res["items"]]
+        fgs = []
+        for fg_json in res.get("items", [res] if "type" in res else []):
+            if self._group_class(fg_json) is None:
+                _logger.warning(
+                    "Skipping feature group %s of unknown type %s.",
+                    fg_json.get("name"),
+                    fg_json.get("type"),
+                )
+            else:
+                fgs.append(fg_json)
+        return fgs
 
     def _delete_content(
         self,
@@ -276,6 +321,7 @@ class FeatureGroupApi:
         """Delete the content of a feature group.
 
         This endpoint serves to simulate the overwrite/insert mode.
+        The backend deletes and recreates the feature group under a new id, so the instance is updated from the response; later commits would otherwise be registered against the deleted id.
 
         Parameters:
             feature_group_instance: metadata object of feature group to clear the content for
@@ -290,24 +336,20 @@ class FeatureGroupApi:
             feature_group_instance.id,
             "clear",
         ]
-        _client._send_request("POST", path_params)
+        feature_group_instance.update_from_response_json(
+            _client._send_request("POST", path_params)
+        )
 
-    def _delete(
+    def _sync_metastore(
         self,
-        feature_group_instance: fg_mod.FeatureGroup
-        | fg_mod.ExternalFeatureGroup
-        | fg_mod.SpineGroup,
-        force: bool = False,
-        delete_feature_views: bool = False,
+        feature_group_instance: fg_mod.FeatureGroup,
     ) -> None:
-        """Drop a feature group from the feature store.
+        """Register the current Iceberg metadata of an ICEBERG feature group in the Hive metastore.
 
-        Drops the metadata and data of a version of a feature group.
+        Called after storage operations that commit to the table without registering a commit, so that Trino reads the new state.
 
         Parameters:
-            feature_group_instance: Metadata object of feature group
-            force: When True, delete the feature group even if feature views depend on it, leaving those feature views in place
-            delete_feature_views: When True, also delete the feature views that depend on the feature group, along with their training data
+            feature_group_instance: metadata object of the feature group whose table changed
         """
         _client = client._get_instance()
         path_params = [
@@ -317,7 +359,52 @@ class FeatureGroupApi:
             feature_group_instance.feature_store_id,
             "featuregroups",
             feature_group_instance.id,
+            "metastoresync",
         ]
+        # Bounded, since the caller only logs a failure: the table change it follows already succeeded.
+        _client._send_request("POST", path_params, timeout=60)
+
+    def _delete(
+        self,
+        feature_group_instance: fg_mod.FeatureGroup
+        | fg_mod.ExternalFeatureGroup
+        | fg_mod.SpineGroup,
+        force: bool = False,
+        delete_feature_views: bool = False,
+        delete_data: bool = True,
+    ) -> None:
+        """Drop a feature group from the feature store.
+
+        Drops the metadata and data of a version of a feature group.
+
+        Parameters:
+            feature_group_instance: Metadata object of feature group
+            force: When True, delete the feature group even if feature views depend on it, leaving those feature views in place
+            delete_feature_views: When True, also delete the feature views that depend on the feature group, along with their training data
+            delete_data: When False, keep the offline data the feature group stores on its S3, GCS or Glue data source
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If `delete_data` is False and the backend predates Hopsworks 5.3.
+        """
+        if not delete_data:
+            backend_version = client._backend_before_5_3()
+            if backend_version:
+                raise FeatureStoreException(
+                    f"Hopsworks {backend_version} cannot keep the data of a deleted feature group; "
+                    "it needs Hopsworks 5.3 or later."
+                )
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "featurestores",
+            feature_group_instance.feature_store_id,
+            "featuregroups",
+            feature_group_instance.id,
+        ]
+        if not delete_data:
+            # A path of its own, so that a backend without this option answers 404 instead of deleting the data.
+            path_params.append("keepdata")
         query_params = {}
         if force:
             query_params["force"] = True
@@ -473,6 +560,30 @@ class FeatureGroupApi:
                 "POST", path_params, headers=headers, data=ingestion_conf.json()
             ),
         )
+
+    def _test_data_source_access(
+        self, feature_group_instance: fg_mod.ExternalFeatureGroup
+    ) -> dict:
+        """Check now whether the caller can read the table behind an external feature group.
+
+        Parameters:
+            feature_group_instance: Metadata object of the external feature group.
+
+        Returns:
+            The access state as the backend stored it: `status`, `errorCode`, `message` and `checkedAt`.
+        """
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "featurestores",
+            feature_group_instance.feature_store_id,
+            "featuregroups",
+            feature_group_instance.id,
+            "datasource",
+            "test",
+        ]
+        return _client._send_request("POST", path_params)
 
     def _update_table_schema(
         self,

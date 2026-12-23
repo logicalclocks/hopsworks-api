@@ -112,12 +112,41 @@ def test_fg_preview(mock_project):
 
     fs = mock_project.get_feature_store.return_value
     fg = _feature_group("transactions", features=[_feature("id", "bigint")])
-    fg.read.return_value = pd.DataFrame({"id": [1, 2, 3, 4, 5]})
+    fg.select_all.return_value.show.return_value = pd.DataFrame({"id": [1, 2, 3]})
     fs.get_feature_group.return_value = fg
     result = CliRunner().invoke(cli, ["fg", "preview", "transactions", "--n", "3"])
     assert result.exit_code == 0, result.output
-    fg.read.assert_called_with(online=False, dataframe_type="pandas")
+    # A bounded read: the limit goes to the query, never a whole-table read.
+    fg.select_all.return_value.show.assert_called_with(3, online=False)
+    fg.read.assert_not_called()
     assert "id" in result.output
+
+
+def test_fg_preview_online(mock_project):
+    import pandas as pd
+
+    fs = mock_project.get_feature_store.return_value
+    fg = _feature_group("transactions", features=[_feature("id", "bigint")])
+    fg.select_all.return_value.show.return_value = pd.DataFrame({"id": [1]})
+    fs.get_feature_group.return_value = fg
+    result = CliRunner().invoke(cli, ["fg", "preview", "transactions", "--online"])
+    assert result.exit_code == 0, result.output
+    fg.select_all.return_value.show.assert_called_with(10, online=True)
+
+
+def test_fg_preview_names_the_columns_of_plain_rows(mock_project):
+    from types import SimpleNamespace
+
+    fs = mock_project.get_feature_store.return_value
+    fg = _feature_group("docs", features=[_feature("id", "bigint")])
+    # The online vector-index path returns rows, not a DataFrame.
+    query = fg.select_all.return_value
+    query.show.return_value = [[1, "a"], [2, "b"]]
+    query._left_features = [SimpleNamespace(name="id"), SimpleNamespace(name="text")]
+    fs.get_feature_group.return_value = fg
+    result = CliRunner().invoke(cli, ["--json", "fg", "preview", "docs", "--online"])
+    assert result.exit_code == 0, result.output
+    assert '"text": "a"' in result.output
 
 
 def test_fg_preview_truncates_wide_columns(mock_project):
@@ -125,7 +154,9 @@ def test_fg_preview_truncates_wide_columns(mock_project):
 
     fs = mock_project.get_feature_store.return_value
     fg = _feature_group("transactions", features=[_feature("id", "bigint")])
-    fg.read.return_value = pd.DataFrame({"id": [1], "emb": [[0.1] * 1536]})
+    fg.select_all.return_value.show.return_value = pd.DataFrame(
+        {"id": [1], "emb": [[0.1] * 1536]}
+    )
     fs.get_feature_group.return_value = fg
     result = CliRunner().invoke(cli, ["fg", "preview", "transactions"])
     assert result.exit_code == 0, result.output
@@ -137,32 +168,98 @@ def test_fg_preview_columns_projection(mock_project):
     import pandas as pd
 
     fs = mock_project.get_feature_store.return_value
-    fg = _feature_group("transactions", features=[_feature("id", "bigint")])
-    fg.read.return_value = pd.DataFrame({"id": [1, 2], "emb": [[0.1] * 4, [0.2] * 4]})
+    fg = _feature_group(
+        "transactions",
+        features=[_feature("id", "bigint"), _feature("emb", "array<double>")],
+    )
+    # The online vector-index read returns every column whatever was selected.
+    fg.select.return_value.show.return_value = pd.DataFrame(
+        {"id": [1, 2], "emb": [[0.1], [0.2]]}
+    )
     fs.get_feature_group.return_value = fg
     result = CliRunner().invoke(
-        cli, ["fg", "preview", "transactions", "--columns", "id"]
+        cli, ["fg", "preview", "transactions", "--columns", "id", "--online"]
     )
     assert result.exit_code == 0, result.output
+    fg.select.assert_called_with(["id"])
     assert "id" in result.output
     assert "emb" not in result.output  # projected out
 
 
 def test_fg_preview_bad_column_errors(mock_project):
-    import pandas as pd
-
     fs = mock_project.get_feature_store.return_value
     fg = _feature_group("transactions", features=[_feature("id", "bigint")])
-    fg.read.return_value = pd.DataFrame({"id": [1, 2]})
     fs.get_feature_group.return_value = fg
     result = CliRunner().invoke(
         cli, ["fg", "preview", "transactions", "--columns", "nope"]
     )
     assert result.exit_code != 0
     assert "nope" in result.output
+    fg.select.assert_not_called()
+
+
+def test_fg_preview_rejects_repeated_columns_before_reading(mock_project):
+    fg = _feature_group("transactions", features=[_feature("id", "bigint")])
+    mock_project.get_feature_store.return_value.get_feature_group.return_value = fg
+
+    result = CliRunner().invoke(
+        cli, ["--json", "fg", "preview", "transactions", "--columns", "id, id"]
+    )
+
+    assert result.exit_code == 2
+    assert "--columns" in result.stderr
+    assert "unique" in result.stderr
+    assert result.stdout == ""
+    fg.select.assert_not_called()
 
 
 # --- fv --------------------------------------------------------------------
+
+
+def test_fv_deploy_uses_model_serving_and_keeps_stdout_machine_readable(mock_project):
+    view = mock_project.get_feature_store.return_value.get_feature_view.return_value
+    serving = mock_project.get_model_serving.return_value
+    predictor = serving.create_feature_view_predictor.return_value
+    deployment = mock.Mock(schema=None, schema_id=17)
+    deployment.name = "transactions-endpoint"
+
+    def deploy():
+        print("Deployment created")
+        return deployment
+
+    predictor.deploy.side_effect = deploy
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--json",
+            "fv",
+            "deploy",
+            "transactions",
+            "--version",
+            "1",
+            "--deployment-name",
+            "transactions-endpoint",
+            "--passed-feature",
+            "amount",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "name": "transactions-endpoint",
+        "schema_id": 17,
+        "unresolved": [],
+    }
+    assert "Deployment created" in result.stderr
+    serving.create_feature_view_predictor.assert_called_once_with(
+        view,
+        name="transactions-endpoint",
+        description=None,
+        training_dataset_version=None,
+        passed_features=["amount"],
+        script_file=None,
+        environment=None,
+    )
 
 
 def test_fv_list_hits_rest_endpoint(mock_project):
@@ -318,6 +415,34 @@ def test_datasource_infer_metadata_platform_intelligence_disabled(mock_project):
     assert "not enabled" in result.output.lower()
 
 
+def test_datasource_platform_intelligence_says_whether_it_is_on(mock_project):
+    for answer, printed in (
+        ("true", "enabled"),
+        ("false", "disabled"),
+        ("", "disabled"),
+    ):
+        with mock.patch(
+            "hopsworks_common.core.variable_api.VariableApi._get_variable",
+            return_value=answer,
+        ) as get_variable:
+            result = CliRunner().invoke(cli, ["datasource", "platform-intelligence"])
+
+        assert result.exit_code == 0
+        assert result.output.strip() == printed
+        get_variable.assert_called_once_with("platformIntelligenceEnabled")
+
+
+def test_datasource_platform_intelligence_reports_a_failed_request(mock_project):
+    with mock.patch(
+        "hopsworks_common.core.variable_api.VariableApi._get_variable",
+        side_effect=RuntimeError("503"),
+    ):
+        result = CliRunner().invoke(cli, ["datasource", "platform-intelligence"])
+
+    assert result.exit_code != 0
+    assert "could not read the platform intelligence setting" in result.output.lower()
+
+
 # --- td --------------------------------------------------------------------
 
 
@@ -447,37 +572,18 @@ def test_job_info_not_found(mock_project):
     assert result.exit_code != 0
 
 
-# --- files -----------------------------------------------------------------
-# Group was renamed from ``dataset`` to ``files``.
-
-
-def test_files_list_strings(mock_project):
-    api = mock.MagicMock()
-    api.list.return_value = ["Resources", "Jupyter"]
-    mock_project.get_dataset_api.return_value = api
-    result = CliRunner().invoke(cli, ["files", "list"])
-    assert result.exit_code == 0, result.output
-    assert "Resources" in result.output
-
-
-def test_files_list_inodes(mock_project):
-    api = mock.MagicMock()
-    inode = mock.MagicMock()
-    inode.name, inode.dir, inode.size = "train.parquet", False, 1024
-    api.list.return_value = [inode]
-    mock_project.get_dataset_api.return_value = api
-    result = CliRunner().invoke(cli, ["files", "list", "Resources"])
-    assert result.exit_code == 0, result.output
-    assert "train.parquet" in result.output
-
-
 # --- context ---------------------------------------------------------------
 
 
 def test_context_markdown(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs.get_feature_groups.return_value = [
-        _feature_group("txn", features=[_feature("id", "bigint", primary=True)])
+    fs._feature_group_api._get_all_metadata.return_value = [
+        {
+            "type": "cachedFeaturegroupDTO",
+            "name": "txn",
+            "version": 1,
+            "features": [{"name": "id", "type": "bigint", "primary": True}],
+        }
     ]
     with (
         mock.patch.object(context_cmd.fv_cmd, "_list_feature_views", return_value=[]),
@@ -493,7 +599,9 @@ def test_context_markdown(mock_project):
 
 def test_context_json(mock_project):
     fs = mock_project.get_feature_store.return_value
-    fs.get_feature_groups.return_value = [_feature_group("txn")]
+    fs._feature_group_api._get_all_metadata.return_value = [
+        {"type": "cachedFeaturegroupDTO", "name": "txn", "version": 1}
+    ]
     with (
         mock.patch.object(context_cmd.fv_cmd, "_list_feature_views", return_value=[]),
         mock.patch.object(context_cmd.model_cmd, "_list_models", return_value=[]),
@@ -541,7 +649,9 @@ def test_login_banner_does_not_pollute_stdout(authed_config, capsys):
 
     def fake_login(**kwargs):
         print("Logged in to project, explore it here http://x")
-        return mock.MagicMock(name="Project")
+        project = mock.MagicMock()
+        project.name = kwargs["project"]
+        return project
 
     ctx = click.Context(click.Command("x"))
     with mock.patch.object(hopsworks, "login", side_effect=fake_login):
@@ -550,3 +660,50 @@ def test_login_banner_does_not_pollute_stdout(authed_config, capsys):
     captured = capsys.readouterr()
     assert "Logged in to project" not in captured.out
     assert "Logged in to project" not in captured.err
+
+
+def test_fg_list_shows_the_access_state_of_provided_external_feature_groups(
+    mock_project,
+):
+    fs = mock_project.get_feature_store.return_value
+    external = _feature_group("sales_external", 1)
+    external.data_source_access = {"status": "NO_ACCESS", "error_code": "ORA-00942"}
+    plain = _feature_group("transactions", 1)
+    plain.data_source_access = None
+    fs.get_feature_groups.return_value = [external, plain]
+
+    result = CliRunner().invoke(cli, ["--json", "fg", "list"])
+
+    assert result.exit_code == 0, result.output
+    access = {row["NAME"]: row["ACCESS"] for row in json.loads(result.stdout)}
+    assert access == {"sales_external": "no_access", "transactions": "-"}
+
+
+def test_fg_test_access_runs_the_check_and_prints_the_state(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fg = _feature_group("sales_external", 1)
+    fg.test_data_source_access.return_value = {
+        "status": "INVALID_CREDENTIALS",
+        "error_code": "ORA-01017",
+        "message": "invalid username/password; logon denied",
+        "checked_at": "2026-10-07T10:00:00Z",
+    }
+    fs.get_feature_group.return_value = fg
+
+    result = CliRunner().invoke(cli, ["fg", "test-access", "sales_external"])
+
+    assert result.exit_code == 0, result.output
+    fg.test_data_source_access.assert_called_once_with()
+    assert "INVALID_CREDENTIALS" in result.output
+    assert "ORA-01017" in result.output
+
+
+def test_fg_test_access_refuses_a_cached_feature_group(mock_project):
+    fs = mock_project.get_feature_store.return_value
+    fg = mock.NonCallableMagicMock(spec=["id", "name", "version"])
+    fs.get_feature_group.return_value = fg
+
+    result = CliRunner().invoke(cli, ["fg", "test-access", "transactions"])
+
+    assert result.exit_code == 1, result.output
+    assert "not an external feature group" in result.output

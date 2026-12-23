@@ -60,10 +60,14 @@ class StatisticsApi:
         computation_time: int | None = None,
         start_commit_time: int | None = None,
         end_commit_time: int | None = None,
+        start_event_time: int | None = None,
+        end_event_time: int | None = None,
+        event_time: str | None = None,
         feature_names: list[str] | None = None,
         row_percentage: float | None = None,
         before_transformation: bool | None = None,
         training_dataset_version: int | None = None,
+        with_content: bool | str = True,
     ) -> statistics.Statistics | None:
         """Get single statistics of an entity.
 
@@ -72,10 +76,15 @@ class StatisticsApi:
             computation_time: Time at which statistics where computed
             start_commit_time: Window start commit time
             end_commit_time: Window end commit time
+            start_event_time: Window start event time
+            end_event_time: Window end event time
+            event_time: Name of the feature the window is sliced by
             feature_names: List of feature names of which statistics are retrieved
             row_percentage: Percentage of feature values used during statistics computation
             before_transformation: Whether the statistics were computed before transformations or not
             training_dataset_version: Version of the training dataset on which statistics were computed
+            with_content: Whether to include the feature descriptive statistics, with their extended statistics (`True`, `"content"`).
+                `"descriptive"` includes them alone.
 
         Returns:
             The statistics object, or `None` if not found.
@@ -92,6 +101,9 @@ class StatisticsApi:
             computation_time=computation_time,
             start_commit_time=start_commit_time,
             end_commit_time=end_commit_time,
+            start_event_time=start_event_time,
+            end_event_time=end_event_time,
+            event_time=event_time,
             filter_eq_times=True,
             feature_names=feature_names,
             row_percentage=row_percentage,
@@ -100,7 +112,7 @@ class StatisticsApi:
             # retrieve only one entity statistics, including the feature descriptive statistics
             offset=offset,
             limit=limit,
-            with_content=True,
+            with_content=with_content,
         )
 
         # response is either a single item or not found exception
@@ -173,8 +185,10 @@ class StatisticsApi:
         end_commit_time: int | None = None,
         feature_names: list[str] | None = None,
         limit: int | None = None,
+        row_percentage: float | None = None,
+        with_content: bool | str = True,
     ) -> list[statistics.Statistics] | None:
-        """Get all statistics rows for an entity within a commit time window, with content.
+        """Get all statistics rows for an entity within a commit time window, with content by default.
 
         Used by the KLL-merge path to enumerate per-batch statistics rows. Passing `limit`
         caps the response size; callers should treat a fully-populated response as a
@@ -187,9 +201,11 @@ class StatisticsApi:
             feature_names: List of feature names to retrieve statistics for
             limit: Maximum number of rows to return; None = unlimited (not recommended
                 for content-heavy responses).
+            row_percentage: Percentage of feature values used during statistics computation
+            with_content: Whether to include the feature descriptive statistics, as in `_get`.
 
         Returns:
-            A list of statistics objects with feature descriptive statistics, or None.
+            A list of statistics objects, or None.
         """
         _client = client._get_instance()
         path_params = self._get_path(metadata_instance, None)
@@ -200,9 +216,10 @@ class StatisticsApi:
             end_commit_time=end_commit_time,
             filter_eq_times=False,
             feature_names=feature_names,
+            row_percentage=row_percentage,
             offset=0,
             limit=limit,
-            with_content=True,
+            with_content=with_content,
         )
 
         return statistics.Statistics.from_response_json(
@@ -300,6 +317,9 @@ class StatisticsApi:
         computation_time: int | None = None,
         start_commit_time: int | None = None,
         end_commit_time: int | None = None,
+        start_event_time: int | None = None,
+        end_event_time: int | None = None,
+        event_time: str | None = None,
         filter_eq_times: bool = False,
         feature_names: list[str] | None = None,
         row_percentage: float | None = None,
@@ -307,7 +327,7 @@ class StatisticsApi:
         training_dataset_version: int | None = None,
         offset: int = 0,
         limit: int | None = None,
-        with_content: bool = False,
+        with_content: bool | str = False,
     ) -> dict[str, Any]:
         """Build query parameters for statistics requests.
 
@@ -315,19 +335,36 @@ class StatisticsApi:
             computation_time: Time at which statistics where computed
             start_commit_time: Window start commit time
             end_commit_time: Window end commit time
+            start_event_time: Window start event time, mutually exclusive with the commit-time bounds
+            end_event_time: Window end event time, mutually exclusive with the commit-time bounds
+            event_time: Name of the feature the window is sliced by
             feature_names: List of feature names of which statistics are retrieved
             row_percentage: Percentage of feature values used during statistics computation
             before_transformation: Whether the statistics were computed for transformations or not
             training_dataset_version: Version of the training dataset on which statistics were computed
             offset: Offset for pagination queries
             limit: Limit for pagination queries
-            with_content: Whether include feature descriptive statistics in the response or not
+            with_content: Whether to include the feature descriptive statistics in the response.
+                `True` or `"content"` includes them with their extended statistics.
+                The backend reads those from one file per feature.
+                `"descriptive"` includes the descriptive values alone.
         """
+        if (start_commit_time is not None or end_commit_time is not None) and (
+            start_event_time is not None
+            or end_event_time is not None
+            or event_time is not None
+        ):
+            raise ValueError(
+                "Commit-time and event-time window bounds cannot be combined in one statistics query."
+            )
+
         query_params: dict[str, int | str | list[str]] = {"offset": offset}
         if limit is not None:
             query_params["limit"] = limit
         if with_content:
-            query_params["fields"] = "content"
+            query_params["fields"] = (
+                with_content if isinstance(with_content, str) else "content"
+            )
 
         sorts: list[str] = []
         filters: list[str] = []
@@ -346,8 +383,25 @@ class StatisticsApi:
             filter_name = col_name + ("_eq" if filter_eq_times else "_gtoeq")
             filters.append(filter_name + ":" + str(start_commit_time))
 
+        # event-time lookups are equality only: monitoring registers and reads exact window bounds.
+        if end_event_time is not None:
+            col_name = "window_end_event_time"
+            sorts.append(col_name + ":desc")
+            filters.append(col_name + "_eq:" + str(end_event_time))
+        if start_event_time is not None:
+            col_name = "window_start_event_time"
+            sorts.append(col_name + ":asc")
+            filters.append(col_name + "_eq:" + str(start_event_time))
+        if event_time is not None:
+            filters.append("event_time_eq:" + str(event_time))
+
         # computation time -- order is important, this should be after the other sorts
-        if start_commit_time is None and end_commit_time is None:
+        if (
+            start_commit_time is None
+            and end_commit_time is None
+            and start_event_time is None
+            and end_event_time is None
+        ):
             sorts.append("computation_time:desc")  # third sort
         if computation_time is not None:
             filters.append("computation_time_ltoeq:" + str(computation_time))

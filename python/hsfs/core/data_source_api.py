@@ -20,10 +20,12 @@ from typing import TYPE_CHECKING
 
 from hopsworks_common import client
 from hopsworks_common.client.exceptions import (
+    FeatureStoreException,
     PlatformIntelligenceException,
     RestAPIError,
 )
 from hsfs.core import data_source as ds
+from hsfs.core import data_source_credentials_api
 from hsfs.core import data_source_data as dsd
 from hsfs.core import inferred_metadata as im
 
@@ -32,13 +34,44 @@ if TYPE_CHECKING:
     from hsfs import storage_connector as sc
 
 
-# Backend BrewerErrorCode values: range 520000 + the per-code offset, see
-# RESTCodes.java::BrewerErrorCode in hopsworks-rest-utils.
-_BREWER_LLM_NOT_CONFIGURED = 520012
-_BREWER_METADATA_INFERENCE_FAILED = 520013
+# Backend RESTCodes.PlatformIntelligenceErrorCode values in hopsworks-rest-utils.
+_PI_LLM_NOT_CONFIGURED = 520012
+_PI_METADATA_INFERENCE_FAILED = 520013
+_PI_LLM_NOT_CONFIGURED_FOR_PROJECT = 520018
+_PI_LLM_PROVIDER_UNKNOWN = 520019
+_PI_LLM_ACCESS_DENIED = 520020
+_PI_NOT_AVAILABLE = (
+    _PI_LLM_NOT_CONFIGURED,
+    _PI_LLM_NOT_CONFIGURED_FOR_PROJECT,
+    _PI_LLM_ACCESS_DENIED,
+)
 
 
 class DataSourceApi:
+    def _browse(
+        self,
+        storage_connector: sc.StorageConnector,
+        path_params: list,
+        query_params: dict | None = None,
+    ):
+        """A GET on the data source as the caller, whose missing or incomplete provided credentials are the errors worth rephrasing."""
+        _client = client._get_instance()
+        try:
+            return _client._send_request("GET", path_params, query_params)
+        except RestAPIError as err:
+            codes = RestAPIError.FeatureStoreErrorCode
+            if err.error_code == codes.DATA_SOURCE_CREDENTIALS_NOT_PROVIDED:
+                status = "MISSING"
+            elif err.error_code == codes.DATA_SOURCE_CREDENTIALS_INCOMPLETE:
+                status = "INCOMPLETE"
+            else:
+                raise
+            raise FeatureStoreException(
+                data_source_credentials_api._not_provided_message(
+                    storage_connector._name, status
+                )
+            ) from err
+
     def _get_databases(self, storage_connector: sc.StorageConnector) -> list[str]:
         _client = client._get_instance()
         path_params = [
@@ -52,7 +85,7 @@ class DataSourceApi:
             "databases",
         ]
 
-        return _client._send_request("GET", path_params)
+        return self._browse(storage_connector, path_params)
 
     def _get_google_sheet_names(
         self, storage_connector: sc.StorageConnector
@@ -110,7 +143,7 @@ class DataSourceApi:
         # one-row responses) and ``None`` for an empty body. Normalize both so
         # the contract matches the type hint and callers can iterate freely.
         result = ds.DataSource.from_response_json(
-            _client._send_request("GET", path_params, query_params),
+            self._browse(storage_connector, path_params, query_params),
             storage_connector=storage_connector,
         )
         if result is None:
@@ -260,7 +293,9 @@ class DataSourceApi:
             for item in (response.get("items") or [])
         }
 
-    def _get_data(self, data_source: ds.DataSource) -> dsd.DataSourceData:
+    def _get_data(
+        self, data_source: ds.DataSource, file_columns: list[str] | None = None
+    ) -> dsd.DataSourceData:
         _client = client._get_instance()
         path_params = [
             "project",
@@ -274,9 +309,13 @@ class DataSourceApi:
         ]
 
         query_params = data_source.to_dict()
+        if file_columns is not None:
+            query_params["storeFiles"] = True
+            if file_columns:
+                query_params["fileColumns"] = list(file_columns)
 
         return dsd.DataSourceData.from_response_json(
-            _client._send_request("GET", path_params, query_params)
+            self._browse(data_source._storage_connector, path_params, query_params)
         )
 
     def _get_metadata(self, data_source: ds.DataSource) -> dict:
@@ -294,7 +333,7 @@ class DataSourceApi:
 
         query_params = data_source.to_dict()
 
-        return _client._send_request("GET", path_params, query_params)
+        return self._browse(data_source._storage_connector, path_params, query_params)
 
     def _infer_metadata(
         self,
@@ -345,21 +384,26 @@ class DataSourceApi:
                 data=json.dumps({"columns": columns}),
             )
         except RestAPIError as err:
-            # Translate the two backend BrewerErrorCodes the inference path
-            # can raise into a typed exception so callers don't have to
-            # string-match server messages.
-            if err.error_code == _BREWER_LLM_NOT_CONFIGURED:
+            # Translate the backend codes the inference path can raise into a
+            # typed exception so callers don't have to string-match server
+            # messages.
+            if err.error_code in _PI_NOT_AVAILABLE:
                 raise PlatformIntelligenceException(
                     PlatformIntelligenceException.NOT_CONFIGURED,
-                    "Platform intelligence is not enabled on this Hopsworks "
-                    "cluster: the LLM API key is not configured. Ask the "
-                    "cluster admin to set PLATFORM_INTELLIGENCE_LLM_API_KEY.",
+                    "Platform intelligence is not enabled for this project"
+                    + (f": {err.user_message}" if err.user_message else "."),
                 ) from err
-            if err.error_code == _BREWER_METADATA_INFERENCE_FAILED:
+            if err.error_code == _PI_METADATA_INFERENCE_FAILED:
                 raise PlatformIntelligenceException(
                     PlatformIntelligenceException.INFERENCE_FAILED,
                     "Platform intelligence call failed while inferring "
                     f"metadata: {err}",
+                ) from err
+            if err.error_code == _PI_LLM_PROVIDER_UNKNOWN:
+                raise PlatformIntelligenceException(
+                    PlatformIntelligenceException.UNAVAILABLE,
+                    "Platform intelligence could not use the LLM Gateway right now"
+                    + (f": {err.user_message}" if err.user_message else "."),
                 ) from err
             raise
 

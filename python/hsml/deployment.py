@@ -24,23 +24,40 @@ from hopsworks_common.client.exceptions import ModelServingException
 from hsml import predictor as predictor_mod
 from hsml.constants import DEPLOYABLE_COMPONENT, MODEL_SERVING, PREDICTOR_STATE
 from hsml.core import model_api, serving_api
+from hsml.core.openai_client import _build_openai_client
+from hsml.deployment_tracing_config import DeploymentTracingConfig
 from hsml.engine import serving_engine
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from datetime import date, datetime
 
+    import openai
     from hsfs.core.feature_monitoring_config import FeatureMonitoringConfig
     from hsml.client.istio.utils.infer_type import InferInput
     from hsml.deployment_logging_config import DeploymentLoggingConfig
     from hsml.deployment_schema import DeploymentSchema
-    from hsml.deployment_tracing_config import DeploymentTracingConfig
+    from hsml.deployment_version import DeploymentVersion
     from hsml.inference_batcher import InferenceBatcher
     from hsml.inference_logger import InferenceLogger
     from hsml.predictor_state import PredictorState
     from hsml.resources import Resources
     from hsml.scaling_config import PredictorScalingConfig
     from hsml.transformer import Transformer
+
+
+def _as_name_list(names: list[str] | str | None) -> list[str]:
+    if names is None:
+        return []
+    return [names] if isinstance(names, str) else list(names)
+
+
+def _sharing_from_json(sharing: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "all_projects": bool(sharing.get("allProjects", False)),
+        "projects": list(sharing.get("projects") or []),
+    }
 
 
 def _warn_opensearch_source_deprecated() -> None:
@@ -105,18 +122,173 @@ class Deployment:
 
     @public
     @usage._method_logger
-    def save(self, await_update: int | None = 600):
+    def save(self, await_update: int | None = 600, new_version: bool = False) -> None:
         """Persist this deployment including the predictor and metadata to Model Serving.
+
+        On an existing deployment the active version is edited in place by default and keeps its number.
+        With `new_version` the configuration is stored as a new version, numbered one above the highest the deployment ever had, and made active.
+        A save that changes nothing does nothing in either mode: no version is created and the running instances are not restarted.
+        Two cases always count as a change: a script read from outside the version (a HopsFS mount path or git) and a changed environment image.
+        Use [`Deployment.restart`][hsml.deployment.Deployment.restart] to refresh the running instances on purpose.
+
+        Info: Older backends
+            A backend that predates deployment versions has no in-place edit.
+            There a changed script is stored as a new version automatically, and `new_version` raises.
+
+        Note: What a version holds
+            The predictor and transformer scripts, config file, resources, scaling, environment variables, environments, tracing, feature logging configuration, git source, vLLM settings and the model artifact belong to a version.
+            The API protocol, request batching, inference logging, scheduling configuration and Knative mode do not.
+            They are edited in place whichever way you save, and a rollback does not restore them.
 
         Parameters:
             await_update: If the deployment is running, awaiting time (seconds) for the running instances to be updated.
-                          If the running instances are not updated within this timespan, the call to this method returns while
-                          the update in the background.
+                          If the running instances are not updated within this timespan, the call raises, while the update continues in the background.
+                          A value below 5 is rounded up to one 5-second poll.
+            new_version: Store this configuration as a new version of the deployment instead of editing the active one.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue, including a conflict when the deployment was rolled back or given a new version by someone else since it was read.
+            hopsworks.client.exceptions.ModelServingException: If `new_version` is set on a deployment that has not been created yet, or the backend does not support deployment versions.
+            hopsworks.client.exceptions.ModelServingException: If the running instances are not updated within `await_update`.
+
+        Example: Save as a new version and roll back
+            ```python
+            deployment.predictor.scaling_configuration.min_instances = 2
+            deployment.predictor.scaling_configuration.max_instances = 4
+            deployment.save(new_version=True)
+            deployment.rollback(1)
+            ```
+        """
+        self._serving_engine._save(self, await_update, new_version)
+
+    @public
+    @usage._method_logger
+    def get_versions(self) -> list[DeploymentVersion]:
+        """Get every configuration version this deployment has ever had, newest first.
+
+        Returns:
+            One [`DeploymentVersion`][hsml.deployment_version.DeploymentVersion] per version, with `active` set on the one the deployment runs.
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+            hopsworks.client.exceptions.ModelServingException: If the deployment has not been saved yet or the backend does not support deployment versions.
         """
-        self._serving_engine._save(self, await_update)
+        return self._serving_api._get_versions(self)
+
+    @public
+    @usage._method_logger
+    def rollback(
+        self, version: int | DeploymentVersion, await_update: int | None = 600
+    ) -> None:
+        """Make an earlier version of this deployment the active one again.
+
+        Nothing is copied: the version's files are still where they were, and it keeps its number.
+        This object is updated to the reactivated configuration.
+        Rolling back to the version that is already active does nothing.
+
+        Warning: Running instances are restarted
+            A running deployment is rolled to the version, so its pods restart and requests fail over during the rollout.
+            The API protocol, request batching, inference logging, scheduling configuration and Knative mode are kept as they are, because they are not part of a version.
+            A version that was edited in place after it was created comes back as edited, not as it was first saved.
+
+        Rolling back while a new version is updating replaces that rollout with one for the target version; the instances that were serving keep serving until it is ready.
+        An in-place edit of the active version cannot be undone this way: stop the deployment or wait for it to fail, then save the previous configuration.
+
+        Parameters:
+            version: The version to activate, as its number or as a [`DeploymentVersion`][hsml.deployment_version.DeploymentVersion].
+            await_update: If the deployment is running, awaiting time (seconds) for the running instances to be updated.
+                          If the running instances are not updated within this timespan, the call raises, while the update continues in the background.
+                          A value below 5 is rounded up to one 5-second poll.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue, including a version the deployment does not have.
+            hopsworks.client.exceptions.ModelServingException: If the deployment is starting or stopping, has not been saved yet, or the backend does not support deployment versions, or if the running instances are not updated within `await_update`.
+        """
+        if not isinstance(version, int):
+            version = version.version
+        self._serving_engine._rollback(self, version, await_update)
+
+    @public
+    @usage._method_logger
+    def set_tracing(
+        self,
+        active: bool | None = None,
+        sampling_percentage: float | None = None,
+        duration_days: int | None = None,
+    ) -> None:
+        """Switch tracing on or off, or change the share of requests it traces or how long it stays on, without restarting the deployment.
+
+        Works on a model or feature view deployment created with tracing enabled, for example `model.deploy(tracing={"enabled": True})`.
+        Turned off, the deployment records no transformation metrics and no traces, and runs no timing code.
+        The running instances apply the change within about a minute; new instances start with it.
+
+        Tracing stays on for `duration_days`, 7 by default, from when it is switched on; Hopsworks then switches it off and records the time in `tracing.expired_at`.
+        Switching it on again, or changing `duration_days` while it is on, starts a new period from now.
+        A longer period stores more traces in the online feature store, so make sure it has the space.
+
+        ```python
+        deployment.set_tracing(active=False)
+        deployment.set_tracing(active=True, sampling_percentage=50)
+        deployment.set_tracing(active=True, duration_days=30)
+        ```
+
+        Parameters:
+            active: Whether to record traces and transformation metrics; `None` keeps the current value.
+            sampling_percentage: Percentage of requests to trace, from 0 to 100, for example `0.1` for one in 1,000; `None` keeps the current value.
+            duration_days: Days tracing stays on, from 1; `None` keeps the current value.
+
+        Raises:
+            ValueError: If `sampling_percentage` is outside 0 to 100, or `duration_days` is below 1.
+            hopsworks.client.exceptions.RestAPIError: If the deployment was not created with tracing enabled, which a running deployment cannot gain: update it with tracing enabled, which restarts it.
+        """
+        DeploymentTracingConfig._validate_sampling_percentage(sampling_percentage)
+        DeploymentTracingConfig._validate_duration_days(duration_days)
+        self._predictor.tracing = DeploymentTracingConfig.from_response_json(
+            self._serving_api._set_tracing(
+                self, active, sampling_percentage, duration_days
+            )
+        )
+
+    @public
+    @usage._method_logger
+    def delete_traces(
+        self,
+        until_datetime: str | datetime | date | int | None = None,
+        batch_size: int = 1000,
+    ) -> int:
+        """Delete the deployment's traces before they expire.
+
+        A model or feature view deployment's traces are kept online for the time to live of the project's `serving_traces` feature group (`serving_tracing_online_ttl_hours`, 36 hours by default) and then expire on their own.
+        Each request deletes at most `batch_size` of their rows in one transaction, since the online feature store caps the rows one transaction can hold; the method repeats it until no rows are left.
+        An agent's traces are in the agent trace tables, and each request deletes at most `batch_size` rows from each of them.
+
+        ```python
+        deployment.delete_traces()
+        deployment.delete_traces(until_datetime=datetime.now() - timedelta(days=1))
+        ```
+
+        Parameters:
+            until_datetime: Delete the traces started before this time (for an agent, written before it), as a datetime, a date, a string such as `"2026-10-28 12:00:00"` or epoch milliseconds; a time without a timezone is taken as UTC.
+                A model or feature view deployment's trace is deleted whole, with the spans it recorded after this time.
+                `None` deletes all of them.
+            batch_size: Rows to delete per transaction (for an agent, per table), from 1 to 10000.
+
+        Returns:
+            The number of rows deleted.
+
+        Raises:
+            ValueError: If `batch_size` is outside 1 to 10000.
+            hopsworks.client.exceptions.RestAPIError: If the backend could not delete them; rows deleted before the failure stay deleted, and calling it again continues.
+        """
+        if not 1 <= batch_size <= 10000:
+            raise ValueError("batch_size must be from 1 to 10000.")
+        until_ms = util._convert_event_time_to_timestamp(until_datetime)
+        deleted = 0
+        while True:
+            batch = self._serving_api._delete_traces(self, until_ms, batch_size)
+            if batch == 0:
+                return deleted
+            deleted += batch
 
     @public
     @usage._method_logger
@@ -125,11 +297,12 @@ class Deployment:
 
         Parameters:
             await_running: Awaiting time (seconds) for the deployment to start.
-                           If the deployment has not started within this timespan, the call to this method returns while
-                           it deploys in the background.
+                           If the deployment has not started within this timespan, the call raises, while it deploys in the background.
+                           A value below 5 is rounded up to one 5-second poll.
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+            hopsworks.client.exceptions.ModelServingException: If the deployment fails to start or has not started within `await_running`.
         """
         self._serving_engine._start(self, await_status=await_running)
 
@@ -140,11 +313,12 @@ class Deployment:
 
         Parameters:
             await_stopped: Awaiting time (seconds) for the deployment to stop.
-                           If the deployment has not stopped within this timespan, the call to this method returns while
-                           it stopping in the background.
+                           If the deployment has not stopped within this timespan, the call raises, while it stops in the background.
+                           A value below 5 is rounded up to one 5-second poll.
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+            hopsworks.client.exceptions.ModelServingException: If the deployment has not stopped within `await_stopped`.
         """
         self._serving_engine._stop(self, await_status=await_stopped)
 
@@ -332,6 +506,7 @@ class Deployment:
         data: dict | InferInput = None,
         inputs: list | dict = None,
         validate: bool = True,
+        outputs: list[str | dict] | None = None,
     ) -> dict:
         """Send inference requests to the deployment.
 
@@ -341,10 +516,17 @@ class Deployment:
         against it before the request is sent, and a gRPC deployment sends them
         as one v2 tensor per field; the pod validates again regardless.
 
+        A Triton deployment speaks Open Inference Protocol v2 over REST as well as gRPC, so it takes tensors instead of rows.
+        Over REST, `data` is a complete v2 request body sent as given, and `inputs` is one tensor or a list of them, each a dictionary with `name`, `shape`, `datatype` and `data`, and optionally `parameters`.
+        The tensor names and data types are the ones the model's `config.pbtxt` declares.
+
         Parameters:
             data: Payload dictionary for the inference request including the model input(s).
             inputs: Model inputs used in the inference requests.
             validate: Whether to validate the rows against `schema` before sending.
+            outputs:
+                Output tensors to return from a Triton deployment over REST, each by name or as a dictionary with `name` and optionally `parameters`.
+                Triton returns every output when none is requested.
 
         Returns:
             Inference response.
@@ -372,9 +554,20 @@ class Deployment:
             # or using more sophisticated inference request payloads
             data = { "instances": [ my_model.input_example ], "key2": "value2" }
             predictions = my_deployment.predict(data)
+
+            # a Triton deployment takes v2 tensors named as in its config.pbtxt
+            triton_deployment = ms.get_deployment("my_triton_deployment")
+            predictions = triton_deployment.predict(
+                inputs=[
+                    {"name": "input", "shape": [1, 4], "datatype": "FP32", "data": [[5.1, 3.5, 1.4, 0.2]]}
+                ],
+                outputs=["probabilities"],
+            )
             ```
         """
-        return self._serving_engine._predict(self, data, inputs, validate=validate)
+        return self._serving_engine._predict(
+            self, data, inputs, validate=validate, outputs=outputs
+        )
 
     @public
     @usage._method_logger
@@ -955,10 +1148,75 @@ class Deployment:
         return self._predictor.get_openai_url()
 
     @public
+    def get_anthropic_url(self) -> str | None:
+        """Get the Anthropic-compatible base URL for vLLM deployments.
+
+        This is the value for `ANTHROPIC_BASE_URL`, used by Claude Code and the Anthropic SDK.
+        The deployment serves the Anthropic Messages API natively, so requests go to `url + "/v1/messages"`.
+        This method only returns a URL for LLM (vLLM) deployments, and the vLLM version must support the Messages API.
+
+        Returns:
+            The Anthropic-compatible base URL (the OpenAI-compatible URL without the trailing "/v1"), or `None` if not a LLM deployment.
+
+        Example:
+            ```python
+            deployment = ms.get_deployment("my_llm_deployment")
+            url = deployment.get_anthropic_url()
+            # url = "https://host:port/v1/project/name"
+            # Then use: url + "/v1/messages"
+            ```
+        """
+        openai_url = self.get_openai_url()
+        if openai_url is None:
+            return None
+        return openai_url.removesuffix("/v1")
+
+    @public
+    def get_openai_client(self, **kwargs: Any) -> openai.OpenAI:
+        """Get an OpenAI client that talks to this vLLM deployment only.
+
+        The client authenticates with the Hopsworks token of the current connection.
+        Pass the deployment name as `model` in each request.
+        Requires the `openai` package, installed with `pip install "hopsworks[openai]"`.
+        Keyword arguments are passed to `openai.OpenAI`, for example `timeout`, `max_retries` or `http_client`.
+        `default_headers` are merged over the authorization header set by Hopsworks.
+        `base_url` and `api_key` are set by Hopsworks and cannot be passed.
+        Without an `http_client`, certificates are verified as the main Hopsworks connection does.
+        With `hostname_verification=True`, the certificate of the inference endpoint must cover its host; otherwise pass an `http_client` with a matching CA, or one with `verify=False`.
+
+        Returns:
+            The configured OpenAI client.
+
+        Raises:
+            hopsworks.client.exceptions.ModelServingException: If the deployment is not a vLLM deployment, or no endpoint URL is available.
+            ValueError: If `base_url` or `api_key` is passed.
+            ModuleNotFoundError: If the `openai` package is not installed.
+
+        Example: Chat with this deployment
+            ```python
+            deployment = ms.get_deployment("my_llm_deployment")
+            openai_client = deployment.get_openai_client()
+            response = openai_client.chat.completions.create(
+                model=deployment.name,
+                messages=[{"role": "user", "content": "Hello"}],
+            )
+            ```
+        """
+        url = self.get_openai_url()
+        if url is None:
+            raise ModelServingException(
+                f"Deployment '{self.name}' has no OpenAI-compatible URL. "
+                "Only vLLM deployments serve one, and it requires the Istio client, "
+                "which is not set up when KServe is not installed or the Istio ingress gateway has no load balancer address."
+            )
+        return _build_openai_client(url, **kwargs)
+
+    @public
     def get_inference_url(self) -> str | None:
         """Get the KServe inference URL for standard model deployments.
 
         Returns the full URL with `:predict` suffix for KServe inference protocol.
+        A Triton deployment speaks Open Inference Protocol v2 instead, so its URL ends in `/v2/models/<name>/infer`, or in `:infer` through the Hopsworks REST API.
         This method only returns a URL for standard model deployments (non-vLLM,
         with a model attached).
 
@@ -1037,7 +1295,7 @@ class Deployment:
     @public
     @property
     def version(self):
-        """Version of the deployment."""
+        """Number of the active configuration version of the deployment."""
         return self._predictor.version
 
     @public
@@ -1188,10 +1446,6 @@ class Deployment:
         """Model server ran by the predictor."""
         return self._predictor.model_server
 
-    @model_server.setter
-    def model_server(self, model_server: str):
-        self._predictor.model_server = model_server
-
     @public
     @property
     def serving_tool(self):
@@ -1323,10 +1577,29 @@ class Deployment:
 
     @public
     @property
+    def loading_strategy(self) -> str | None:
+        """How the model server reads the model files: `'MOUNT'`, `'RUNAI_STREAMER'` or `'DOWNLOAD'`.
+
+        `None` lets Hopsworks choose on creation or keeps the stored value on an update.
+        See [`Predictor.loading_strategy`][hsml.predictor.Predictor.loading_strategy] for which model servers accept which strategy.
+        """
+        return self._predictor.loading_strategy
+
+    @loading_strategy.setter
+    def loading_strategy(self, loading_strategy: str | None):
+        self._predictor.loading_strategy = loading_strategy
+
+    @public
+    @property
     def knative_mode(self):
         """Whether the deployment runs in KServe Knative mode.
 
-        `True` selects Knative mode, `False` selects Standard mode and `None` lets the backend decide on creation or keeps the stored mode on an update.
+        Knative mode is deprecated since 5.3 and removed in 5.4.
+        Convert a deployment with `deployment.knative_mode = False; deployment.save()` while it is stopped.
+        Stop a running one first with `deployment.stop()` and start it again with `deployment.start()`, so it restarts once; a stopped one stays stopped.
+        Knative-only scaling settings are dropped and Standard defaults fill the gaps.
+
+        `True` selects Knative mode and warns, `False` selects Standard mode and `None` lets the backend decide on creation or keeps the stored mode on an update.
         See [`Predictor.knative_mode`][hsml.predictor.Predictor.knative_mode] for the full mode semantics.
 
         Info: Adds Knative mode selection, ~=5.1.0
@@ -1336,7 +1609,139 @@ class Deployment:
 
     @knative_mode.setter
     def knative_mode(self, knative_mode: bool | None):
-        self._predictor.knative_mode = knative_mode
+        if knative_mode:
+            util._warn_knative_mode_deprecated()
+        self._predictor._knative_mode = knative_mode
+
+    @public
+    @property
+    def llm_gateway(self) -> bool:
+        """The LLM gateway switch of this deployment, as stored by the backend.
+
+        It does not tell whether the deployment is served by the LLM gateway.
+        See [`Predictor.llm_gateway`][hsml.predictor.Predictor.llm_gateway].
+        Setting it only changes the local object; use [`set_llm_gateway`][hsml.deployment.Deployment.set_llm_gateway] to change an existing deployment.
+        """
+        return self._predictor.llm_gateway
+
+    @llm_gateway.setter
+    def llm_gateway(self, llm_gateway: bool):
+        self._predictor.llm_gateway = llm_gateway
+
+    @public
+    def set_llm_gateway(self, enabled: bool):
+        """Switch an existing deployment on or off the LLM gateway.
+
+        The change does not restart the deployment.
+        Requires the data owner role in the project.
+        When the backend stores the switch but cannot apply it yet, it applies it within a minute and the call logs this at INFO level.
+
+        Parameters:
+            enabled: Whether the LLM gateway serves this deployment.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+
+        Example: Take a deployment off the LLM gateway
+            ```python
+            deployment = ms.get_deployment("my_llm_deployment")
+            deployment.set_llm_gateway(False)
+            ```
+        """
+        self._serving_api._set_deployment_llm_gateway(self, enabled)
+        self._predictor.llm_gateway = enabled
+
+    @public
+    @property
+    def shared_with(self) -> dict[str, Any]:
+        """The projects this deployment is shared with through the LLM gateway.
+
+        The value is read from the backend on every access.
+        It is a dict with the keys `all_projects` (whether every project can use the deployment) and `projects` (names of the projects it is shared with).
+        """
+        return self._read_sharing()
+
+    @public
+    def share_with(
+        self,
+        projects: list[str] | str | None = None,
+        all_projects: bool | None = None,
+    ) -> dict[str, Any]:
+        """Share this deployment with other projects through the LLM gateway.
+
+        The named projects are added to the projects it is already shared with.
+        Members of a project it is shared with can run inference on it through the LLM gateway of the owning project, but cannot list, manage or call it directly.
+        Requires the data owner role in the project and sharing enabled on the cluster.
+
+        Parameters:
+            projects: Names of the projects to add.
+            all_projects: Whether to share with every project (`True`) or stop doing so (`False`).
+                Leave it unset to keep the current setting.
+                While every project is shared, no project is kept by name, so `projects` is dropped.
+
+        Returns:
+            The sharing state, as returned by [`shared_with`][hsml.deployment.Deployment.shared_with].
+
+        Raises:
+            ValueError: If neither `projects` nor `all_projects` is given.
+            hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+
+        Example: Share a deployment with one project
+            ```python
+            deployment = ms.get_deployment("my_llm_deployment")
+            deployment.share_with(projects=["other_project"])
+            ```
+        """
+        added = _as_name_list(projects)
+        if not added and all_projects is None:
+            raise ValueError("Give `projects` or `all_projects`.")
+        return self._change_sharing(all_projects, added, [])
+
+    @public
+    def unshare(
+        self,
+        projects: list[str] | str | None = None,
+        all_projects: bool = False,
+    ) -> dict[str, Any]:
+        """Stop sharing this deployment with projects.
+
+        The named projects are removed from the projects it is shared with.
+        Requires the data owner role in the project.
+
+        Parameters:
+            projects: Names of the projects to remove.
+            all_projects: Whether to stop sharing with every project.
+                Projects shared with by name stay shared with.
+
+        Returns:
+            The sharing state, as returned by [`shared_with`][hsml.deployment.Deployment.shared_with].
+
+        Raises:
+            ValueError: If neither `projects` nor `all_projects` is given.
+            hopsworks.client.exceptions.RestAPIError: In case the backend encounters an issue.
+
+        Example: Stop sharing a deployment with every project
+            ```python
+            deployment = ms.get_deployment("my_llm_deployment")
+            deployment.unshare(all_projects=True)
+            ```
+        """
+        removed = _as_name_list(projects)
+        if not removed and not all_projects:
+            raise ValueError("Give `projects` or `all_projects`.")
+        return self._change_sharing(False if all_projects else None, [], removed)
+
+    def _read_sharing(self) -> dict[str, Any]:
+        return _sharing_from_json(self._serving_api._get_deployment_sharing(self))
+
+    def _change_sharing(
+        self, all_projects: bool | None, added: list[str], removed: list[str]
+    ) -> dict[str, Any]:
+        # Applied by the backend to what it stores, so a concurrent change is never undone.
+        sharing = self._serving_api._change_deployment_sharing(
+            self, all_projects, added, removed
+        )
+        return _sharing_from_json(sharing) if sharing else self._read_sharing()
 
     @public
     @property

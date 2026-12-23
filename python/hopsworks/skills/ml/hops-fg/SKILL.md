@@ -114,11 +114,13 @@ fg = fs.get_or_create_feature_group(
 | `online_enabled=True` | Need online feature serving or real-time lookups |
 | `stream=True` | Always set when `online_enabled=True`; enables unified write API |
 | `parents=[...]` | FG is derived from other FGs — pass list of parent FG objects |
-| `statistics_config=False` | Large data volumes (see Statistics section) |
+| `statistics_config=False` | Large data volumes (see Statistics section), and every feature group written from a Python job: the Python engine computes statistics in a PySpark job after each insert |
 | `event_time="col"` | Need time-travel queries or incremental reads |
 | `embedding_index=EmbeddingIndex(...)` | FG contains vector embeddings (see Embeddings section) |
 | `offline_backfill_every_hr=N` | Schedule automatic materialization every N hours |
 | `ttl=timedelta(days=30)` | Auto-expire old rows from online store |
+| `online_config=OnlineConfig(secondary_indexes=[["a","b"]])` | Online lookups or SQL filters on non-key columns (see "Online table indexes") |
+| `online_disk=True` | Keep the online table's non-key, non-indexed columns on disk instead of in memory |
 | `time_travel_format="ICEBERG"` | Offline table format: `"DELTA"` (default), `"ICEBERG"`, `"HUDI"`, or `None` |
 | `partitioned_by=["day(event_ts)"]` | Native partition transforms (ICEBERG / HUDI only; see below) |
 | `partition_key=["col"]` | Hive-style partitioning on real columns (any format) |
@@ -126,6 +128,35 @@ fg = fs.get_or_create_feature_group(
 | `zorder_by=["a","b"]` | Z-order clustering, max 4 columns (ICEBERG / HUDI only) |
 | `sort_order=["a asc","b desc"]` | Persistent Iceberg write sort order (ICEBERG only) |
 | `bucket_index={"field":"id","num_buckets":16}` | Hudi bucket index (HUDI only) |
+
+### Online table indexes
+
+The online table (RonDB) is indexed on its primary key only, unless you declare more indexes when you create the feature group:
+
+```python
+from hsfs.online_config import OnlineConfig
+
+fg = fs.create_feature_group(
+    name="transactions",
+    version=1,
+    primary_key=["cc_num", "tid"],
+    event_time="event_time",
+    online_enabled=True,
+    stream=True,
+    online_config=OnlineConfig(
+        primary_key_index_type="ORDERED",  # "HASH" or "ORDERED"
+        secondary_indexes=[["cc_num", "event_time"], ["merchant"]],
+    ),
+)
+```
+
+- `secondary_indexes` is a list of column lists; each inner list is one index, named `idx_<col1>_<col2>...`, and the name must fit in 64 characters.
+- `primary_key_index_type="ORDERED"` adds an ordered index to the primary key, so a prefix of it (`cc_num` alone above) is a range lookup; `"HASH"` serves only exact full-key lookups.
+  With `ttl` set, ordered is the default.
+- Indexes are set when the online table is created and cannot be added later: to add one, create a new version of the feature group.
+- A column stored online as `text` or `blob`, such as a `string` with very long values, cannot be indexed.
+- Indexed and primary key columns always stay in memory, even with `online_disk=True`, so each index costs memory per row.
+- `online_config` also takes a dict: `{"secondary_indexes": [["merchant"]]}`.
 
 ---
 
@@ -149,7 +180,10 @@ combination:
 Rules that bite:
 
 - **Iceberg hidden partitioning is invisible in the schema.** `hops fg features` shows a blank PARTITION column and the UI no partition key even though the table *is* partitioned. Check `fg.get_partition_spec()`, not the column list.
-- **The whole Iceberg write path needs a JVM** (PyIceberg reaches HopsFS through JNI `libhdfs`), including the empty first commit, so an Iceberg feature pipeline is a **PYSPARK job**, not a Python one. Spark Connect (the terminal) cannot create Iceberg tables or run Delta upserts either; see **hops-spark**.
+- **Iceberg writes to HopsFS from the Python engine go through PyArrow, which loads libjvm and libhdfs.**
+  That fails in agent task pods, which are not set up for libhdfs, and in environments built on `minimal-inference-pipeline` or `python-agent-pipeline`, which have no JVM.
+  From those, run the write as a separate `PYTHON` job on `python-feature-pipeline` or a clone of it, or as a `PYSPARK` job.
+  Spark Connect (the Spark terminal) cannot create Iceberg tables or run Delta upserts either; see **hops-spark**.
 - **Delta cannot partition and liquid-cluster at once.** Either derive a day column and cluster on both, or switch to Iceberg (`partitioned_by` + `zorder_by`). Say which trade-off you took.
 
 Grammar, per-format behaviour, inspection (`get_partition_spec`, `get_clustering_columns`, `update_clustering`), and the shuffle-manager caveat: [references/table-layout.md](references/table-layout.md). Diagnosing an existing table: **hops-table-maintenance**.
@@ -343,6 +377,9 @@ fg = fs.get_or_create_feature_group(
 )
 ```
 
+Index options are fixed at creation and default to OpenSearch's, which suit most indexes up to a few million vectors.
+For recall, memory or scale (`m`, `ef_construction`, `ef_search`, `engine`, `mode`, `compression_level`, and `num_shards`/`num_replicas` on a named index), see [references/vector-search-tuning.md](references/vector-search-tuning.md).
+
 ---
 
 ## Reading Feature Groups
@@ -423,6 +460,9 @@ results = fg.find_neighbors(
 )
 ```
 
+Per search: `ef_search` trades latency for recall, `max_distance` or `min_score` return every neighbor within a bound (at most `k`), and `exact=True` scores every filtered row for the true nearest neighbors.
+The same arguments work on `fv.find_neighbors`; details in [references/vector-search-tuning.md](references/vector-search-tuning.md).
+
 ---
 
 ## Deleting Rows from a Feature Group
@@ -456,6 +496,7 @@ fg.remove_rows(rows_to_delete)
 
 **Confirm before deleting.** `fg.delete()` (CLI `hops fg delete <name> --version N --yes`) drops the feature group and all its data irreversibly; confirm the exact name and version with the user first.
 Never tear down a feature group you created as a side effect — temp or test ones included — unless the user asked; default to keeping resources.
+On an S3, GCS or Glue data source, `fg.delete(delete_data=False)` (CLI `--keep-data`, Hopsworks 5.3+) keeps the objects under its path and its Glue table; a feature group created later at the same location (the same name and version only with the default path) reads and writes that kept table, with its Hopsworks commit history, statistics and online data starting empty, and `insert(overwrite=True)` deletes it.
 
 ---
 

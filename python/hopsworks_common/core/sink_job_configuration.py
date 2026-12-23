@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 from datetime import datetime, timezone
 from enum import Enum
@@ -222,24 +224,32 @@ class LoadingConfig:
         incremental_config = json_decamelized.get("incremental_loading_config")
         full_load_config = json_decamelized.get("full_load_config")
 
+        loading_strategy = json_decamelized.get(
+            "loading_strategy", LoadingStrategy.FULL_LOAD.value
+        )
         source_cursor_field = None
         initial_value = None
         rest_filter_param = None
         if incremental_config:
             source_cursor_field = incremental_config.get("source_cursor_field")
             rest_filter_param = incremental_config.get("rest_filter_param")
-            if "initial_value" in incremental_config:
+            # A date strategy starts from `initialIngestionDate`, the others from `initialValue`.
+            # A dict changed from one strategy to another still holds the other start, which is not read: a null start stays null, and the backend then starts from the beginning.
+            # A date written as `initialValue`, the name the constructor gives it, is taken when the dict has no `initialIngestionDate` at all.
+            is_date = loading_strategy in (
+                LoadingStrategy.INCREMENTAL_DATE,
+                LoadingStrategy.INCREMENTAL_DATE.value,
+            )
+            if is_date and "initial_ingestion_date" in incremental_config:
+                initial_value = incremental_config["initial_ingestion_date"]
+            else:
                 initial_value = incremental_config.get("initial_value")
-            elif "initial_ingestion_date" in incremental_config:
-                initial_value = incremental_config.get("initial_ingestion_date")
         elif full_load_config:
             source_cursor_field = full_load_config.get("source_cursor_field")
             initial_value = full_load_config.get("initial_value")
 
         return cls(
-            loading_strategy=json_decamelized.get(
-                "loading_strategy", LoadingStrategy.FULL_LOAD.value
-            ),
+            loading_strategy=loading_strategy,
             source_cursor_field=source_cursor_field,
             initial_value=initial_value,
             rest_filter_param=rest_filter_param,
@@ -249,19 +259,84 @@ class LoadingConfig:
         return humps.decamelize(self.to_dict())
 
 
+def _file_columns_to_dict(
+    file_columns: Sequence[str | dict] | None, files_directory: str | None
+) -> dict | None:
+    """The `fileColumns` of a SQL Server ingestion, or None when neither argument is set.
+
+    A column given by name stores its path in the feature of its lower-case name and its size in `<feature>_size`, as the table data read creates them.
+    """
+    if not file_columns and files_directory is None:
+        return None
+    columns = []
+    for entry in file_columns or []:
+        spec = humps.decamelize(
+            {"source_column": entry} if isinstance(entry, str) else dict(entry)
+        )
+        source = spec.get("source_column")
+        if not source:
+            raise ValueError("Each file_columns entry must name a source_column.")
+        path = spec.get("path_feature") or source.lower()
+        columns.append(
+            {
+                "sourceColumn": source,
+                "pathFeature": path,
+                "sizeFeature": spec.get("size_feature") or f"{path}_size",
+            }
+        )
+    return {"directory": files_directory, "columns": columns}
+
+
+def _file_columns_from_dict(value: dict | None) -> tuple[list[dict] | None, str | None]:
+    if not value:
+        return None, None
+    spec = humps.decamelize(value)
+    columns = [
+        {
+            "source_column": c.get("source_column"),
+            "path_feature": c.get("path_feature"),
+            "size_feature": c.get("size_feature"),
+        }
+        for c in spec.get("columns") or []
+    ]
+    return columns or None, spec.get("directory")
+
+
+def _recording_named_arguments(init):
+    """Have `init` record in `self._named` the arguments its caller passed a value for.
+
+    A value the caller passed that equals the default cannot otherwise be told from an argument left out, and a multi-table job treats the two differently: the first is that table's setting, the second inherits the job's.
+    A setting assigned afterwards is recorded by its setter (`_note`).
+    """
+    signature = inspect.signature(init)
+
+    @functools.wraps(init)
+    def wrapper(self, *args, **kwargs):
+        passed = signature.bind(self, *args, **kwargs).arguments
+        init(self, *args, **kwargs)
+        self._named = frozenset(
+            name
+            for name, value in passed.items()
+            if name != "self" and value is not None
+        )
+
+    return wrapper
+
+
 @public("hopsworks.core.SinkJobConfiguration")
 class SinkJobConfiguration:
     DTO_TYPE = "ingestionJobConfiguration"
     DEFAULT_ENVIRONMENT_NAME = "dlthub-ingestion-pipeline"
 
+    @_recording_named_arguments
     def __init__(
         self,
         name: str | None = None,
         environment_name: str | None = DEFAULT_ENVIRONMENT_NAME,
         transform_script_path: str | None = None,
         write_mode: WriteMode | str | None = WriteMode.APPEND,
-        batch_size: int | None = 100000,
-        sql_source_fetch_chunk_size: int | None = 50000,
+        batch_size: int | None = None,
+        sql_source_fetch_chunk_size: int | None = None,
         source_read_workers: int | None = 1,
         data_processing_workers: int | None = 1,
         max_upload_batch_size_mb: int | None = 128,
@@ -272,6 +347,8 @@ class SinkJobConfiguration:
         schedule_config: JobSchedule | dict | None = None,
         targets: Sequence[TableIngestionTarget] | None = None,
         table_parallelism: int | None = 1,
+        file_columns: Sequence[str | dict] | None = None,
+        files_directory: str | None = None,
     ):
         self._name = name
         self._environment_name = environment_name
@@ -307,18 +384,37 @@ class SinkJobConfiguration:
         # pod per table, up to table_parallelism tables at a time
         self._targets = list(targets) if targets else None
         self._table_parallelism = table_parallelism
+        self._file_columns = list(file_columns) if file_columns else None
+        self._files_directory = files_directory
 
     def to_dict(self):
         if self._targets:
             return self._to_multi_table_dict()
+        result = self._single_table_dict()
+        file_columns = _file_columns_to_dict(self._file_columns, self._files_directory)
+        if file_columns is not None:
+            result["fileColumns"] = file_columns
+        return result
+
+    def _batch_size_fields(self) -> dict:
+        # Unset sizes are left out rather than sent as null: the server then picks the
+        # default for the source, and an older server keeps its field initialisers
+        # instead of a null that its run config rejects.
+        fields = {}
+        if self._batch_size is not None:
+            fields["batchSize"] = self._batch_size
+        if self._sql_source_fetch_chunk_size is not None:
+            fields["sqlSourceFetchChunkSize"] = self._sql_source_fetch_chunk_size
+        return fields
+
+    def _single_table_dict(self):
         return {
+            **self._batch_size_fields(),
             "type": self.DTO_TYPE,
             "name": self._name,
             "environmentName": self._environment_name,
             "transformScriptPath": self._transform_script_path,
             "writeMode": self._write_mode.value,
-            "batchSize": self._batch_size,
-            "sqlSourceFetchChunkSize": self._sql_source_fetch_chunk_size,
             "sourceReadWorkers": self._source_read_workers,
             "dataProcessingWorkers": self._data_processing_workers,
             "maxUploadBatchSizeMB": self._max_upload_batch_size_mb,
@@ -352,13 +448,12 @@ class SinkJobConfiguration:
         # the defaults the backend applies to any target that does not override
         # them; feature group, loading config and column mappings are per-target.
         return {
+            **self._batch_size_fields(),
             "type": self.DTO_TYPE,
             "name": self._name,
             "environmentName": self._environment_name,
             "transformScriptPath": self._transform_script_path,
             "writeMode": self._write_mode.value,
-            "batchSize": self._batch_size,
-            "sqlSourceFetchChunkSize": self._sql_source_fetch_chunk_size,
             "sourceReadWorkers": self._source_read_workers,
             "dataProcessingWorkers": self._data_processing_workers,
             "maxUploadBatchSizeMB": self._max_upload_batch_size_mb,
@@ -396,6 +491,34 @@ class SinkJobConfiguration:
     @table_parallelism.setter
     def table_parallelism(self, table_parallelism: int | None) -> None:
         self._table_parallelism = table_parallelism
+
+    @public
+    @property
+    def file_columns(self) -> list[str | dict] | None:
+        """SQL Server `varbinary(max)` or `image` columns stored as files in HopsFS, besides the FILESTREAM columns.
+
+        Each entry is a column name, or a dict with `source_column` and optionally `path_feature` and `size_feature`.
+        The feature group holds each file's full path in the path feature and its length in bytes in the size feature.
+        Incremental ingestion with file columns needs the `MERGE` write mode.
+        """
+        return self._file_columns
+
+    @file_columns.setter
+    def file_columns(self, file_columns: Sequence[str | dict] | None) -> None:
+        self._file_columns = list(file_columns) if file_columns else None
+
+    @public
+    @property
+    def files_directory(self) -> str | None:
+        """The project directory the files of the file columns are written to.
+
+        Defaults to `Resources/<data source>/<database>/<schema>/<table>`.
+        """
+        return self._files_directory
+
+    @files_directory.setter
+    def files_directory(self, files_directory: str | None) -> None:
+        self._files_directory = files_directory
 
     @staticmethod
     def _normalize_column_mapping(mapping):
@@ -440,8 +563,10 @@ class SinkJobConfiguration:
     @classmethod
     def from_response_json(cls, json_dict):
         json_decamelized = humps.decamelize(json_dict)
+        loading_config_given = json_decamelized.get("loading_config")
+        # A config whose loading config was cleared serializes it as null.
         loading_config = LoadingConfig.from_response_json(
-            json_decamelized.get("loading_config", {})
+            {} if loading_config_given is None else loading_config_given
         )
         column_mappings = [
             FeatureColumnMapping.from_response_json(mapping)
@@ -449,15 +574,18 @@ class SinkJobConfiguration:
         ]
         job_schedule = json_decamelized.get("job_schedule", None)
         endpoint_config = json_dict.get("endpointConfig", None)
-        return SinkJobConfiguration(
+        file_columns, files_directory = _file_columns_from_dict(
+            json_dict.get("fileColumns")
+        )
+        config = SinkJobConfiguration(
             environment_name=json_decamelized.get(
                 "environment_name", cls.DEFAULT_ENVIRONMENT_NAME
             ),
             transform_script_path=json_decamelized.get("transform_script_path"),
             write_mode=json_decamelized.get("write_mode", WriteMode.APPEND.value),
-            batch_size=json_decamelized.get("batch_size", 100000),
+            batch_size=json_decamelized.get("batch_size"),
             sql_source_fetch_chunk_size=json_decamelized.get(
-                "sql_source_fetch_chunk_size", 50000
+                "sql_source_fetch_chunk_size"
             ),
             source_read_workers=json_decamelized.get("source_read_workers", 1),
             data_processing_workers=json_decamelized.get("data_processing_workers", 1),
@@ -478,7 +606,30 @@ class SinkJobConfiguration:
             schedule_config=(
                 JobSchedule.from_response_json(job_schedule) if job_schedule else None
             ),
+            file_columns=file_columns,
+            files_directory=files_directory,
         )
+        # Only what the response holds was chosen: the rest are the defaults filled in above.
+        # A dict from `to_dict()` holds every setting, so it names them all.
+        config._named = frozenset(
+            name for name in config._named if json_decamelized.get(name) is not None
+        )
+        if "loading_config" in json_decamelized and loading_config_given is None:
+            # Cleared, which the constructor reads as the default: it stays cleared, so that writing the config out and reading it again never states a loading strategy nobody chose.
+            config._loading_config = None
+        return config
+
+    def _note(self, setting: str, value) -> None:
+        """Record that `setting` was given a value after construction, or with None that it was cleared.
+
+        The constructor records its own arguments once it returns, so what the setters note while it runs is replaced.
+        """
+        named = set(getattr(self, "_named", ()))
+        if value is None:
+            named.discard(setting)
+        else:
+            named.add(setting)
+        self._named = frozenset(named)
 
     def _set_extra_params(self, **kwargs) -> None:
         self._featuregroup_id = kwargs.get("featuregroup_id")
@@ -500,15 +651,26 @@ class SinkJobConfiguration:
     @public
     @property
     def batch_size(self) -> int | None:
+        """Rows written to the feature group per batch.
+
+        When unset, the server picks a default for the source: 800 rows for REST, CRM and Google Sheets sources, which return rows slowly, and 100000 rows for the others.
+        For REST, CRM and Google Sheets sources the job writes while it reads, once this many rows have been read or after 60 seconds, whichever comes first.
+        """
         return self._batch_size
 
     @batch_size.setter
     def batch_size(self, batch_size: int | None) -> None:
         self._batch_size = batch_size
+        self._note("batch_size", batch_size)
 
     @public
     @property
     def sql_source_fetch_chunk_size(self) -> int | None:
+        """Rows read from the source per chunk, for SQL sources only.
+
+        Other sources are read page by page and ignore it.
+        When unset, the server uses 50000 rows for SQL sources.
+        """
         return self._sql_source_fetch_chunk_size
 
     @sql_source_fetch_chunk_size.setter
@@ -516,6 +678,7 @@ class SinkJobConfiguration:
         self, sql_source_fetch_chunk_size: int | None
     ) -> None:
         self._sql_source_fetch_chunk_size = sql_source_fetch_chunk_size
+        self._note("sql_source_fetch_chunk_size", sql_source_fetch_chunk_size)
 
     @public
     @property
@@ -525,6 +688,7 @@ class SinkJobConfiguration:
     @source_read_workers.setter
     def source_read_workers(self, source_read_workers: int | None) -> None:
         self._source_read_workers = source_read_workers
+        self._note("source_read_workers", source_read_workers)
 
     @public
     @property
@@ -534,6 +698,7 @@ class SinkJobConfiguration:
     @data_processing_workers.setter
     def data_processing_workers(self, data_processing_workers: int | None) -> None:
         self._data_processing_workers = data_processing_workers
+        self._note("data_processing_workers", data_processing_workers)
 
     @public
     @property
@@ -543,6 +708,7 @@ class SinkJobConfiguration:
     @max_upload_batch_size_mb.setter
     def max_upload_batch_size_mb(self, max_upload_batch_size_mb: int | None) -> None:
         self._max_upload_batch_size_mb = max_upload_batch_size_mb
+        self._note("max_upload_batch_size_mb", max_upload_batch_size_mb)
 
     @public
     @property
@@ -552,6 +718,7 @@ class SinkJobConfiguration:
     @sql_table_num_partitions.setter
     def sql_table_num_partitions(self, sql_table_num_partitions: int | None) -> None:
         self._sql_table_num_partitions = sql_table_num_partitions
+        self._note("sql_table_num_partitions", sql_table_num_partitions)
 
     @public
     @property
@@ -561,6 +728,7 @@ class SinkJobConfiguration:
     @loading_config.setter
     def loading_config(self, loading_config: LoadingConfig | dict | None) -> None:
         self._loading_config = loading_config
+        self._note("loading_config", loading_config)
 
     @public
     @property
@@ -603,6 +771,7 @@ class SinkJobConfiguration:
     @transform_script_path.setter
     def transform_script_path(self, transform_script_path: str | None) -> None:
         self._transform_script_path = transform_script_path
+        self._note("transform_script_path", transform_script_path)
 
     @public
     @property
@@ -628,6 +797,8 @@ class SinkJobConfiguration:
                 "write_mode must be a WriteMode or str, "
                 f"got {type(write_mode).__name__}."
             )
+        # Only once the value is accepted: a refused one must leave the config as it was.
+        self._note("write_mode", write_mode)
 
     @public
     @property
@@ -668,7 +839,10 @@ class TableIngestionTarget:
         data_processing_workers: Per-target number of data processing workers.
         resource_config: Per-target worker pod resources, e.g.
             `{"cores": 2, "memory": 4096}`.
+            An ingestion worker needs at least 2048 MB to start and log in to Hopsworks: saving the job with a lower `memory` fails.
         endpoint_config: Per-target REST endpoint configuration.
+        file_columns: SQL Server `varbinary(max)` or `image` columns of this table stored as files, besides its FILESTREAM columns; see `SinkJobConfiguration.file_columns`.
+        files_directory: The project directory this table's files are written to.
     """
 
     def __init__(
@@ -689,6 +863,8 @@ class TableIngestionTarget:
         data_processing_workers: int | None = None,
         resource_config: dict | None = None,
         endpoint_config: dict | RestEndpointConfig | None = None,
+        file_columns: Sequence[str | dict] | None = None,
+        files_directory: str | None = None,
     ):
         resolved_id = feature_group_id
         if feature_group is not None:
@@ -725,6 +901,8 @@ class TableIngestionTarget:
             if isinstance(endpoint_config, dict)
             else endpoint_config
         )
+        self._file_columns = list(file_columns) if file_columns else None
+        self._files_directory = files_directory
 
     def to_dict(self):
         target = {
@@ -762,6 +940,9 @@ class TableIngestionTarget:
                 if hasattr(self._endpoint_config, "to_dict")
                 else self._endpoint_config
             )
+        file_columns = _file_columns_to_dict(self._file_columns, self._files_directory)
+        if file_columns is not None:
+            target["fileColumns"] = file_columns
         return target
 
     def json(self):
@@ -771,6 +952,9 @@ class TableIngestionTarget:
     def from_response_json(cls, json_dict):
         json_decamelized = humps.decamelize(json_dict)
         loading_config = json_decamelized.get("loading_config")
+        file_columns, files_directory = _file_columns_from_dict(
+            json_dict.get("fileColumns")
+        )
         return cls(
             feature_group_id=json_decamelized.get("featuregroup_id"),
             enabled=json_decamelized.get("enabled", True),
@@ -796,4 +980,6 @@ class TableIngestionTarget:
             data_processing_workers=json_decamelized.get("data_processing_workers"),
             resource_config=json_decamelized.get("resource_config"),
             endpoint_config=json_decamelized.get("endpoint_config"),
+            file_columns=file_columns,
+            files_directory=files_directory,
         )

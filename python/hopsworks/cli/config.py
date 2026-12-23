@@ -6,19 +6,21 @@ legacy ``REST_ENDPOINT``/``HOPSWORKS_API_KEY``/``PROJECT_NAME`` env vars kept
 for back-compat with existing Hopsworks terminal pods, the TOML file, and the
 SDK's SaaS key cache at ``~/.{username}_hopsworks_app/.hw_api_key``.
 
-Internal mode is detected when ``REST_ENDPOINT`` is set and
-``$SECRETS_DIR/token.jwt`` is readable — in that case the SDK authenticates
-from the JWT directly and the CLI never writes ``~/.hops.toml``.
+Internal mode is detected when both ``REST_ENDPOINT`` and ``SECRETS_DIR`` are
+set. The SDK uses the mounted ``token.jwt`` or, in a serving pod, ``api.key``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import os
 import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 
 if sys.version_info >= (3, 11):
@@ -26,7 +28,12 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover - 3.10 path
     import tomli as tomllib
 
+import click
 import tomli_w
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 _logger = logging.getLogger(__name__)
@@ -34,6 +41,14 @@ _logger = logging.getLogger(__name__)
 DEFAULT_HOST = "https://eu-west.cloud.hopsworks.ai"
 CONFIG_PATH = Path.home() / ".hops.toml"
 LEGACY_YAML_PATH = Path.home() / ".hops" / "config"
+# What a saved login holds for its own cluster, never to be sent to another host.
+_CLUSTER_FIELDS = (
+    "api_key",
+    "api_key_name",
+    "project",
+    "project_id",
+    "feature_store_id",
+)
 
 
 @dataclasses.dataclass
@@ -43,7 +58,7 @@ class HopsConfig:
     Fields are populated by ``load()`` from the precedence chain documented at
     module level.
     The ``internal`` flag is set when the process is running inside a Hopsworks
-    pod and auth uses the mounted JWT instead of an API key.
+    pod and the SDK reads its mounted credentials.
     The ``hostname_verification`` flag mirrors the SDK's
     ``hopsworks.login(hostname_verification=...)`` argument: ``True`` verifies
     the Hopsworks TLS certificate, ``False`` (the default) skips verification so
@@ -53,6 +68,9 @@ class HopsConfig:
     rather than the default. ``hops sql`` reads it to verify the Trino coordinator
     by default while still honouring an explicit ``--no-verify``; the REST/login
     path always uses ``hostname_verification`` directly and stays off by default.
+    ``saved_host`` is the host of the saved login, and ``saved`` holds its values of the fields no flag or environment variable set; they apply while the host in use is ``saved_host``.
+    ``saved_hostname_verification`` is the setting ``save()`` writes when it is on: the saved one, or the one ``hops login`` was given.
+    The environment and the root flag change ``hostname_verification`` for one run only.
     """
 
     host: str | None = None
@@ -65,6 +83,49 @@ class HopsConfig:
     internal: bool = False
     hostname_verification: bool = False
     hostname_verification_explicit: bool = False
+    saved_hostname_verification: bool | None = None
+    saved_host: str | None = None
+    saved: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def use_host(self, host: str | None) -> None:
+        """Point at ``host``, without the saved login's key, project and ids when the login is another cluster's.
+
+        A key, project or id given by a flag or the environment is kept.
+
+        Args:
+            host: The host to use.
+        """
+        self.host = host
+        another = self.on_another_host()
+        for name, value in self.saved.items():
+            setattr(self, name, None if another else value)
+
+    def on_another_host(self) -> bool:
+        """Whether the host in use is not the saved login's.
+
+        Returns:
+            True when both are set and name different clusters.
+        """
+        from hopsworks.cli import auth
+
+        if not self.host or not self.saved_host:
+            return False
+        try:
+            saved_endpoint = auth._endpoint(self.saved_host)
+        except (click.BadParameter, ValueError):
+            # Older versions could save a malformed host. Its credentials have no known destination.
+            return True
+        return auth._connection_endpoint(self.host) != saved_endpoint
+
+    def override(self, name: str, value: Any) -> None:
+        """Set the field ``name`` from a flag or the environment, so it is no longer the saved login's.
+
+        Args:
+            name: The field.
+            value: Its value.
+        """
+        setattr(self, name, value)
+        self.saved.pop(name, None)
 
     def mode(self) -> str:
         """Describe which auth mode the CLI is operating in.
@@ -78,8 +139,8 @@ class HopsConfig:
         """Check whether enough credentials are available to call ``hopsworks.login()``.
 
         Internal mode counts as authenticated regardless of cached fields:
-        the SDK will read ``REST_ENDPOINT`` and ``$SECRETS_DIR/token.jwt``
-        from the pod environment when invoked with no args. External mode
+        the SDK will use ``REST_ENDPOINT`` and the mounted JWT or API key
+        when invoked without external credentials. External mode
         needs both ``host`` and a non-empty API key.
 
         Returns:
@@ -105,9 +166,78 @@ def _detect_internal() -> tuple[bool, str | None]:
         return False, None
     token_path = Path(secrets_dir) / "token.jwt"
     try:
-        return True, token_path.read_text().strip()
+        return True, token_path.read_text(encoding="utf-8").strip()
     except OSError:
         return True, None
+
+
+def _try_lock(fd: int) -> bool:
+    """Take the operating system's lock on `fd` without waiting; False when another process holds it."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def _locked(wait: float = 10.0) -> Iterator[None]:
+    """Hold the config file's lock, so one read-modify-replace of it ends before the next one reads it.
+
+    The lock is the operating system's lock on a file next to the config file, so it ends with the process holding it.
+
+    Args:
+        wait: How many seconds to wait for another writer.
+
+    Raises:
+        click.ClickException: Another writer held the lock for longer than `wait`.
+    """
+    lock = CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while not _try_lock(fd):
+            if time.monotonic() > deadline:
+                raise click.ClickException(
+                    f"{lock} is held by another hops command; try again"
+                )
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+def _write_toml(content: dict[str, Any]) -> None:
+    """Replace the config file with ``content``, readable by its owner alone.
+
+    The file is created aside, with mode 0o600 and a name no other writer uses, and renamed over the old one.
+    So the key is never readable by others, even when the old file was.
+    Hold `_locked` from reading the file until this returns, or a concurrent update is lost.
+    """
+    fd, tmp = tempfile.mkstemp(
+        dir=CONFIG_PATH.parent, prefix=f"{CONFIG_PATH.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            tomli_w.dump(content, f)
+        os.replace(tmp, CONFIG_PATH)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -134,7 +264,7 @@ def _migrate_legacy_yaml() -> dict[str, Any]:
 
     data: dict[str, Any] = {}
     try:
-        for raw in LEGACY_YAML_PATH.read_text().splitlines():
+        for raw in LEGACY_YAML_PATH.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or ":" not in line:
                 continue
@@ -228,9 +358,16 @@ def load(
         cfg.project = file_data.get("project") or None
         cfg.project_id = file_data.get("project_id")
         cfg.feature_store_id = file_data.get("feature_store_id")
+        cfg.saved_host = cfg.host
+        cfg.saved = {
+            name: getattr(cfg, name)
+            for name in _CLUSTER_FIELDS
+            if getattr(cfg, name) is not None
+        }
         if "hostname_verification" in file_data:
             cfg.hostname_verification = bool(file_data.get("hostname_verification"))
             cfg.hostname_verification_explicit = True
+            cfg.saved_hostname_verification = cfg.hostname_verification
 
     env_host = os.environ.get("HOPSWORKS_HOST") or os.environ.get("REST_ENDPOINT")
     env_api_key = os.environ.get("HOPSWORKS_API_KEY")
@@ -240,15 +377,17 @@ def load(
     if env_host:
         cfg.host = env_host
     if env_api_key:
-        cfg.api_key = env_api_key
+        cfg.override("api_key", env_api_key)
     if env_project:
-        cfg.project = env_project
+        cfg.override("project", env_project)
     if env_project_id and env_project_id.isdigit():
-        cfg.project_id = int(env_project_id)
+        cfg.override("project_id", int(env_project_id))
 
-    return _apply_overrides(
+    cfg = _apply_overrides(
         cfg, flag_host, flag_api_key, flag_project, flag_hostname_verification
     )
+    cfg.use_host(cfg.host)
+    return cfg
 
 
 def _apply_overrides(
@@ -261,9 +400,9 @@ def _apply_overrides(
     if flag_host:
         cfg.host = flag_host
     if flag_api_key:
-        cfg.api_key = flag_api_key
+        cfg.override("api_key", flag_api_key)
     if flag_project:
-        cfg.project = flag_project
+        cfg.override("project", flag_project)
     # Hostname verification precedence: CLI flag > HOPSWORKS_HOSTNAME_VERIFICATION
     # env var > saved file value > default (off).
     # The env var is applied here (not only in the external branch) so it is
@@ -289,31 +428,24 @@ def save(cfg: HopsConfig, profile: str = "default") -> None:
         cfg: The config object to persist.
         profile: TOML table to write into.
     """
-    existing = _read_toml(CONFIG_PATH)
-    payload = {
-        k: v
-        for k, v in {
-            "host": cfg.host,
-            "api_key": cfg.api_key,
-            "api_key_name": cfg.api_key_name,
-            "project": cfg.project,
-            "project_id": cfg.project_id,
-            "feature_store_id": cfg.feature_store_id,
-            # Written only when enabled: off is the default, so persisting it
-            # would add a line to every existing user's config on resave.
-            "hostname_verification": cfg.hostname_verification or None,
-        }.items()
-        if v is not None
-    }
-    existing[profile] = payload
+    from hopsworks.cli import auth
 
-    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    # Open with O_CREAT|O_WRONLY|O_TRUNC and mode 0o600 so the secret is
-    # never world-readable even between open() and chmod().
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        tomli_w.dump(existing, f)
-    os.replace(tmp, CONFIG_PATH)
+    values = {
+        "host": auth.connection_host(cfg.host) if cfg.host else None,
+        "api_key": cfg.api_key,
+        "api_key_name": cfg.api_key_name,
+        "project": cfg.project,
+        "project_id": cfg.project_id,
+        "feature_store_id": cfg.feature_store_id,
+        # Written only when on: off is the default, and a saved false would count as an explicit choice of it.
+        "hostname_verification": cfg.saved_hostname_verification or None,
+    }
+    with _locked():
+        existing = _read_toml(CONFIG_PATH)
+        existing[profile] = {
+            key: value for key, value in values.items() if value is not None
+        }
+        _write_toml(existing)
 
 
 def clear(profile: str = "default") -> None:
@@ -322,16 +454,11 @@ def clear(profile: str = "default") -> None:
     Args:
         profile: TOML table to remove.
     """
-    existing = _read_toml(CONFIG_PATH)
-    if profile in existing:
-        del existing[profile]
-    if not existing:
-        CONFIG_PATH.unlink(missing_ok=True)
-        return
-    tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
-    # Open with O_CREAT|O_WRONLY|O_TRUNC and mode 0o600 so the secret is
-    # never world-readable even between open() and chmod().
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        tomli_w.dump(existing, f)
-    os.replace(tmp, CONFIG_PATH)
+    with _locked():
+        existing = _read_toml(CONFIG_PATH)
+        if profile in existing:
+            del existing[profile]
+        if not existing:
+            CONFIG_PATH.unlink(missing_ok=True)
+            return
+        _write_toml(existing)

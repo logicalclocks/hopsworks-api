@@ -28,6 +28,11 @@ if TYPE_CHECKING:
     from urllib.parse import ParseResult
 
 
+def _authority(host: str) -> str:
+    """A host as it stands in a URL or a gRPC target: an IPv6 address in brackets."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
 @also_available_as("hsml.client.istio.external.Client")
 class Client(istio.Client):
     def __init__(
@@ -39,11 +44,16 @@ class Client(istio.Client):
         hostname_verification=None,
         trust_store_path=None,
         scheme="http",
+        url=None,
     ):
-        """Initializes a client in an external environment such as AWS Sagemaker."""
+        """Initializes a client in an external environment such as AWS Sagemaker.
+
+        `url` is the base URL Hopsworks states for the endpoint; without it (a Hopsworks older than 5.3) the URL is put together from the scheme, the host and the port.
+        """
         self._host = host
         self._port = port
-        self._base_url = f"{scheme}://{self._host}:{str(self._port)}"
+        self._scheme = scheme
+        self._base_url = url or f"{scheme}://{_authority(host)}:{str(self._port)}"
         self._project_name = project
 
         self._auth = auth.ApiKeyAuth(api_key_value)

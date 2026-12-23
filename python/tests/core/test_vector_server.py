@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import asyncio
 from copy import deepcopy
 from datetime import datetime
 from types import SimpleNamespace
@@ -190,6 +191,147 @@ class TestVectorServer:
 
         assert server._handle_timestamp_based_on_dtype(timestamp_value) == expected
 
+    def _echo_server(self, mocker):
+        server = VectorServer.__new__(VectorServer)
+        server._on_demand_feature_names = []
+        server._untransformed_feature_vector_col_name = ["tid", "cc_num", "amount"]
+        mocker.patch.object(
+            VectorServer,
+            "_required_feature_names",
+            new_callable=PropertyMock,
+            return_value={"tid", "cc_num", "amount"},
+        )
+        mocker.patch.object(
+            VectorServer,
+            "return_feature_value_handlers",
+            new_callable=PropertyMock,
+            return_value={},
+        )
+        mocker.patch.object(
+            VectorServer,
+            "model_dependent_transformation_functions",
+            new_callable=PropertyMock,
+            return_value=[],
+        )
+        mocker.patch.object(
+            VectorServer,
+            "on_demand_transformation_functions",
+            new_callable=PropertyMock,
+            return_value=[],
+        )
+        mocker.patch.object(
+            VectorServer,
+            "_all_features_on_demand",
+            new_callable=PropertyMock,
+            return_value=False,
+        )
+        mocker.patch.object(
+            VectorServer,
+            "required_serving_keys",
+            new_callable=PropertyMock,
+            return_value=["tid", "cc_num"],
+        )
+        return server
+
+    def _assemble(self, server, result_dict, entry, allow_missing, passed_values=None):
+        return server._assemble_feature_vector(
+            result_dict=result_dict,
+            passed_values=passed_values,
+            vector_db_result=None,
+            allow_missing=allow_missing,
+            client="sql",
+            transform=False,
+            on_demand_features=False,
+            entry=entry,
+        )
+
+    def test_assemble_echoes_entry_key_missing_from_lookup(self, mocker):
+        server = self._echo_server(mocker)
+
+        vector = self._assemble(
+            server,
+            {"amount": 5.0},
+            {"tid": None, "cc_num": 4},
+            allow_missing=True,
+        )
+
+        assert vector == [None, 4, 5.0]
+
+    def test_assemble_does_not_echo_key_that_is_not_a_vector_feature(self, mocker):
+        server = self._echo_server(mocker)
+        result_dict = {"amount": 5.0}
+
+        vector = self._assemble(
+            server,
+            result_dict,
+            {"trans_id": 123, "cc_num": 4},
+            allow_missing=True,
+        )
+
+        assert vector == [None, 4, 5.0]
+        assert "trans_id" not in result_dict
+
+    def test_assemble_echoed_key_satisfies_missing_feature_check(self, mocker):
+        server = self._echo_server(mocker)
+
+        vector = self._assemble(
+            server,
+            {"tid": 1, "amount": 5.0},
+            {"tid": 1, "cc_num": 4},
+            allow_missing=False,
+        )
+
+        assert vector == [1, 4, 5.0]
+
+    def test_assemble_does_not_overwrite_passed_null(self, mocker):
+        server = self._echo_server(mocker)
+
+        vector = self._assemble(
+            server,
+            {"tid": 1, "amount": 5.0},
+            {"tid": 1, "cc_num": 9},
+            allow_missing=True,
+            passed_values={"cc_num": None},
+        )
+
+        assert vector == [1, None, 5.0]
+
+    def test_assemble_echoes_key_into_null_row_from_rest(self, mocker):
+        server = self._echo_server(mocker)
+
+        vector = self._assemble(
+            server,
+            {"tid": None, "cc_num": None, "amount": None},
+            {"tid": 1, "cc_num": 9},
+            allow_missing=True,
+        )
+
+        assert vector == [1, 9, None]
+
+    def test_assemble_does_not_overwrite_fetched_or_passed_value(self, mocker):
+        server = self._echo_server(mocker)
+
+        vector = self._assemble(
+            server,
+            {"tid": 1, "cc_num": 4, "amount": 5.0},
+            {"tid": 2, "cc_num": 9},
+            allow_missing=False,
+            passed_values={"cc_num": 7},
+        )
+
+        assert vector == [1, 7, 5.0]
+
+    def test_assemble_empty_lookup_is_still_dropped_when_not_allowing_missing(
+        self, mocker
+    ):
+        server = self._echo_server(mocker)
+
+        vector = self._assemble(
+            server, {}, {"tid": 1, "cc_num": 4}, allow_missing=False
+        )
+
+        assert vector is None
+
 
 class TestRequestParametersAreRequestLocal:
     """A caller's dictionaries are read, never written.
@@ -326,7 +468,7 @@ class TestNativeAsyncLookup:
         def steps(*args, **kwargs):
             # The body hands out everything the fetch needs, including the two options
             # that shape it.
-            return (yield ["entry"], "sql", False, False, None)
+            return (yield ["entry"], "sql", False, False, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -348,12 +490,39 @@ class TestNativeAsyncLookup:
         )
 
         def steps(*args, **kwargs):
-            return (yield {"pk": 1}, "sql", False, False, None)
+            return (yield {"pk": 1}, "sql", False, False, None, None)
 
         mocker.patch.object(VectorServer, "_feature_vector_steps", steps)
 
         assert asyncio.run(server._get_feature_vector_async()) == {"a": 1}
         sql._get_single_feature_vector.assert_not_called()
+
+    def test_the_return_type_defaults_to_a_list_as_in_the_blocking_call(self, mocker):
+        import asyncio
+
+        server, sql = self._server(mocker)
+
+        async def awaited(entry, **kwargs):
+            return {"a": 1}
+
+        sql._get_single_feature_vector_async = awaited
+        for name, value in {
+            "_which_client_and_ensure_initialised": "sql",
+            "_validate_entry": {"pk": 1},
+            "_prepared_rest_projection": None,
+            "_single_lookup_arguments": False,
+            "_raise_transformation_warnings": None,
+            "_assemble_feature_vector": [1],
+        }.items():
+            mocker.patch.object(VectorServer, name, return_value=value)
+        handle = mocker.patch.object(
+            VectorServer, "_handle_feature_vector_return_type", return_value=[1]
+        )
+        server._feature_view_logging_enabled = False
+
+        asyncio.run(server._get_feature_vector_async(entry={"pk": 1}))
+
+        assert handle.call_args.kwargs["return_type"] == "list"
 
     def test_the_options_come_from_the_body_not_the_call(self, mocker):
         # The body already has allow_missing and logging_data bound, so the drivers take
@@ -372,7 +541,7 @@ class TestNativeAsyncLookup:
         mocker.patch.object(VectorServer, "_batch_lookup_arguments", return_value=False)
 
         def steps(*args, **kwargs):
-            return (yield ["entry"], "sql", True, True, None)
+            return (yield ["entry"], "sql", True, True, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -397,7 +566,7 @@ class TestNativeAsyncLookup:
         mocker.patch.object(VectorServer, "_batch_lookup_arguments", return_value=True)
 
         def steps(*args, **kwargs):
-            return (yield ["entry"], "rest", False, False, None)
+            return (yield ["entry"], "rest", False, False, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -438,7 +607,7 @@ class TestNativeAsyncLookup:
 
         def steps(*args, **kwargs):
             assert "timeout" not in kwargs
-            return (yield ["entry"], "sql", False, False, None)
+            return (yield ["entry"], "sql", False, False, None, None, False)
 
         mocker.patch.object(VectorServer, "_feature_vectors_steps", steps)
 
@@ -459,7 +628,7 @@ class TestNativeAsyncLookup:
         )
 
         def steps(*args, **kwargs):
-            return (yield {"pk": 1}, "sql", False, False, None)
+            return (yield {"pk": 1}, "sql", False, False, None, None)
 
         mocker.patch.object(VectorServer, "_feature_vector_steps", steps)
 
@@ -769,3 +938,252 @@ class TestDefaultCallsUseTheProjection:
         server = self._server(mocker, handlers={"elsewhere": lambda v: v})
 
         assert self._ask(server) == (0, 1)
+
+
+class _FakePool:
+    """Stands in for the aiomysql pool, counting how many are open."""
+
+    open_pools: list = []
+
+    def __init__(self):
+        self.closed = False
+        _FakePool.open_pools.append(self)
+
+    def close(self):
+        self.closed = True
+        _FakePool.open_pools.remove(self)
+
+    async def wait_closed(self):
+        pass
+
+
+class TestSqlClientLifecycle:
+    """A server holds at most one online store pool, and a collected server holds none.
+
+    The client, its task thread and the close path are real; only the pool, the prepared statements and the connector lookup are faked.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _fake_online_store(self, mocker):
+        from hsfs.core import online_store_sql_engine
+
+        async def fake_pool(client, default_min_size):
+            return _FakePool()
+
+        def fake_statements(client, *args, **kwargs):
+            client._prepared_statements = {
+                online_store_sql_engine.OnlineStoreSqlClient.SINGLE_VECTOR_KEY: [None]
+            }
+
+        sql_client_class = online_store_sql_engine.OnlineStoreSqlClient
+        mocker.patch.object(sql_client_class, "_get_connection_pool", fake_pool)
+        mocker.patch.object(
+            sql_client_class, "_init_prepared_statements", fake_statements
+        )
+        mocker.patch.object(
+            online_store_sql_engine.storage_connector_api.StorageConnectorApi,
+            "_get_online_connector",
+        )
+        mocker.patch.object(
+            VectorServer, "serving_keys", new_callable=PropertyMock, return_value=set()
+        )
+        _FakePool.open_pools.clear()
+        yield
+        _FakePool.open_pools.clear()
+
+    def _server(self):
+        return VectorServer(feature_store_id=1, features=[])
+
+    def _setup(self, server, mocker):
+        server._setup_sql_client(
+            entity=mocker.MagicMock(), external=False, inference_helper_columns=False
+        )
+        assert server.sql_client._async_task_thread._ready.wait(5)
+
+    def _init_serving(self, server, mocker, init_sql_client):
+        entity = mocker.MagicMock()
+        entity.get_parent_feature_groups.return_value.accessible = [
+            SimpleNamespace(id=1, online_enabled=True)
+        ]
+        mocker.patch.object(server, "_init_transformation")
+        mocker.patch.object(server, "_set_return_feature_value_handlers")
+        mocker.patch.object(server, "_setup_rest_client_and_engine")
+        server._init_serving(
+            entity,
+            training_dataset_version=1,
+            external=False,
+            init_sql_client=init_sql_client,
+            init_rest_client=not init_sql_client,
+        )
+        if init_sql_client:
+            assert server.sql_client._async_task_thread._ready.wait(5)
+
+    def test_reinitialising_keeps_one_pool(self, mocker):
+        server = self._server()
+
+        for _ in range(6):
+            self._init_serving(server, mocker, init_sql_client=True)
+
+        assert len(_FakePool.open_pools) == 1
+        server._close()
+        assert _FakePool.open_pools == []
+
+    def test_a_reinit_failing_before_the_sql_setup_closes_the_old_pool(self, mocker):
+        server = self._server()
+        self._init_serving(server, mocker, init_sql_client=True)
+        mocker.patch.object(
+            server, "_set_default_client", side_effect=RuntimeError("bad options")
+        )
+
+        with pytest.raises(RuntimeError):
+            self._init_serving(server, mocker, init_sql_client=True)
+
+        assert _FakePool.open_pools == []
+        assert server.sql_client is None
+        assert not server._serving_initialized
+
+    def test_reinitialising_without_the_sql_client_closes_it(self, mocker):
+        server = self._server()
+        self._init_serving(server, mocker, init_sql_client=True)
+
+        self._init_serving(server, mocker, init_sql_client=False)
+
+        assert _FakePool.open_pools == []
+        assert server.sql_client is None
+        assert server._serving_initialized
+
+    def test_a_failed_setup_leaves_no_pool_open(self, mocker):
+        from hsfs.core import online_store_sql_engine
+
+        sql_client_class = online_store_sql_engine.OnlineStoreSqlClient
+        start = sql_client_class._init_async_mysql_connection
+
+        def start_then_fail(client, options=None):
+            start(client, options=options)
+            assert client._async_task_thread._ready.wait(5)
+            raise RuntimeError("setup failed after the pool opened")
+
+        server = self._server()
+        self._init_serving(server, mocker, init_sql_client=True)
+        mocker.patch.object(
+            sql_client_class, "_init_async_mysql_connection", start_then_fail
+        )
+
+        with pytest.raises(RuntimeError):
+            self._init_serving(server, mocker, init_sql_client=True)
+
+        assert _FakePool.open_pools == []
+        assert server.sql_client is None
+        assert not server._serving_initialized
+
+    def test_reinitialising_after_an_awaited_lookup_closes_the_loop_pool(self, mocker):
+        server = self._server()
+
+        async def main():
+            self._init_serving(server, mocker, init_sql_client=True)
+            await server.sql_client._loop_connection_pool()
+            assert len(_FakePool.open_pools) == 2
+
+            self._init_serving(server, mocker, init_sql_client=True)
+            # The old loop pool closes in a task on this loop.
+            await asyncio.sleep(0.1)
+            assert len(_FakePool.open_pools) == 1
+
+        asyncio.run(main())
+        server._close()
+        assert _FakePool.open_pools == []
+
+    def test_a_setup_failing_before_the_connection_keeps_its_error(self, mocker):
+        from hsfs.core import online_store_sql_engine
+
+        mocker.patch.object(
+            online_store_sql_engine.OnlineStoreSqlClient,
+            "_init_prepared_statements",
+            side_effect=RuntimeError("no prepared statements"),
+        )
+        server = self._server()
+
+        with pytest.raises(RuntimeError, match="no prepared statements"):
+            self._init_serving(server, mocker, init_sql_client=True)
+
+        assert server.sql_client is None
+
+    def test_a_collected_server_closes_its_pool(self, mocker):
+        import gc
+        import time
+
+        server = self._server()
+        self._setup(server, mocker)
+        thread = server.sql_client._async_task_thread
+
+        del server
+        gc.collect()
+
+        thread.join(timeout=5)
+        deadline = time.monotonic() + 5
+        while _FakePool.open_pools and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert _FakePool.open_pools == []
+        assert not thread.is_alive()
+
+    def test_a_dropped_feature_view_closes_its_pool(self, mocker):
+        """Nothing outside the feature view keeps its server alive once it is dropped."""
+        import gc
+        import time
+
+        from hsfs import feature_group, feature_view
+
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        fg = feature_group.FeatureGroup(
+            name="fg",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            partition_key=[],
+            time_travel_format="HUDI",
+        )
+        fv = feature_view.FeatureView(
+            name="fv", query=fg.select_all(), featurestore_id=99, labels=[]
+        )
+        self._setup(fv._vector_server, mocker)
+        thread = fv._vector_server.sql_client._async_task_thread
+
+        del fv
+        gc.collect()
+
+        thread.join(timeout=5)
+        deadline = time.monotonic() + 5
+        while _FakePool.open_pools and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert _FakePool.open_pools == []
+
+    def test_a_second_setup_closes_the_client_it_replaces(self, mocker):
+        server = self._server()
+        self._setup(server, mocker)
+        first = server.sql_client
+
+        self._setup(server, mocker)
+
+        assert server.sql_client is not first
+        assert len(_FakePool.open_pools) == 1
+        server._close()
+
+    def test_an_explicitly_closed_server_is_not_closed_again_when_collected(
+        self, mocker
+    ):
+        import gc
+
+        from hsfs.core import online_store_sql_engine
+
+        server = self._server()
+        self._setup(server, mocker)
+        client = server.sql_client
+        server._close()
+        close = mocker.spy(online_store_sql_engine.OnlineStoreSqlClient, "_close")
+
+        del server
+        gc.collect()
+
+        # The collection may also finalize clients that earlier tests left behind.
+        assert [call for call in close.call_args_list if call.args[0] is client] == []

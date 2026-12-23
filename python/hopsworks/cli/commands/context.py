@@ -12,6 +12,7 @@ import sys
 from typing import Any
 
 import click
+from hopsworks._skill_catalogue import _render_catalogue
 from hopsworks.cli import output, session
 from hopsworks.cli.commands import fv as fv_cmd
 from hopsworks.cli.commands import model as model_cmd
@@ -29,7 +30,16 @@ def context_cmd(ctx: click.Context) -> None:
     project = session.get_project(ctx)
     fs = project.get_feature_store()
 
-    fgs = _safe(lambda: fs.get_feature_groups(), default=[])
+    # The plain listing leaves out the features this summary shows; one request expands them.
+    fgs = _safe(
+        lambda: [
+            _fg_summary(item)
+            for item in fs._feature_group_api._get_all_metadata(
+                fs.id, with_features=True
+            )
+        ],
+        default=[],
+    )
     fvs = _safe(lambda: fv_cmd._list_feature_views(fs), default=[])
     jobs = _safe(lambda: project.get_job_api().get_jobs(), default=[])
     models = _safe(lambda: model_cmd._list_models(project), default=[])
@@ -45,13 +55,13 @@ def context_cmd(ctx: click.Context) -> None:
                     "id": getattr(project, "id", None),
                     "feature_store_id": getattr(fs, "id", None),
                 },
-                "feature_groups": [_fg_summary(fg) for fg in fgs],
+                "feature_groups": fgs,
                 "feature_views": [
                     {
                         "id": item.get("id"),
                         "name": item.get("name"),
                         "version": item.get("version"),
-                        "labels": item.get("labels"),
+                        "labels": _view_labels(item),
                         "description": item.get("description"),
                     }
                     for item in fvs
@@ -86,10 +96,18 @@ def context_cmd(ctx: click.Context) -> None:
     _render_markdown(project, fs, fgs, fvs, jobs, models, deployments)
 
 
+def _view_labels(view: dict[str, Any]) -> list[str]:
+    return view.get("labels") or [
+        feature["name"]
+        for feature in view.get("features") or []
+        if feature.get("label") and feature.get("name")
+    ]
+
+
 def _render_markdown(
     project: Any,
     fs: Any,
-    fgs: list[Any],
+    fgs: list[dict[str, Any]],
     fvs: list[dict[str, Any]],
     jobs: list[Any],
     models: list[dict[str, Any]],
@@ -105,17 +123,17 @@ def _render_markdown(
 
     out(f"## Feature Groups ({len(fgs)})\n\n")
     for fg in fgs:
-        online = " [online]" if getattr(fg, "online_enabled", False) else ""
-        out(f"### {getattr(fg, 'name', '?')} v{getattr(fg, 'version', '?')}{online}\n")
-        desc = getattr(fg, "description", "") or ""
+        online = " [online]" if fg["online_enabled"] else ""
+        out(f"### {fg['name']} v{fg['version']}{online}\n")
+        desc = fg["description"]
         if desc:
             out(f"{desc}\n")
-        features = getattr(fg, "features", []) or []
+        features = fg["features"]
         if features:
             parts = []
             for f in features:
-                pk = " (PK)" if getattr(f, "primary", False) else ""
-                parts.append(f"{getattr(f, 'name', '?')}:{getattr(f, 'type', '?')}{pk}")
+                pk = " (PK)" if f["primary"] else ""
+                parts.append(f"{f['name']}:{f['type']}{pk}")
             out("Schema: " + ", ".join(parts) + "\n")
         out("\n")
 
@@ -125,7 +143,7 @@ def _render_markdown(
         desc = item.get("description") or ""
         if desc:
             out(f"{desc}\n")
-        labels = item.get("labels") or []
+        labels = _view_labels(item)
         if labels:
             out("Labels: " + ", ".join(labels) + "\n")
         out("\n")
@@ -175,14 +193,7 @@ def _render_guidance(out: Any) -> None:
     skills_dir = skills_cmd._skills_dir()
     skills = skills_cmd._collect_skills(skills_dir) if skills_dir else []
     if skills:
-        out("## Available skills\n\n")
-        out("| Bucket | Skill | When to use |\n|---|---|---|\n")
-        for skill in skills:
-            out(
-                f"| {skill['bucket']} | {skill['name']} | "
-                f"{output.first_line(skill['description'])} |\n"
-            )
-        out("\n")
+        out(_render_catalogue(skills))
     else:
         out("Run `hops skills list` to see available skills.\n\n")
 
@@ -195,20 +206,43 @@ def _render_guidance(out: Any) -> None:
     )
 
 
-def _fg_summary(fg: Any) -> dict[str, Any]:
+def _fg_summary(group: dict[str, Any]) -> dict[str, Any]:
+    """Project the expanded REST metadata onto the fields shown by both renderers."""
+    from hopsworks_common import util
+    from hsfs.core.feature_group_api import FeatureGroupApi
+
+    external = group["type"] == FeatureGroupApi.BACKEND_FG_EXTERNAL
+    spine = external and group.get("spine", False)
+    embedding = group.get("embeddingIndex", group.get("embedding_index"))
+    online = group.get("onlineEnabled", group.get("online_enabled", spine))
+    raw_features = group.get("features") or []
+    features = [
+        {
+            "name": util._autofix_feature_name(feature["name"], warn=True),
+            "type": feature.get("type"),
+            "primary": feature.get("primary", False),
+        }
+        for feature in raw_features
+    ]
+    description = group.get("description", None if external else "")
+    if spine:
+        # A SpineGroup exposes its unique feature of this name through attribute lookup.
+        from hsfs.feature import Feature
+
+        matches = [
+            raw
+            for raw, feature in zip(raw_features, features, strict=True)
+            if feature["name"] == "description"
+        ]
+        description = (
+            str(Feature.from_response_json(matches[0])) if len(matches) == 1 else None
+        )
     return {
-        "name": getattr(fg, "name", None),
-        "version": getattr(fg, "version", None),
-        "online_enabled": getattr(fg, "online_enabled", False),
-        "description": getattr(fg, "description", None),
-        "features": [
-            {
-                "name": getattr(f, "name", None),
-                "type": getattr(f, "type", None),
-                "primary": getattr(f, "primary", False),
-            }
-            for f in getattr(fg, "features", []) or []
-        ],
+        "name": group.get("name"),
+        "version": group.get("version"),
+        "online_enabled": bool(online or (not spine and embedding is not None)),
+        "description": description,
+        "features": features,
     }
 
 

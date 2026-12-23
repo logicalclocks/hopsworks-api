@@ -95,6 +95,37 @@ class TestDataSource:
         # Assert
         assert sc._database == ds.database
 
+    def test_update_storage_connector_elasticsearch(self):
+        # Arrange
+        ds = data_source.DataSource()
+        ds.database = "cluster"
+        ds.table = "events"
+
+        sc = storage_connector.ElasticsearchConnector(1, "test", 100)
+
+        # Act
+        ds._update_storage_connector(sc)
+
+        # Assert
+        assert sc.default_index == "events"
+
+    def test_update_storage_connector_hopsworks_keeps_the_connector(self):
+        # Arrange
+        ds = data_source.DataSource()
+        ds.database = "sales_featurestore"
+        ds.table = "transactions_1"
+
+        sc = storage_connector.HopsworksConnector(
+            1, "test", 100, host="h", project="sales"
+        )
+        before = sc.to_dict()
+
+        # Act
+        ds._update_storage_connector(sc)
+
+        # Assert
+        assert sc.to_dict() == before
+
     def test_update_storage_connector_other(self):
         # Arrange
         ds = data_source.DataSource()
@@ -428,18 +459,22 @@ class TestDataSourceApiInferMetadata:
         body = json.loads(captured["data"])
         assert [c["name"] for c in body["columns"]] == ["USER_ID", "Order Date"]
 
-    def _make_rest_api_error(self, error_code: int) -> RestAPIError:
+    def _make_rest_api_error(
+        self, error_code: int, usr_msg: str | None = None
+    ) -> RestAPIError:
         # Build a real RestAPIError without going through HTTP — we just need
         # the parsed-error-object path to set self.error_code to our value.
         response = MagicMock()
         response.json.return_value = {"errorCode": error_code, "errorMsg": "x"}
+        if usr_msg is not None:
+            response.json.return_value["usrMsg"] = usr_msg
         response.status_code = 400
         response.reason = "Bad Request"
         response.content = b""
         return RestAPIError("http://test/url", response)
 
     def test_llm_not_configured_raises_platform_intelligence_exception(self):
-        # Arrange — backend returns BrewerErrorCode.LLM_NOT_CONFIGURED (520012)
+        # Arrange: backend returns PlatformIntelligenceErrorCode.LLM_NOT_CONFIGURED (520012)
         sc_mock = MagicMock()
         sc_mock._featurestore_id = 1
         sc_mock._name = "c"
@@ -447,12 +482,6 @@ class TestDataSourceApiInferMetadata:
             features=[feature.Feature(name="x", type="string")], preview=[]
         )
         api = data_source_api.DataSourceApi()
-
-        class _StubClient:
-            _project_id = 1
-
-            def _send_request(self, *_args, **_kwargs):
-                raise data_source_api._BREWER_LLM_NOT_CONFIGURED  # placeholder
 
         # Act / Assert
         with (
@@ -472,8 +501,40 @@ class TestDataSourceApiInferMetadata:
         assert excinfo.value.reason == PlatformIntelligenceException.NOT_CONFIGURED
         assert "not enabled" in str(excinfo.value).lower()
 
+    def test_llm_not_configured_says_what_the_backend_says_to_change(self):
+        sc_mock = MagicMock()
+        sc_mock._featurestore_id = 1
+        sc_mock._name = "c"
+        preview_data = dsd.DataSourceData(
+            features=[feature.Feature(name="x", type="string")], preview=[]
+        )
+        api = data_source_api.DataSourceApi()
+        reason = (
+            "This project is not granted openai/gpt-5.4-mini on the LLM gateway, "
+            "the model Platform Intelligence uses."
+        )
+
+        with (
+            patch(
+                "hsfs.core.data_source_api.client._get_instance",
+                return_value=MagicMock(
+                    _project_id=1,
+                    _send_request=MagicMock(
+                        side_effect=self._make_rest_api_error(520012, reason)
+                    ),
+                ),
+            ),
+            pytest.raises(PlatformIntelligenceException) as excinfo,
+        ):
+            api._infer_metadata(sc_mock, preview_data)
+
+        assert excinfo.value.reason == PlatformIntelligenceException.NOT_CONFIGURED
+        assert str(excinfo.value) == (
+            f"Platform intelligence is not enabled for this project: {reason}"
+        )
+
     def test_inference_failed_raises_platform_intelligence_exception(self):
-        # Arrange — backend returns BrewerErrorCode.METADATA_INFERENCE_FAILED (520013)
+        # Arrange: backend returns PlatformIntelligenceErrorCode.METADATA_INFERENCE_FAILED (520013)
         sc_mock = MagicMock()
         sc_mock._featurestore_id = 1
         sc_mock._name = "c"
@@ -497,6 +558,66 @@ class TestDataSourceApiInferMetadata:
             api._infer_metadata(sc_mock, preview_data)
 
         assert excinfo.value.reason == PlatformIntelligenceException.INFERENCE_FAILED
+
+    @pytest.mark.parametrize("code", [520018, 520020])
+    def test_project_refusals_are_not_configured_with_the_backend_reason(self, code):
+        # LLM_NOT_CONFIGURED_FOR_PROJECT (520018) and LLM_ACCESS_DENIED (520020)
+        sc_mock = MagicMock()
+        sc_mock._featurestore_id = 1
+        sc_mock._name = "c"
+        preview_data = dsd.DataSourceData(
+            features=[feature.Feature(name="x", type="string")], preview=[]
+        )
+        api = data_source_api.DataSourceApi()
+        error = self._make_rest_api_error(code, "The default model m is stopped.")
+
+        with (
+            patch(
+                "hsfs.core.data_source_api.client._get_instance",
+                return_value=MagicMock(
+                    _project_id=1, _send_request=MagicMock(side_effect=error)
+                ),
+            ),
+            pytest.raises(PlatformIntelligenceException) as excinfo,
+        ):
+            api._infer_metadata(sc_mock, preview_data)
+
+        assert excinfo.value.reason == PlatformIntelligenceException.NOT_CONFIGURED
+        assert str(excinfo.value) == (
+            "Platform intelligence is not enabled for this project: "
+            "The default model m is stopped."
+        )
+
+    def test_gateway_unknown_raises_unavailable(self):
+        # LLM_PROVIDER_UNKNOWN (520019): the gateway state or its key could not be had.
+        sc_mock = MagicMock()
+        sc_mock._featurestore_id = 1
+        sc_mock._name = "c"
+        preview_data = dsd.DataSourceData(
+            features=[feature.Feature(name="x", type="string")], preview=[]
+        )
+        api = data_source_api.DataSourceApi()
+        error = self._make_rest_api_error(
+            520019, "The LLM gateway state could not be read."
+        )
+
+        with (
+            patch(
+                "hsfs.core.data_source_api.client._get_instance",
+                return_value=MagicMock(
+                    _project_id=1, _send_request=MagicMock(side_effect=error)
+                ),
+            ),
+            pytest.raises(PlatformIntelligenceException) as excinfo,
+        ):
+            api._infer_metadata(sc_mock, preview_data)
+
+        assert excinfo.value.reason == PlatformIntelligenceException.UNAVAILABLE
+        assert str(excinfo.value) == (
+            "Platform intelligence could not use the LLM Gateway right now: "
+            "The LLM gateway state could not be read."
+        )
+        assert excinfo.value.__cause__ is error
 
     def test_unrelated_rest_error_is_not_translated(self):
         # Arrange — any other backend error must surface as RestAPIError, not PIE.
@@ -589,3 +710,69 @@ class TestDataSourceEstimateIngestionResources:
         ds = data_source.DataSource(storage_connector=sc)
         with pytest.raises(ValueError, match="feature_group"):
             ds.estimate_ingestion_resources()
+
+
+class TestDataSourceTags:
+    @staticmethod
+    def _data_source(mocker):
+        sc = storage_connector.S3Connector(1, "test_s3", 67)
+        mocker.patch.object(sc, "add_tag")
+        mocker.patch.object(sc, "delete_tag")
+        mocker.patch.object(sc, "get_tag", return_value="risk")
+        mocker.patch.object(sc, "get_tags", return_value={"owner": "risk"})
+        mocker.patch.object(sc, "get_tag_metadata", return_value="tag")
+        mocker.patch.object(sc, "get_tags_metadata", return_value={"owner": "tag"})
+        return data_source.DataSource(storage_connector=sc), sc
+
+    def test_add_tag_delegates_to_connector(self, mocker):
+        ds, sc = self._data_source(mocker)
+
+        ds.add_tag("owner", {"team": "risk"})
+
+        sc.add_tag.assert_called_once_with("owner", {"team": "risk"})
+
+    def test_delete_tag_delegates_to_connector(self, mocker):
+        ds, sc = self._data_source(mocker)
+
+        ds.delete_tag("owner")
+
+        sc.delete_tag.assert_called_once_with("owner")
+
+    def test_getters_delegate_to_connector(self, mocker):
+        ds, sc = self._data_source(mocker)
+
+        assert ds.get_tag("owner") == "risk"
+        assert ds.get_tags() == {"owner": "risk"}
+        assert ds.get_tag_metadata("owner") == "tag"
+        assert ds.get_tags_metadata() == {"owner": "tag"}
+        sc.get_tag.assert_called_once_with("owner")
+        sc.get_tag_metadata.assert_called_once_with("owner")
+
+    @pytest.mark.parametrize(
+        ("method", "args"),
+        [
+            ("add_tag", ("owner", "risk")),
+            ("delete_tag", ("owner",)),
+            ("get_tag", ("owner",)),
+            ("get_tags", ()),
+            ("get_tag_metadata", ("owner",)),
+            ("get_tags_metadata", ()),
+        ],
+    )
+    def test_tag_methods_without_connector_raise(self, method, args):
+        ds = data_source.DataSource(table="t")
+
+        with pytest.raises(ValueError, match="no storage connector"):
+            getattr(ds, method)(*args)
+
+    def test_missing_mandatory_tags_delegates_to_connector(self):
+        sc = storage_connector.S3Connector(1, "test_s3", 67)
+        sc._missing_mandatory_tags = [{"name": "owner"}]
+        ds = data_source.DataSource(storage_connector=sc)
+
+        assert ds.missing_mandatory_tags == [{"name": "owner"}]
+
+    def test_missing_mandatory_tags_without_connector_is_empty(self):
+        ds = data_source.DataSource(table="t")
+
+        assert ds.missing_mandatory_tags == []

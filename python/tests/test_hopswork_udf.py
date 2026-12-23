@@ -15,6 +15,7 @@
 #
 
 import multiprocessing
+import sys
 import threading
 from datetime import date, datetime, time
 
@@ -145,6 +146,24 @@ class TestHopsworksUdf:
             "import pandas as pd",
             "from hsfs.transformation_statistics import TransformationStatistics",
         ]
+
+    @pytest.mark.parametrize(
+        ("header", "city", "encoding"),
+        [
+            ("", "Łódź", "utf-8"),
+            ("# -*- coding: latin-1 -*-\n", "Malmö", "latin-1"),
+        ],
+        ids=["utf-8", "declared"],
+    )
+    def test_get_module_imports_reads_the_file_as_python_does(
+        self, tmp_path, header, city, encoding
+    ):
+        # Not in the locale's encoding: on Windows that is a code page such as cp1252,
+        # which has no character for the second byte of Ł in UTF-8.
+        path = tmp_path / "udf.py"
+        text = f"{header}import pandas as pd\n\n\ndef city():\n    return '{city}'\n"
+        path.write_bytes(text.encode(encoding))
+        assert HopsworksUdf._get_module_imports(str(path)) == ["import pandas as pd"]
 
     def test_extract_source_code(self):
         from .test_helpers.transformation_test_helper import test_function
@@ -1584,6 +1603,36 @@ def test_function():
                 "test",
             }
         )
+
+    def test_prepare_transformation_function_scope_leaves_out_spark_functions_shadowing_builtins(
+        self, monkeypatch
+    ):
+        spark_functions = pytest.importorskip("pyspark.sql.functions")
+
+        def round(value):  # A user's own function stays in the scope.
+            return value
+
+        # What `from pyspark.sql.functions import *` binds in a job's or notebook's __main__.
+        main = sys.modules["__main__"]
+        monkeypatch.setattr(main, "max", spark_functions.max, raising=False)
+        monkeypatch.setattr(main, "col", spark_functions.col, raising=False)
+        monkeypatch.setattr(main, "round", round, raising=False)
+        # A pyspark object the user binds to a builtin's name is the user's value, so it stays.
+        bounds = pytest.importorskip("pyspark.sql").Row(lo=0, hi=10)
+        monkeypatch.setattr(main, "range", bounds, raising=False)
+
+        @udf(int)
+        def test_func(feature):
+            return feature + 1
+
+        test_func._output_column_names = ["test_func_feature_"]
+
+        scope = test_func._prepare_transformation_function_scope()
+
+        assert "max" not in scope
+        assert scope["col"] is spark_functions.col
+        assert scope["round"] is round
+        assert scope["range"] is bounds
 
     @pytest.mark.parametrize("execution_mode", ["python", "pandas", "default"])
     def test_execute(self, mocker, execution_mode):

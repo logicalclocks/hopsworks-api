@@ -1,4 +1,4 @@
-"""``hops project`` — list available projects and switch the active one."""
+"""``hops project`` — list available projects, switch the active one, and show its cost."""
 
 from __future__ import annotations
 
@@ -22,12 +22,10 @@ def project_list(ctx: click.Context) -> None:
         ctx: Click context carrying the resolved ``HopsConfig``.
     """
     cfg = _require_auth(ctx)
-    auth.login(host=cfg.host or "", api_key_value=cfg.api_key, project=cfg.project)
-    from hopsworks_common.core import project_api  # noqa: PLC0415
-
-    # One request: the team list already carries each project's id and name,
-    # where the SDK's _get_projects() would fetch every project again by name.
-    teams = project_api.ProjectApi()._get_project_teams() or []
+    try:
+        teams = auth.project_teams(cfg)
+    except Exception as exc:  # noqa: BLE001 - the SDK raises different connection errors
+        raise click.ClickException(f"Could not list projects: {exc}") from exc
     rows = []
     for team in sorted(
         teams, key=lambda t: t.get("project", {}).get("name", "").lower()
@@ -58,7 +56,11 @@ def project_use(ctx: click.Context, name: str) -> None:
     cfg = _require_auth(ctx)
     try:
         project = auth.login(
-            host=cfg.host or "", api_key_value=cfg.api_key, project=name
+            host=cfg.host or "",
+            api_key_value=cfg.api_key,
+            project=name,
+            internal=cfg.internal,
+            hostname_verification=cfg.hostname_verification,
         )
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(
@@ -105,17 +107,57 @@ def project_info(ctx: click.Context) -> None:
         ctx: Click context carrying the resolved ``HopsConfig``.
     """
     cfg = _require_auth(ctx)
-    project = auth.login(
-        host=cfg.host or "", api_key_value=cfg.api_key, project=cfg.project
-    )
+    project = session.get_project(ctx)
     rows = [
         ["Host", cfg.host or "?"],
         ["Project", getattr(project, "name", cfg.project or "?")],
         ["Project ID", str(getattr(project, "id", cfg.project_id or "?"))],
-        ["Feature store ID", str(cfg.feature_store_id or "?")],
+        # Looked up for the active project: a saved id belongs to the project last chosen with `project use`.
+        ["Feature store ID", str(_feature_store_id(project) or "?")],
         ["Mode", cfg.mode()],
     ]
     output.print_table(["FIELD", "VALUE"], rows)
+
+
+@project_group.command("costs")
+@click.option(
+    "--window",
+    type=click.Choice(("hour", "day", "week", "month", "year"), case_sensitive=False),
+    default="week",
+    show_default=True,
+    help="Time window ending now.",
+)
+@click.option(
+    "--project",
+    "project_name",
+    default=None,
+    help="Project to show; the active project when not given.",
+)
+@click.pass_context
+def project_costs(ctx: click.Context, window: str, project_name: str | None) -> None:
+    """Show the Kubernetes cost of a project over a recent window.
+
+    Only the project's data owners can see it. Costs come from OpenCost; week,
+    month and year also read the daily history Hopsworks has recorded so far.
+    When some buckets of the window have no data, a coverage line says how
+    many do; missing buckets are unknown cost, not zero.
+
+    Args:
+        ctx: Click context.
+        window: One of hour, day, week, month, year.
+        project_name: Project to show, or None for the active project.
+    """
+    import hopsworks
+    from hopsworks.cli.commands.admin import print_costs
+
+    session.get_project(ctx)
+    try:
+        costs = hopsworks.get_costs_api().get_project_costs(
+            window, project=project_name
+        )
+    except Exception as exc:  # noqa: BLE001 - SDK raises a mix of types
+        raise click.ClickException(f"Could not get project costs: {exc}") from exc
+    print_costs(costs, "namespace", window, show_idle=False)
 
 
 def _require_auth(ctx: click.Context) -> config.HopsConfig:

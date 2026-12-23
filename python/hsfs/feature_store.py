@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import humps
 from hopsworks_apigen import deprecated, public
+from hopsworks_common.core.sink_job_configuration import SinkJobConfiguration
 from hsfs import (
     expectation_suite,
     feature,
@@ -185,12 +186,8 @@ class FeatureStore:
                 stacklevel=1,
             )
             version = self.DEFAULT_VERSION
-        feature_group_object = self._feature_group_api._get(self.id, name, version)
-        if feature_group_object:
-            feature_group_object.feature_store = self
-            util._check_missing_mandatory_tags(
-                feature_group_object.missing_mandatory_tags
-            )
+        feature_group_object = self._get_feature_group_in_store(name, version)
+        if feature_group_object is not None:
             return feature_group_object
 
         # Not in this store. The same feature group may live in a store shared
@@ -207,6 +204,25 @@ class FeatureStore:
                 f"`project.get_feature_store(name='{shared_store}')"
                 f".get_feature_group('{name}', version={version})`."
             )
+        return None
+
+    def _get_feature_group_in_store(
+        self, name: str, version: int
+    ) -> (
+        feature_group.FeatureGroup
+        | feature_group.ExternalFeatureGroup
+        | feature_group.SpineGroup
+        | None
+    ):
+        """Get this store's version without searching stores shared with the project."""
+        feature_group_object = self._feature_group_api._get(self.id, name, version)
+        if feature_group_object:
+            feature_group_object.feature_store = self
+            util._check_missing_mandatory_tags(
+                feature_group_object.missing_mandatory_tags
+            )
+            return feature_group_object
+
         return None
 
     def _find_in_shared_stores(self, name: str, version: int) -> str | None:
@@ -522,15 +538,19 @@ class FeatureStore:
         Returns:
             `DataSource`. Data source object.
         """
-        return ds.DataSource(
-            storage_connector=self._storage_connector_api._get(self._id, name)
+        connector = self._storage_connector_api._get(
+            self._id, name, with_mandatory_tags=True
         )
+        if connector is not None:
+            util._check_missing_mandatory_tags(connector.missing_mandatory_tags)
+        return ds.DataSource(storage_connector=connector)
 
     @public
     @usage._method_logger
     def create_data_source(
         self,
         connector: storage_connector.StorageConnector,
+        tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
     ) -> ds.DataSource:
         """Create a new data source in the feature store from a storage connector.
 
@@ -557,12 +577,22 @@ class FeatureStore:
 
         Parameters:
             connector: Storage connector to persist and wrap as a data source.
+            tags:
+                Tags to attach to the data source as it is created, in the same request.
+                Each tag names its tag schema and carries a value that the schema validates.
+                Tags that are mandatory for data sources must be passed here, since the data source is not created without them.
 
         Returns:
             `DataSource`. Data source wrapping the created storage connector.
+
+        Raises:
+            hopsworks.client.exceptions.FeatureStoreException: If `tags` are passed to a Hopsworks backend older than 5.3, which cannot store data source tags.
+                Also if an S3 data source has an endpoint, which such a backend cannot store: the request is not sent, or, when the backend's version is unknown, the data source is stored without the endpoint and targets AWS S3.
+            hopsworks.client.exceptions.RestAPIError: If a tag that is mandatory for data sources is missing from `tags`, if a tag value does not match its schema, or if the backend encounters another error when handling the request.
         """
         connector._featurestore_id = self._id
-        saved = self._storage_connector_api._create(connector)
+        saved = self._storage_connector_api._create(connector, tags)
+        connector._check_stored(saved)
         return ds.DataSource(storage_connector=saved)
 
     @public
@@ -604,7 +634,7 @@ class FeatureStore:
         Each entry has at least ``sharedWithProject`` (with ``name`` and
         ``id``), ``sharedBy``, ``sharedOn``, and ``sharedEntirely`` (true
         when the whole feature store was shared rather than an individual
-        feature group). Requires the Data Owner role in the source project.
+        feature group).
 
         Example:
             ```python
@@ -617,8 +647,7 @@ class FeatureStore:
             feature store has not been shared.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the source
-                project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         from hsfs.core import share_api
 
@@ -786,7 +815,7 @@ class FeatureStore:
         ttl_enabled: bool | None = None,
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
-        sink_job_conf: dict[str, Any] | None = None,
+        sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
         sink_job: Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         partitioned_by: list[str] | None = None,
@@ -840,6 +869,14 @@ class FeatureStore:
             online_enabled: Define whether the feature group should be made available also in the online feature store for low latency access.
             time_travel_format: Format used for time travel, either `"DELTA"`, `"HUDI"`, `"ICEBERG"`, or `None` to disable time travel; when left unset, the format of `data_source` is used if it specifies one, otherwise it falls back to `"DELTA"`.
             partition_key: A list of feature names to be used as partition key when writing the feature data to the offline storage, defaults to empty list `[]`.
+                The list order is the partition nesting order, outermost first, and it is fixed once the feature group is created.
+                For a feature group over an existing table, the list must match that table's partitioning, which it does not change.
+
+                Info: Every writer must support the declared order, ~=5.4.0
+                    A Python or Java client older than this, or a `spark-feature-pipeline` image that contains one, ignores the order of this list.
+                    If such a writer creates the offline table, with the first write or with an overwrite, the data is partitioned in the order of the feature group's features instead.
+                    Upgrade the clients that write to the feature group and the image that runs its materialization job before relying on the order.
+
             primary_key:
                 A list of feature names to be used as primary key for the feature group.
                 This primary key can be a composite key of multiple features and will be used as joining key, if not specified otherwise.
@@ -937,6 +974,7 @@ class FeatureStore:
                 Defaults to using cluster wide configuration 'featurestore_online_tablespace' to identify tablespace for disk storage.
             sink_enabled:
                 Enable automatic ingestion from the configured data source using a sink job.
+                A SQL data source names either a table or a SQL query to ingest, not both.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
                 Accepts either a job configuration object or a dictionary.
@@ -1075,7 +1113,7 @@ class FeatureStore:
         ttl_enabled: bool | None = None,
         online_disk: bool | None = None,
         sink_enabled: bool | None = False,
-        sink_job_conf: dict[str, Any] | None = None,
+        sink_job_conf: SinkJobConfiguration | dict[str, Any] | None = None,
         sink_job: Job | MultiTableIngestionJob | dict[str, Any] | None = None,
         tags: tag.Tag | dict[str, Any] | list[tag.Tag | dict[str, Any]] | None = None,
         partitioned_by: list[str] | None = None,
@@ -1123,6 +1161,14 @@ class FeatureStore:
             online_enabled: Define whether the feature group should be made available also in the online feature store for low latency access.
             time_travel_format: Format used for time travel, either `"DELTA"`, `"HUDI"`, `"ICEBERG"`, or `None` to disable time travel; when left unset, the format of `data_source` is used if it specifies one, otherwise it falls back to `"DELTA"`.
             partition_key: A list of feature names to be used as partition key when writing the feature data to the offline storage, defaults to empty list `[]`.
+                The list order is the partition nesting order, outermost first, and it is fixed once the feature group is created.
+                For a feature group over an existing table, the list must match that table's partitioning, which it does not change.
+
+                Info: Every writer must support the declared order, ~=5.4.0
+                    A Python or Java client older than this, or a `spark-feature-pipeline` image that contains one, ignores the order of this list.
+                    If such a writer creates the offline table, with the first write or with an overwrite, the data is partitioned in the order of the feature group's features instead.
+                    Upgrade the clients that write to the feature group and the image that runs its materialization job before relying on the order.
+
             primary_key:
                 A list of feature names to be used as primary key for the feature group.
                 This primary key can be a composite key of multiple features and will be used as joining key, if not specified otherwise.
@@ -1220,6 +1266,7 @@ class FeatureStore:
                 Defaults to using cluster wide configuration 'featurestore_online_tablespace' to identify tablespace for disk storage.
             sink_enabled:
                 Enable copying data from the configured data source to the feature group.
+                A SQL data source names either a table or a SQL query to ingest, not both.
             sink_job_conf:
                 Optional configuration describing the sink job to create when `sink_enabled` is True.
             sink_job:
@@ -1325,9 +1372,6 @@ class FeatureStore:
             # ingestion job now, so a rerun still registers it as a target (a new
             # feature group attaches on save instead). Other sink_job types are
             # only wired at creation time and are ignored here.
-            from hopsworks_common.core.sink_job_configuration import (
-                SinkJobConfiguration,
-            )
             from hsfs.core.multi_table_ingestion import MultiTableIngestionJob
 
             if isinstance(sink_job, MultiTableIngestionJob):

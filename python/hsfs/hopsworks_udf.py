@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import contextlib
 import contextvars
 import copy
@@ -25,6 +26,7 @@ import linecache
 import logging
 import re
 import textwrap
+import tokenize
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -186,6 +188,19 @@ class TransformationFeature:
             "feature_name": self.feature_name,
             "statistic_argument_name": self.statistic_argument_name,
         }
+
+
+def _is_spark_function_shadowing_builtin(name: str, value: Any) -> bool:
+    """Whether a global is a pyspark.sql function bound to the name of a Python builtin.
+
+    `from pyspark.sql.functions import *` binds `max`, `min`, `round`, `abs` and others to Column functions, which cannot run on the values a UDF receives.
+    A UDF's scope leaves such names out, so they resolve to the builtins again.
+    A pyspark object the user binds to such a name, such as a `Row` or a `Column`, stays.
+    """
+    if not hasattr(builtins, name) or not inspect.isfunction(value):
+        return False
+    module = getattr(value, "__module__", None)
+    return isinstance(module, str) and module.startswith("pyspark.sql.")
 
 
 @public
@@ -411,7 +426,8 @@ class HopsworksUdf:
             A list of string that contains the import statement using in the file.
         """
         imports = []
-        with open(path) as fh:
+        # As Python reads source: UTF-8 unless the file declares another encoding, whatever the locale's.
+        with tokenize.open(path) as fh:
             root = ast.parse(fh.read(), path)
         for node in ast.iter_child_nodes(root):
             if isinstance(node, ast.Import):
@@ -724,7 +740,13 @@ class HopsworksUdf:
         # constants) is resolved against this dict at runtime, so the scope
         # must include __main__ globals. Restricting to {"__builtins__": ...}
         # raises NameError on UDFs that reference notebook constants.
-        scope = __import__("__main__").__dict__.copy()
+        # A copy, since another thread may bind a __main__ global while this iterates.
+        main_globals = __import__("__main__").__dict__.copy()
+        scope = {
+            name: value
+            for name, value in main_globals.items()
+            if not _is_spark_function_shadowing_builtin(name, value)
+        }
 
         # Adding variables required to be injected into the scope.
         variables_to_inject = {

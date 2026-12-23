@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
+import tempfile
+import tokenize
 from pathlib import Path
 from typing import Any
 
@@ -36,17 +39,15 @@ def transformation_list(ctx: click.Context) -> None:
     except Exception as exc:  # noqa: BLE001
         raise click.ClickException(f"Could not list transformations: {exc}") from exc
 
-    rows = []
-    for tf in tfs or []:
-        udf = getattr(tf, "hopsworks_udf", None) or tf
-        rows.append(
-            [
-                getattr(tf, "id", "?"),
-                getattr(udf, "function_name", None) or getattr(tf, "name", "?"),
-                getattr(tf, "version", "-"),
-                _format_output_type(udf),
-            ]
-        )
+    rows = [
+        [
+            tf.id,
+            tf.hopsworks_udf.function_name,
+            tf.version,
+            ", ".join(tf.hopsworks_udf.return_types) or "-",
+        ]
+        for tf in tfs or []
+    ]
     output.print_table(["ID", "NAME", "VERSION", "OUTPUT TYPE"], rows)
 
 
@@ -97,14 +98,21 @@ def transformation_create(
     if file_path and code:
         raise click.UsageError("Provide --file or --code, not both.")
 
-    source = Path(file_path).read_text() if file_path else (code or "")
     try:
+        source = _read_source(file_path) if file_path else (code or "")
         tree = ast.parse(source)
-    except SyntaxError as exc:
+    except (SyntaxError, UnicodeDecodeError) as exc:
         raise click.ClickException(f"Invalid Python source: {exc}") from exc
 
     fn_name = _single_udf_name(tree)
-    udf = _load_udf(source, fn_name, origin=file_path or "<inline>")
+    if file_path:
+        udf = _load_udf(source, fn_name, file_path)
+    else:
+        # The SDK reads the source file to include module-level imports in the registered UDF, including imports used only on a remote worker.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "transformation.py"
+            path.write_bytes(_as_python_reads_it(source))
+            udf = _load_udf(source, fn_name, str(path))
 
     fs = session.get_feature_store(ctx)
     try:
@@ -154,6 +162,23 @@ def _single_udf_name(tree: ast.Module) -> str:
     return names[0]
 
 
+def _as_python_reads_it(source: str) -> bytes:
+    """`source` encoded as Python decodes a file: in the encoding its coding comment declares, else UTF-8, its newlines unchanged."""
+    try:
+        encoding, _ = tokenize.detect_encoding(
+            io.BytesIO(source.encode("utf-8")).readline
+        )
+        return source.encode(encoding)
+    except (SyntaxError, UnicodeEncodeError) as exc:
+        raise click.ClickException(f"Invalid Python source: {exc}") from exc
+
+
+def _read_source(file_path: str) -> str:
+    """Read a Python file as Python does: UTF-8, unless the file declares another encoding."""
+    with tokenize.open(file_path) as source_file:
+        return source_file.read()
+
+
 def _load_udf(source: str, fn_name: str, origin: str) -> Any:
     """Execute ``source`` in an isolated namespace and return the named function.
 
@@ -163,7 +188,7 @@ def _load_udf(source: str, fn_name: str, origin: str) -> Any:
     Args:
         source: Python source text.
         fn_name: Function to pull out of the namespace post-execution.
-        origin: File path or ``"<inline>"`` used in error messages.
+        origin: Path from which the SDK can recover the source and imports.
 
     Returns:
         The decorated callable.
@@ -183,12 +208,3 @@ def _load_udf(source: str, fn_name: str, origin: str) -> Any:
     if fn is None:
         raise click.ClickException(f"Function '{fn_name}' disappeared after import.")
     return fn
-
-
-def _format_output_type(udf: Any) -> str:
-    otype = getattr(udf, "output_type", None) or getattr(udf, "return_type", None)
-    if otype is None:
-        return "-"
-    if isinstance(otype, type):
-        return otype.__name__
-    return str(otype)

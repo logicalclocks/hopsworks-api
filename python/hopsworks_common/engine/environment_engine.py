@@ -36,16 +36,30 @@ class EnvironmentEngine:
     # A command whose installer is gone stays ONGOING for good, and without a deadline the caller polls it every POLL_INTERVAL seconds forever, silently.
     AWAIT_COMMAND_TIMEOUT = 30 * 60
     POLL_INTERVAL = 5
+    # A wait sleeps a tenth of the time it has already waited, between POLL_INTERVAL_MIN and POLL_INTERVAL.
+    # A command of a few seconds (an environment clone, a wait with nothing in flight) is seen within half a second, and a build of minutes is polled about as often as at a fixed POLL_INTERVAL.
+    POLL_INTERVAL_MIN = 0.5
+    POLL_ELAPSED_SHARE = 0.1
     # Each poll request is bounded as well, because the loop can only honour its deadline if the HTTP call it makes comes back.
     # A GET that stalls blocks inside the socket rather than in the loop, so an unbounded request would defeat the deadline entirely.
     POLL_REQUEST_TIMEOUT = 60
 
     def _await_library_command(
-        self, environment_name, library_name, timeout: float | None = None
+        self,
+        environment_name,
+        library_name,
+        timeout: float | None = None,
+        package_source: str | None = None,
     ):
+        """Wait for the library's command to finish.
+
+        `package_source` names the ecosystem (`NPM` or `PIP`) when the caller knows it.
+        A name can exist on both PyPI and npm, and the backend refuses to guess which row a
+        name-only lookup means, so a poll without it would not be an answer about this install.
+        """
         self._await_command(
             lambda request_timeout: self._poll_commands_library(
-                environment_name, library_name, request_timeout
+                environment_name, library_name, request_timeout, package_source
             ),
             f"library '{library_name}' in environment '{environment_name}'",
             timeout,
@@ -62,6 +76,15 @@ class EnvironmentEngine:
             timeout,
         )
 
+    def _await_custom_command(
+        self, environment_name: str, command_id: int, poll, timeout: float | None = None
+    ):
+        self._await_command(
+            poll,
+            f"custom command {command_id} in environment '{environment_name}'",
+            timeout,
+        )
+
     def _await_command(self, poll, description, timeout: float | None = None):
         """Poll until the command reaches a final status, the artifact is gone, or time runs out.
 
@@ -72,31 +95,50 @@ class EnvironmentEngine:
         timeout = self.AWAIT_COMMAND_TIMEOUT if timeout is None else timeout
         deadline = time.monotonic() + timeout
         commands = [command.Command(status="ONGOING")]
-        while len(commands) > 0 and not self._is_final_status(commands[0]):
+        last_status = commands[0].status
+        while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 # Name the last status seen.
                 # "Still ONGOING" and "no command at all" are very different problems, and the caller cannot tell them apart from a bare timeout.
                 raise EnvironmentException(
                     f"Timed out after {timeout:g}s waiting for {description}. "
-                    f"The last observed command status was {commands[0].status}. The command may still be "
+                    f"The last observed command status was {last_status}. The command may still be "
                     "running, or it may have stopped without reporting a final status: check "
                     "the environment page in the UI, where the command and its state are shown."
                 )
-            time.sleep(min(self.POLL_INTERVAL, remaining))
+            if not commands or self._is_final_status(commands[0]):
+                return
+            interval = min(
+                self.POLL_INTERVAL,
+                max(
+                    self.POLL_INTERVAL_MIN,
+                    (timeout - remaining) * self.POLL_ELAPSED_SHARE,
+                ),
+            )
+            time.sleep(min(interval, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            request_timeout = min(self.POLL_REQUEST_TIMEOUT, remaining)
             try:
-                artifact = poll(self.POLL_REQUEST_TIMEOUT)
+                artifact = poll(request_timeout)
             except requests.exceptions.Timeout:
                 # A poll that never came back is not an answer, but it is not a failure either.
                 # Keep the last known status and let the deadline decide when to give up.
                 _logger.debug(
                     "Polling %s timed out after %ss, retrying until the deadline.",
                     description,
-                    self.POLL_REQUEST_TIMEOUT,
+                    request_timeout,
                 )
                 continue
             # Both Library and Environment leave _commands as None when the response carries none, which len() cannot take.
-            commands = [] if artifact is None else artifact._commands or []
+            if isinstance(artifact, command.Command):
+                commands = [artifact]
+            else:
+                commands = [] if artifact is None else artifact._commands or []
+            if commands:
+                last_status = commands[0].status
 
     def _is_final_status(self, command):
         if command.status == "FAILED":
@@ -106,7 +148,11 @@ class EnvironmentEngine:
         return command.status == "SUCCESS"
 
     def _poll_commands_library(
-        self, environment_name, library_name, request_timeout: float | None = None
+        self,
+        environment_name,
+        library_name,
+        request_timeout: float | None = None,
+        package_source: str | None = None,
     ):
         _client = client._get_instance()
 
@@ -117,10 +163,13 @@ class EnvironmentEngine:
             "environments",
             environment_name,
             "libraries",
-            library_name,
+            # A scoped npm name (@scope/name) is two path segments on the backend's route.
+            *library_name.split("/"),
         ]
 
         query_params = {"expand": "commands"}
+        if package_source:
+            query_params["packageSource"] = package_source
         headers = {"content-type": "application/json"}
 
         try:
@@ -131,14 +180,21 @@ class EnvironmentEngine:
                     headers=headers,
                     query_params=query_params,
                     timeout=request_timeout,
+                    deadline=time.monotonic() + request_timeout
+                    if request_timeout is not None
+                    else None,
                 ),
             )
         except RestAPIError as e:
+            # A missing library is an answer: the operation that removed it is done.
+            # Anything else is not, and swallowing it (an ambiguous name, a forbidden environment) made the wait end as if the install had finished.
+            # The error code comes off the exception, which already read the body defensively; reading it again fails on an empty or HTML 404.
             if (
-                e.response.json().get("errorCode", "") == 300003
+                getattr(e, "error_code", None) == 300003
                 and e.response.status_code == 404
             ):
                 return None
+            raise
 
     def _poll_commands_environment(
         self, environment_name, request_timeout: float | None = None
@@ -163,5 +219,8 @@ class EnvironmentEngine:
                 headers=headers,
                 query_params=query_params,
                 timeout=request_timeout,
+                deadline=time.monotonic() + request_timeout
+                if request_timeout is not None
+                else None,
             ),
         )

@@ -209,6 +209,7 @@ class FeatureViewApi:
         training_helper_columns: bool = False,
         is_python_engine: bool = False,
         extra_filter=None,
+        training_data: bool = False,
     ) -> query.Query:
         path = self._base_path + [
             name,
@@ -228,6 +229,10 @@ class FeatureViewApi:
             "is_hive_engine": is_python_engine,
             "td_version": training_dataset_version,
         }
+        if training_data:
+            # Reads td_version at the feature group snapshots it recorded; without it the
+            # version only adds its filters, as batch inference needs.
+            query_params["training_data"] = True
         if extra_filter is not None:
             headers = {"content-type": "application/json"}
             return query.Query.from_response_json(

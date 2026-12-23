@@ -16,6 +16,7 @@
 import importlib
 import io
 import json
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -28,6 +29,15 @@ from hsfs.core import kafka_engine, online_ingestion
 if constants.HAS_CONFLUENT_KAFKA:
     from confluent_kafka import KafkaError, KafkaException
     from confluent_kafka.admin import PartitionMetadata, TopicMetadata
+
+
+@pytest.fixture
+def _restore_avro_flags():
+    """Put back the avro flags a test changes and the kafka_engine it reloads with them."""
+    saved = constants.HAS_AVRO, constants.HAS_FAST_AVRO
+    yield
+    constants.HAS_AVRO, constants.HAS_FAST_AVRO = saved
+    importlib.reload(kafka_engine)
 
 
 class TestKafkaEngine:
@@ -89,6 +99,7 @@ class TestKafkaEngine:
         assert len(result) == 2
         assert result == {"one": b"1", "two": b"2"}
 
+    @pytest.mark.usefixtures("_restore_avro_flags")
     def test_get_encoder_func(self, mocker):
         # Arrange
         mock_json_loads = mocker.patch("json.loads")
@@ -111,6 +122,7 @@ class TestKafkaEngine:
         assert mock_json_loads.call_count == 0
         assert mock_avro_schema_parse.call_count == 1
 
+    @pytest.mark.usefixtures("_restore_avro_flags")
     def test_get_encoder_func_fast(self, mocker):
         # Arrange
         mock_avro_schema_parse = mocker.patch("avro.schema.parse")
@@ -380,6 +392,131 @@ class TestKafkaEngine:
 
         # Assert
         assert result == f"{topic_name},0:0"
+
+    @staticmethod
+    def _patch_time(mocker, monotonic=time.monotonic):
+        # kafka_engine's own name for time: patching time.sleep or time.monotonic would replace them for
+        # every thread in the process, and a thread that calls them meanwhile skews these counts and clocks.
+        mock_time = mocker.patch("hsfs.core.kafka_engine.time")
+        mock_time.monotonic.side_effect = monotonic
+        return mock_time
+
+    def _single_partition_consumer(self, mocker, get_watermark_offsets):
+        partition_metadata = PartitionMetadata()
+        partition_metadata.id = 0
+        topic_metadata = TopicMetadata()
+        topic_metadata.partitions = {partition_metadata.id: partition_metadata}
+        topic_mock = mocker.MagicMock()
+        topic_mock.topics = {"test_topic": topic_metadata}
+
+        consumer = mocker.MagicMock()
+        consumer.list_topics = mocker.MagicMock(return_value=topic_mock)
+        consumer.get_watermark_offsets = get_watermark_offsets
+        mocker.patch(
+            "hsfs.core.kafka_engine._init_kafka_consumer",
+            return_value=consumer,
+        )
+        return consumer
+
+    def test_kafka_get_offsets_retries_a_partition_whose_leader_is_not_serving_yet(
+        self, mocker
+    ):
+        # Arrange: a topic created a moment ago, whose broker has not loaded partition 0 yet
+        sleep = self._patch_time(mocker).sleep
+        get_watermark_offsets = mocker.MagicMock(
+            side_effect=[
+                KafkaException(KafkaError(KafkaError.NOT_LEADER_FOR_PARTITION)),
+                KafkaException(KafkaError(KafkaError.LEADER_NOT_AVAILABLE)),
+                (0, 11),
+            ]
+        )
+        consumer = self._single_partition_consumer(mocker, get_watermark_offsets)
+
+        # Act
+        result = kafka_engine._kafka_get_offsets(
+            topic_name="test_topic",
+            feature_store_id=99,
+            offline_write_options={},
+            high=True,
+        )
+
+        # Assert
+        assert result == "test_topic,0:11"
+        assert get_watermark_offsets.call_count == 3
+        assert sleep.call_count == 2
+        consumer.close.assert_called_once()
+
+    def test_kafka_get_offsets_does_not_retry_other_errors(self, mocker):
+        # Arrange
+        sleep = self._patch_time(mocker).sleep
+        get_watermark_offsets = mocker.MagicMock(
+            side_effect=KafkaException(
+                KafkaError(KafkaError.TOPIC_AUTHORIZATION_FAILED)
+            )
+        )
+        consumer = self._single_partition_consumer(mocker, get_watermark_offsets)
+
+        # Act
+        with pytest.raises(KafkaException):
+            kafka_engine._kafka_get_offsets(
+                topic_name="test_topic",
+                feature_store_id=99,
+                offline_write_options={},
+                high=True,
+            )
+
+        # Assert
+        assert get_watermark_offsets.call_count == 1
+        sleep.assert_not_called()
+        consumer.close.assert_called_once()
+
+    def test_kafka_get_offsets_gives_up_on_a_leader_that_never_serves(self, mocker):
+        # Arrange: a clock that moves a second per reading, against a two second timeout
+        clock = iter(range(100))
+        self._patch_time(mocker, monotonic=lambda: next(clock))
+        get_watermark_offsets = mocker.MagicMock(
+            side_effect=KafkaException(KafkaError(KafkaError.NOT_LEADER_FOR_PARTITION))
+        )
+        consumer = self._single_partition_consumer(mocker, get_watermark_offsets)
+
+        # Act
+        with pytest.raises(KafkaException):
+            kafka_engine._kafka_get_offsets(
+                topic_name="test_topic",
+                feature_store_id=99,
+                offline_write_options={"kafka_timeout": 2},
+                high=True,
+            )
+
+        # Assert
+        assert get_watermark_offsets.call_count == 2
+        consumer.close.assert_called_once()
+
+    def test_kafka_get_offsets_for_times_retries_a_partition_whose_leader_is_not_serving_yet(
+        self, mocker
+    ):
+        # Arrange
+        self._patch_time(mocker)
+        consumer = self._offsets_for_times_consumer(
+            mocker, partitions={0: (0, 11)}, results={0: (5, None)}
+        )
+        consumer.get_watermark_offsets.side_effect = [
+            KafkaException(KafkaError(KafkaError.NOT_LEADER_FOR_PARTITION)),
+            (0, 11),
+            (0, 11),
+        ]
+
+        # Act
+        result = kafka_engine._kafka_get_offsets_for_times(
+            topic_name="test_topic",
+            feature_store_id=99,
+            offline_write_options={},
+            timestamp=1000,
+        )
+
+        # Assert
+        assert result == "test_topic,0:5"
+        assert consumer.get_watermark_offsets.call_count == 3
 
     def _offsets_for_times_consumer(self, mocker, partitions, results):
         """A consumer over `partitions` whose offsets_for_times answers with `results`.
@@ -855,12 +992,12 @@ class TestKafkaEngine:
         # Act
         results = kafka_engine._get_headers(fg, num_entries=10, storage="offline")
 
-        # Assert: an offline-only write reaches no online store, so it gets no online
-        # ingestion to report progress against.
+        # Assert: an offline-only write reaches no online store, so it gets no online ingestion to report progress against.
+        # b"0" is what OnlineFS 2.3 skips too.
         assert results == {
             "featureGroupId": b"111",
             "projectId": b"234",
-            "storage": b"offline",
+            "storage": b"0",
             "subjectId": b"823",
         }
         mock_online_ingestion_api.return_value._create_online_ingestion.assert_not_called()
@@ -943,6 +1080,67 @@ class TestKafkaEngine:
             "projectId": b"234",
             "subjectId": b"823",
         }
+
+    def test_wait_for_online_ingestion_waits_on_the_header_ingestion(self, mocker):
+        # Arrange
+        fg = mocker.Mock()
+
+        # Act
+        kafka_engine._wait_for_online_ingestion(
+            fg,
+            {"subjectId": b"823", "onlineIngestionId": b"42"},
+            {
+                "wait_for_online_ingestion": True,
+                "online_ingestion_options": {"timeout": 5},
+            },
+        )
+
+        # Assert: the latest ingestion is picked by id on the backend, which with several
+        # mysqlds can be an older one, so the wait has to follow the id the records carry.
+        fg.get_online_ingestion.assert_called_once_with(42)
+        fg.get_online_ingestion.return_value.wait_for_completion.assert_called_once_with(
+            options={"timeout": 5}
+        )
+        fg.get_latest_online_ingestion.assert_not_called()
+
+    def test_wait_for_online_ingestion_pruned_ingestion_warns(self, mocker):
+        # Arrange
+        fg = mocker.Mock()
+        fg.name = "test"
+        fg.get_online_ingestion.return_value = None
+
+        # Act
+        with pytest.warns(UserWarning, match="Online ingestion 42 .* was pruned"):
+            kafka_engine._wait_for_online_ingestion(
+                fg, {"onlineIngestionId": b"42"}, {"wait_for_online_ingestion": True}
+            )
+
+        # Assert
+        fg.get_online_ingestion.assert_called_once_with(42)
+
+    def test_wait_for_online_ingestion_not_requested(self, mocker):
+        # Arrange
+        fg = mocker.Mock()
+
+        # Act
+        kafka_engine._wait_for_online_ingestion(fg, {"onlineIngestionId": b"42"}, {})
+
+        # Assert
+        fg.get_online_ingestion.assert_not_called()
+
+    def test_wait_for_online_ingestion_without_ingestion_id(self, mocker):
+        # Arrange
+        fg = mocker.Mock()
+
+        # Act
+        kafka_engine._wait_for_online_ingestion(
+            fg, {"storage": b"0"}, {"wait_for_online_ingestion": True}
+        )
+
+        # Assert: an offline-only write has no online ingestion, and waiting on any other
+        # would block on whichever ingestion happened to run before it.
+        fg.get_online_ingestion.assert_not_called()
+        fg.get_latest_online_ingestion.assert_not_called()
 
     def _acked_error(self, mocker, code, is_multi_part_insert=False):
         msg = mocker.Mock()
@@ -1050,3 +1248,28 @@ class TestKafkaEngine:
             io.BytesIO(encoded), fastavro.parse_schema(schema)
         )
         assert decoded["observed_at"] == expected
+
+    def test_encode_row_nullable_boolean_column(self):
+        # A "boolean" column with a hole in it yields numpy.bool_ from itertuples, which
+        # avro matched to no branch of ["null", "boolean"], so the whole insert failed.
+        pd = pytest.importorskip("pandas")
+        fastavro = pytest.importorskip("fastavro")
+        schema = {
+            "type": "record",
+            "name": "row",
+            "fields": [{"name": "passed", "type": ["null", "boolean"]}],
+        }
+        writer = kafka_engine._get_encoder_func(json.dumps(schema))
+        frame = pd.DataFrame(
+            {"passed": pd.Series([True, None, False]).astype("boolean")}
+        )
+
+        decoded = [
+            fastavro.schemaless_reader(
+                io.BytesIO(kafka_engine._encode_row({}, writer, row._asdict())),
+                fastavro.parse_schema(schema),
+            )["passed"]
+            for row in frame.itertuples(index=False)
+        ]
+
+        assert decoded == [True, None, False]

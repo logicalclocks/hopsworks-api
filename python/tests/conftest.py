@@ -14,14 +14,22 @@
 #   limitations under the License.
 #
 
+import atexit
 import os
+import shlex
+import shutil
 import sys
+import tempfile
+from pathlib import Path
+
+import pytest
 
 
 pytest_plugins = [
     "tests.fixtures.backend_fixtures",
     "tests.fixtures.model_fixtures",
     "tests.fixtures.dataframe_fixtures",
+    "tests.fixtures.tracing_fixtures",
 ]
 
 os.environ["PYSPARK_PYTHON"] = sys.executable
@@ -31,3 +39,32 @@ os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 if os.name == "nt":
     current_path = os.path.dirname(os.path.realpath(__file__))
     os.environ["HADOOP_HOME"] = current_path + "/data/hadoop/"
+
+# Spark's Hive support keeps its catalog in an embedded Derby database, `metastore_db` in the working directory, which only one JVM may open.
+# Under pytest-xdist every worker starts its own JVM, so each worker gets its own Derby home and warehouse.
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    _spark_dir = Path(
+        tempfile.mkdtemp(prefix=f"hopsworks-spark-{os.environ['PYTEST_XDIST_WORKER']}-")
+    )
+    atexit.register(shutil.rmtree, _spark_dir, ignore_errors=True)
+    # A session built without a master, as spark.Engine() builds one, runs local[*]: every worker's JVM would schedule on every CPU.
+    os.environ["PYSPARK_SUBMIT_ARGS"] = " ".join(
+        [
+            "--master",
+            "local[1]",
+            "--conf",
+            shlex.quote(
+                f"spark.sql.warehouse.dir={(_spark_dir / 'warehouse').as_uri()}"
+            ),
+            "--driver-java-options",
+            shlex.quote(f"-Dderby.system.home={_spark_dir.as_posix()}"),
+            os.environ.get("PYSPARK_SUBMIT_ARGS", "pyspark-shell"),
+        ]
+    )
+
+
+@pytest.fixture(autouse=True)
+def _fastavro_kafka_encoding(monkeypatch):
+    # Tests of the Kafka insert mock the fastavro row loop, which hopsworks-native would bypass when installed.
+    # tests/core/test_kafka_engine_native.py turns it back on.
+    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")

@@ -164,6 +164,9 @@ class TestProvideProject:
         conn._load_serving_defaults = Connection._load_serving_defaults.__get__(
             conn, Connection
         )
+        conn._load_serving_defaults_locked = (
+            Connection._load_serving_defaults_locked.__get__(conn, Connection)
+        )
         return conn
 
     @pytest.fixture
@@ -234,6 +237,35 @@ class TestProvideProject:
         conn._provide_project()
         conn._load_serving_defaults()
         conn._load_serving_defaults()  # idempotent
+        conn._model_serving_api._load_default_configuration.assert_called_once()
+
+    def test_concurrent_first_uses_wait_for_one_load(self, conn, client_instance):
+        # The first agent.chat of each thread asks for the istio client the load sets up.
+        import threading
+        import time
+
+        client_instance._project_name = "proj"
+        conn._variable_api._get_data_science_profile_enabled.return_value = True
+        conn._provide_project()
+        loaded = []
+
+        def slow_load():
+            time.sleep(0.2)
+            loaded.append(True)
+
+        conn._model_serving_api._load_default_configuration.side_effect = slow_load
+        seen = []
+
+        def first_use():
+            conn._load_serving_defaults()
+            seen.append(bool(loaded))
+
+        threads = [threading.Thread(target=first_use) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert seen == [True] * 8
         conn._model_serving_api._load_default_configuration.assert_called_once()
 
     def test_skips_default_configuration_when_profile_disabled(

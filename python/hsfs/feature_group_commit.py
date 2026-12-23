@@ -36,6 +36,7 @@ class FeatureGroupCommit:
         archived=None,
         last_active_commit_time=None,
         table_size=None,
+        table_version=None,
         items=None,
         count=None,
         href=None,
@@ -51,6 +52,7 @@ class FeatureGroupCommit:
         self._archived = archived
         self._last_active_commit_time = last_active_commit_time
         self._table_size = table_size
+        self._table_version = table_version
 
     @classmethod
     def from_response_json(cls, json_dict):
@@ -78,6 +80,7 @@ class FeatureGroupCommit:
             "archived": self._archived,
             "lastActiveCommitTime": self._last_active_commit_time,
             "tableSize": self._table_size,
+            "tableVersion": self._table_version,
         }
 
     @property
@@ -119,6 +122,11 @@ class FeatureGroupCommit:
     @property
     def table_size(self):
         return self._table_size
+
+    @property
+    def table_version(self):
+        """The table's own version of the commit: Delta version, Iceberg snapshot id or Hudi instant."""
+        return self._table_version
 
     @commitid.setter
     def commitid(self, commitid):

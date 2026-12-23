@@ -25,8 +25,10 @@ from hsfs.storage_connector import (
     BigQueryConnector,
     CRMAndAnalyticsConnector,
     CRMSource,
+    HopsworksConnector,
     RedshiftConnector,
     RestConnector,
+    SapHanaConnector,
     SnowflakeConnector,
     SqlConnector,
 )
@@ -64,6 +66,21 @@ class TestFeatureGroupEngine:
                 BigQueryConnector(id=1, name="bigquery", featurestore_id=1),
                 True,
                 True,
+            ),
+            (
+                HopsworksConnector(id=1, name="hopsworks", featurestore_id=1),
+                True,
+                True,
+            ),
+            (
+                SapHanaConnector(id=1, name="sap_hana", featurestore_id=1),
+                True,
+                True,
+            ),
+            (
+                SapHanaConnector(id=1, name="sap_hana", featurestore_id=1),
+                False,
+                False,
             ),
             (
                 SqlConnector(
@@ -160,6 +177,16 @@ class TestFeatureGroupEngine:
                 False,
                 False,
             ),
+            (
+                SqlConnector(
+                    id=1,
+                    name="sqlserver",
+                    featurestore_id=1,
+                    database_type=SqlConnector.SQLSERVER,
+                ),
+                True,
+                True,
+            ),
         ],
     )
     def test_sink_enabled_resolution_for_supported_connectors(
@@ -179,6 +206,29 @@ class TestFeatureGroupEngine:
         )
 
         assert fg.sink_enabled is expected_sink_enabled
+
+    def test_requested_sink_is_accepted_for_sap_hana(self, mocker):
+        mocker.patch("hsfs.engine._get_type")
+
+        fg = feature_group.FeatureGroup(
+            name="fg",
+            version=1,
+            featurestore_id=1,
+            primary_key=[],
+            foreign_key=[],
+            partition_key=[],
+            sink_enabled=True,
+            data_source=DataSource(
+                storage_connector=SapHanaConnector(
+                    id=1, name="sap_hana", featurestore_id=1
+                ),
+                query="SELECT * FROM sales.orders",
+            ),
+        )
+
+        fg._resolve_sink_enabled(validate_requested_sink=True)
+
+        assert fg.sink_enabled is True
 
     def test_save(self, mocker):
         # Arrange
