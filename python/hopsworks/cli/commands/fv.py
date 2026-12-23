@@ -744,16 +744,20 @@ def _split_name_version(spec: str) -> tuple[str, int | None]:
         ) from exc
 
 
-def _only_python_udfs(graph: Any) -> bool:
-    """Whether every transformation in `graph` works on one row at a time."""
+def _only_row_wise_udfs(graph: Any) -> bool:
+    """Whether every transformation in `graph` computes each row from that row alone.
+
+    A Python UDF runs one row at a time, and an Arrow UDF must not use other rows, since the rows it gets in one call differ between runtimes.
+    """
     from hsfs.hopsworks_udf import UDFExecutionMode
 
     if graph is None:
         return True
-    for tf in graph.nodes:
-        if tf.hopsworks_udf.execution_mode != UDFExecutionMode.PYTHON:
-            return False
-    return True
+    return all(
+        tf.hopsworks_udf.execution_mode
+        in (UDFExecutionMode.PYTHON, UDFExecutionMode.ARROW)
+        for tf in graph.nodes
+    )
 
 
 def _read_bounded_batch(
@@ -779,7 +783,7 @@ def _read_bounded_batch(
         source_limit = min(source_limit, query._limit)
     graph = server._model_dependent_transformation_functions_execution_graph
     # A pandas UDF can use other rows even when the caller requests only the schema.
-    if _only_python_udfs(graph):
+    if _only_row_wise_udfs(graph):
         query = query.limit(source_limit)
     frame = query.read(dataframe_type="pandas")
     if graph is not None and graph.nodes:
