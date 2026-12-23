@@ -64,6 +64,14 @@ if os.environ.get("PYTEST_XDIST_WORKER"):
 
 
 @pytest.fixture(autouse=True)
+def _spark_workers_run_this_interpreter(monkeypatch):
+    # PySpark reads PYSPARK_PYTHON when a test builds the SparkContext that every later test of the xdist worker shares.
+    # Without it the workers run the first python3 on PATH, the runner's system Python (PYTHON_VERSION_MISMATCH), so it is set again before each test in case an earlier test dropped it.
+    monkeypatch.setenv("PYSPARK_PYTHON", sys.executable)
+    monkeypatch.setenv("PYSPARK_DRIVER_PYTHON", sys.executable)
+
+
+@pytest.fixture(autouse=True)
 def _fastavro_kafka_encoding(monkeypatch):
     # Tests of the Kafka insert mock the fastavro row loop, which hopsworks-native would bypass when installed.
     # tests/core/test_kafka_engine_native.py turns it back on.
