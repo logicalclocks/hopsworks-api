@@ -40,7 +40,11 @@ from hopsworks_common.client import online_store_rest_client
 from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core.constants import HAS_HOPSWORKS_NATIVE, HAS_POLARS
 from hsfs import feature, feature_group, serving_key, training_dataset_feature
-from hsfs.core import online_store_rest_client_engine, vector_server
+from hsfs.core import (
+    feature_view_api,
+    online_store_rest_client_engine,
+    vector_server,
+)
 
 
 if HAS_POLARS:
@@ -291,6 +295,12 @@ def _vector_server(rdrs, monkeypatch, view_features):
         feature_store_name="test_featurestore",
         feature_view_name=view.name,
         feature_view_version=1,
+    )
+    # the backend has no RonSQL statements for a view of plain features
+    monkeypatch.setattr(
+        feature_view_api.FeatureViewApi,
+        "_get_serving_prepared_statement",
+        lambda *args, **kwargs: [],
     )
     server._init_serving(
         view,

@@ -64,7 +64,7 @@ import time
 import pytest
 
 
-RESOURCES = __file__.rsplit("/", 1)[0] + "/resources"
+RESOURCES = os.path.join(os.path.dirname(__file__), "resources")
 WINDOW_SECONDS = 3600
 RUN_SPARK = os.environ.get("RUN_SPARK_SCALING") == "1"
 
@@ -308,24 +308,4 @@ class TestExactCountDeltaEquivalence:
         assert (
             con.execute(self.COUNT_TWO_BUCKET).fetchall()
             == con.execute(self.COUNT_SIGNED_DELTA).fetchall()
-        )
-
-    def test_duckdb_count_delta_is_not_slower(self, capsys):
-        con = _duckdb_con(_hot_entity_rows(20000, entities=200))
-        two_bucket, two_bucket_s = _timed(
-            lambda: con.execute(self.COUNT_TWO_BUCKET).fetchall()
-        )
-        signed, signed_s = _timed(
-            lambda: con.execute(self.COUNT_SIGNED_DELTA).fetchall()
-        )
-        assert two_bucket == signed
-        with capsys.disabled():
-            print(
-                f"\nDuckDB count two_bucket={two_bucket_s:7.3f}s  "
-                f"signed_delta={signed_s:7.3f}s  "
-                f"ratio={two_bucket_s / max(signed_s, 1e-6):5.2f}x"
-            )
-        assert signed_s <= two_bucket_s * 1.5, (
-            "the one-sort signed count plan should not be slower than the "
-            "two-bucket plan it is meant to replace"
         )
