@@ -230,12 +230,13 @@ class Execution:
 
         - `attempt`: the attempt's number, counted from 1.
         - `state` and `final_status`: how the attempt ended, with the same values as [`state`][hopsworks_common.execution.Execution.state] and [`final_status`][hopsworks_common.execution.Execution.final_status].
+        - `reason`: why it failed or was killed, as [`reason`][hopsworks_common.execution.Execution.reason] said then.
         - `start_time` and `stop_time`: when it ran, in milliseconds since the epoch.
         - `logs_path` (the attempt's directory), `stdout_path` and `stderr_path`.
 
         Only `attempt` is always there.
         A path is missing when the attempt did not leave the file, and a time when it did not get that far.
-        An attempt that was set aside by a Hopsworks version that did not record outcomes has no `state`, `final_status` or `start_time`.
+        An attempt that was set aside by a Hopsworks version that did not record outcomes has no `state`, `final_status` or `start_time`, and one that did not record reasons has no `reason`.
         The current attempt is not in the list: its outcome is the execution's own `state` and `final_status`.
 
         The list is as of when this object was fetched.

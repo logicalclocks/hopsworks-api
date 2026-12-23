@@ -426,6 +426,21 @@ class TestExecutionAttemptLogs:
         with pytest.raises(JobExecutionException, match="No log files were kept"):
             engine._download_logs(ex, str(tmp_path), attempt=1)
 
+    def test_earlier_attempt_with_no_files_says_why_when_it_was_recorded(
+        self, tmp_path
+    ):
+        ex = self._execution()
+        ex._job.name = "j"
+        ex._attempts[0]["reason"] = "Logs not saved: The project has reached its quota."
+        engine = self._engine(fresh=ex, existing=set())
+
+        with pytest.raises(JobExecutionException) as refused:
+            engine._download_logs(ex, str(tmp_path), attempt=1)
+
+        assert str(refused.value).endswith(
+            "stderr.log). Logs not saved: The project has reached its quota."
+        )
+
     def test_earlier_attempt_with_one_stream_returns_none_for_the_other(self, tmp_path):
         ex = self._execution()
         ex._job.name = "j"

@@ -78,10 +78,20 @@ class ExecutionEngine:
         if earlier_attempt and not has_stdout and not has_stderr:
             # Nothing more will be written for an attempt that is over, so this is not
             # "not there yet": say so instead of returning two Nones.
-            raise JobExecutionException(
+            message = (
                 f"No log files were kept for attempt {attempt} of execution {execution.id} "
                 f"(looked for stdout at {stdout_path} and stderr at {stderr_path})."
             )
+            # It says why, e.g. "Logs not saved: ..."
+            reason = next(
+                (
+                    a.get("reason")
+                    for a in execution.attempts
+                    if a["attempt"] == attempt
+                ),
+                None,
+            )
+            raise JobExecutionException(f"{message} {reason}" if reason else message)
         if not earlier_attempt and not has_stdout and not has_stderr:
             # The backend says why when it could not save them, possibly after this object was read.
             current = self._execution_api._get(execution._job, execution.id)
