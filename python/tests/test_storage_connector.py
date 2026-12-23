@@ -3359,6 +3359,20 @@ class TestStorageConnectorToDict:
 
         assert d["sslEndpointIdentificationAlgorithm"] == "HTTPS"
 
+    def test_kafka_to_dict_keeps_endpoint_identification_turned_off(self):
+        sc = storage_connector.KafkaConnector(
+            id=None,
+            name="external_kafka",
+            featurestore_id=67,
+            bootstrap_servers="broker:9093",
+            security_protocol="SSL",
+            ssl_endpoint_identification_algorithm="",
+        )
+
+        d = sc.to_dict()
+
+        assert d["sslEndpointIdentificationAlgorithm"] == ""
+
     def test_kafka_external_flag_to_dict(self, backend_fixtures):
         json = backend_fixtures["storage_connector"]["get_kafka_external"]["response"]
         sc = storage_connector.StorageConnector.from_response_json(json)
