@@ -29,6 +29,7 @@ import pytest
 from tests.engine.test_pit_windowed_timeline import (
     RESOURCES,
     _duckdb_run_golden,
+    _epoch_seconds,
     _spark_run_golden,
     _spark_session,
 )
@@ -128,9 +129,9 @@ def _composite_normalized(rows):
             (
                 a,
                 b,
-                ts.timestamp(),
+                _epoch_seconds(ts),
                 label,
-                tuple((e["ts"].timestamp(), e["amount"]) for e in collected or ())
+                tuple((_epoch_seconds(e["ts"]), e["amount"]) for e in collected or ())
                 or None,
                 total,
                 count,

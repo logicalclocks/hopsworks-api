@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import math
 import os
+from datetime import datetime
 
 import pytest
 
@@ -141,7 +142,17 @@ EXTREMUM_EXPECTED = sorted(
 )
 
 
+def _epoch_seconds(value):
+    """Seconds since the epoch of a timestamp read back in the local time zone.
+
+    The `timestamp` method of a datetime fails on Windows within a day of the epoch, where these fixtures are.
+    """
+    return (value - datetime.fromtimestamp(0)).total_seconds()
+
+
 def _spark_session(tmp_path, app_name):
+    if os.name == "nt":
+        pytest.skip("Spark cannot save a table on Windows")
     from pyspark.sql import SparkSession
 
     return (
@@ -209,7 +220,7 @@ class TestPitWindowedTimelineGoldenSql:
                 [
                     (
                         r["pk"],
-                        r["ts"].timestamp(),
+                        _epoch_seconds(r["ts"]),
                         r["is_fraud"],
                         r["amount_sum"],
                         r["count"],
@@ -228,7 +239,7 @@ class TestPitWindowedTimelineGoldenSql:
         )
         got = sorted(
             [
-                (pk, ts.timestamp(), is_fraud, amount_sum, cnt)
+                (pk, _epoch_seconds(ts), is_fraud, amount_sum, cnt)
                 for pk, ts, is_fraud, amount_sum, cnt in rows
             ],
             key=str,
@@ -259,7 +270,7 @@ class TestPitWindowedExtremumGoldenSql:
                 [
                     (
                         r["pk"],
-                        r["ts"].timestamp(),
+                        _epoch_seconds(r["ts"]),
                         r["is_fraud"],
                         r["amount_min"],
                         r["amount_max"],
@@ -279,7 +290,7 @@ class TestPitWindowedExtremumGoldenSql:
         )
         got = sorted(
             [
-                (pk, ts.timestamp(), is_fraud, amount_min, amount_max, amount_avg)
+                (pk, _epoch_seconds(ts), is_fraud, amount_min, amount_max, amount_avg)
                 for pk, ts, is_fraud, amount_min, amount_max, amount_avg in rows
             ],
             key=str,
@@ -317,7 +328,7 @@ def _fp_normalize(rows):
     for pk, ts, is_fraud, amount_sum, cnt in rows:
         if amount_sum is not None and math.isnan(amount_sum):
             amount_sum = "NaN"
-        normalized.append((pk, ts.timestamp(), is_fraud, amount_sum, cnt))
+        normalized.append((pk, _epoch_seconds(ts), is_fraud, amount_sum, cnt))
     return sorted(normalized, key=str)
 
 

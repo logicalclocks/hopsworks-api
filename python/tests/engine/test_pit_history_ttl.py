@@ -35,6 +35,7 @@ import pytest
 
 from tests.engine.test_pit_windowed_timeline import (
     _duckdb_run_golden,
+    _epoch_seconds,
     _spark_run_golden,
     _spark_session,
 )
@@ -76,7 +77,7 @@ def _live(entity, at):
 def _seconds(value):
     # both fixtures load, and both engines return, naive local timestamps
     if isinstance(value, datetime):
-        value = value.timestamp()
+        value = _epoch_seconds(value)
     return value if value is None else round(value, 6)
 
 
