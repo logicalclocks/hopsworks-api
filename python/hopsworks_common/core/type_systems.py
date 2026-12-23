@@ -92,7 +92,9 @@ else:
 
 if HAS_PYARROW:
 
-    def _convert_offline_type_to_pyarrow_type(offline_type: str) -> pa.DataType:
+    def _convert_offline_type_to_pyarrow_type(
+        offline_type: str, keep_field_names: bool = False
+    ) -> pa.DataType:
         """Convert an offline type string to a PyArrow type.
 
         Supports simple types (int, bigint, string, etc.), array types (array<type>),
@@ -100,30 +102,36 @@ if HAS_PYARROW:
 
         Parameters:
             offline_type: The offline type string to convert.
+            keep_field_names: Keep the case of struct field names, which are lowercased otherwise.
 
         Returns:
             The corresponding PyArrow type.
         """
-        offline_type = offline_type.strip().lower()
+        offline_type = offline_type.strip()
+        if not keep_field_names:
+            offline_type = offline_type.lower()
+        lower = offline_type.lower()
 
         # Handle array types: array<type>
-        if offline_type.startswith("array<") and offline_type.endswith(">"):
+        if lower.startswith("array<") and offline_type.endswith(">"):
             element_type_str = offline_type[
                 6:-1
             ]  # Extract content between array< and >
-            element_type = _convert_offline_type_to_pyarrow_type(element_type_str)
+            element_type = _convert_offline_type_to_pyarrow_type(
+                element_type_str, keep_field_names
+            )
             return pa.list_(element_type)
 
         # Handle map types: map<key,value>, where the value may itself be nested
-        if offline_type.startswith("map<") and offline_type.endswith(">"):
+        if lower.startswith("map<") and offline_type.endswith(">"):
             key_type_str, value_type_str = _split_map_types(offline_type[4:-1])
             return pa.map_(
-                _convert_offline_type_to_pyarrow_type(key_type_str),
-                _convert_offline_type_to_pyarrow_type(value_type_str),
+                _convert_offline_type_to_pyarrow_type(key_type_str, keep_field_names),
+                _convert_offline_type_to_pyarrow_type(value_type_str, keep_field_names),
             )
 
         # Handle struct types: struct<field1:type1,field2:type2>
-        if offline_type.startswith("struct<") and offline_type.endswith(">"):
+        if lower.startswith("struct<") and offline_type.endswith(">"):
             struct_content = offline_type[7:-1]  # Extract content between struct< and >
             fields = []
             # Parse struct fields: field1:type1,field2:type2
@@ -160,7 +168,9 @@ if HAS_PYARROW:
                     i += 1
 
                 field_type_str = struct_content[type_start:i].strip()
-                field_type = _convert_offline_type_to_pyarrow_type(field_type_str)
+                field_type = _convert_offline_type_to_pyarrow_type(
+                    field_type_str, keep_field_names
+                )
                 fields.append(pa.field(field_name, field_type, nullable=True))
                 if i < len(struct_content):
                     i += 1  # Skip comma
@@ -206,7 +216,9 @@ if HAS_PYARROW:
         )
 else:
 
-    def _convert_offline_type_to_pyarrow_type(offline_type: str):
+    def _convert_offline_type_to_pyarrow_type(
+        offline_type: str, keep_field_names: bool = False
+    ):
         raise FeatureStoreException(
             "PyArrow is not installed. Cannot convert offline type to PyArrow type."
         )

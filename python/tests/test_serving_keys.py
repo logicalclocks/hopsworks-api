@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import pytest
 from hsfs import serving_key
 
 
@@ -25,3 +26,15 @@ class TestServingKeys:
 
         # Act - FSTORE-1268 This method should not throw an exception
         repr(serving_keys)
+
+    @pytest.mark.parametrize("value", [0, 0.0, False, "", None, 3])
+    def test_value_of_the_required_name_wins(self, value):
+        key = serving_key.ServingKey(feature_name="id", join_index=1, prefix="r_")
+
+        assert key._value_in({"id": 7, "r_id": value}) is value
+
+    def test_value_of_the_feature_name_without_the_required_name(self):
+        key = serving_key.ServingKey(feature_name="id", join_index=1, prefix="r_")
+
+        assert key._value_in({"id": 0}) == 0
+        assert key._value_in({"other": 7}) is None

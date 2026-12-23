@@ -186,6 +186,18 @@ class TransformationFunction:
 
         return transformation
 
+    def _with_statistics(
+        self, statistics: list[FeatureDescriptiveStatistics]
+    ) -> TransformationFunction:
+        """Copy of this transformation function that applies the given statistics.
+
+        This transformation function keeps its own statistics, and both use the same transformation context.
+        """
+        transformation = copy.copy(self)
+        transformation.__hopsworks_udf = self.__hopsworks_udf._copy_sharing_context()
+        transformation.transformation_statistics = statistics
+        return transformation
+
     @classmethod
     def from_response_json(
         cls, json_dict: dict[str, Any]

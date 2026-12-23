@@ -603,7 +603,7 @@ class TestTrinoApi:
         assert HAS_TRINO is False
 
         # Clean up by reloading constants to restore original state
-        mock_find_spec.stop()
+        mocker.stop(mock_find_spec)
         importlib.reload(constants)
 
     def test_trino_constants_with_fallback_values(self, mocker):
@@ -634,6 +634,6 @@ class TestTrinoApi:
         assert reloaded_trino_api.AUTOCOMMIT is None
 
         # Clean up: stop the mock and restore original module state.
-        mock_find_spec.stop()
+        mocker.stop(mock_find_spec)
         importlib.reload(constants)
         importlib.reload(trino_api)
