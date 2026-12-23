@@ -612,11 +612,15 @@ class TestDatasetApiUploadCompletion:
             == "id"
         )
 
-    def test_wait_for_assembly_says_when_the_server_lost_the_upload(self, mocker):
+    # 204: the server no longer knows the upload. 200: it holds the chunk, but not the file.
+    @pytest.mark.parametrize("status_code", [204, 200])
+    def test_wait_for_assembly_says_when_the_server_lost_the_upload(
+        self, mocker, status_code
+    ):
         client = mocker.patch(
             "hopsworks_common.core.dataset_api.client._get_instance"
         ).return_value
-        client._send_request.return_value = _response(204)
+        client._send_request.return_value = _response(status_code)
 
         assert not DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
 
