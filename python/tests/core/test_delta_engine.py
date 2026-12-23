@@ -3290,7 +3290,7 @@ class TestReplaceWrite:
         _patch_client(mocker, is_external=False)
         fg = _make_fg(str(tmp_path))
         fg.primary_key = ["country"]
-        fg.event_time = "metric_time__day"
+        fg.event_time = "day"
         fg.partition_key = []
         fg.online_enabled = False
         engine = DeltaEngine(1, "fs", fg, None, None)
@@ -3307,7 +3307,7 @@ class TestReplaceWrite:
         return pa.table(
             {
                 "country": pa.array([r[0] for r in rows], pa.string()),
-                "metric_time__day": pa.array([r[1] for r in rows], time_type),
+                "day": pa.array([r[1] for r in rows], time_type),
                 "revenue": pa.array([r[2] for r in rows], pa.float64()),
             }
         )
@@ -3315,10 +3315,7 @@ class TestReplaceWrite:
     @staticmethod
     def _rows(location, deltalake):
         table = deltalake.DeltaTable(location).to_pyarrow_table()
-        return sorted(
-            (r["country"], r["metric_time__day"], r["revenue"])
-            for r in table.to_pylist()
-        )
+        return sorted((r["country"], r["day"], r["revenue"]) for r in table.to_pylist())
 
     def _seed(self, engine, deltalake, time_type=None, day=None):
         day = day or (lambda d: datetime(2026, 11, d))
@@ -3438,9 +3435,7 @@ class TestReplaceWrite:
         assert len(rows) == (1 if "replace" in write_options else 4)
         table = deltalake.DeltaTable(location)
         assert table.protocol() == protocol
-        assert (
-            pa.schema(table.schema().to_arrow()).field("metric_time__day").type == utc
-        )
+        assert pa.schema(table.schema().to_arrow()).field("day").type == utc
 
     @staticmethod
     def _nested(shape, tz):
@@ -3528,7 +3523,7 @@ class TestReplaceWrite:
             pd.DataFrame(
                 {
                     "country": ["SE", "NO"],
-                    "metric_time__day": pd.to_datetime(["2026-11-04", "2026-11-04"]),
+                    "day": pd.to_datetime(["2026-11-04", "2026-11-04"]),
                     "revenue": [4.0, 5.0],
                 }
             ),
@@ -3553,7 +3548,7 @@ class TestReplaceWrite:
     def test_the_predicate_is_built_from_the_typed_bound(self, engine):
         assert engine._replace_predicate(True) is None
         assert engine._replace_predicate(datetime(2026, 11, 2, 3, 4, 5, 6)) == (
-            "\"metric_time__day\" >= '2026-11-02T03:04:05.000006'"
+            "\"day\" >= '2026-11-02T03:04:05.000006'"
         )
 
     def test_a_bound_needs_an_event_time(self, engine):
@@ -3584,27 +3579,13 @@ class TestReplaceWrite:
 
 
 class _DeltaLog:
-    """A Delta log as delta-rs reads it: the version of each commit's `export` transaction, and the data files at the head."""
+    """A Delta table as delta-rs reads it: the data files at the head."""
 
-    def __init__(self, transactions, files=("part-0.parquet",)):
-        self.transactions = transactions
+    def __init__(self, files=("part-0.parquet",)):
         self.files = list(files)
-        self.at = len(transactions) - 1
-        self.loaded = []
 
     def __call__(self, location, storage_options=None):
         return self
-
-    def version(self):
-        return self.at
-
-    def load_as_version(self, version):
-        self.loaded.append(version)
-        self.at = version
-
-    def transaction_version(self, app_id):
-        assert app_id == "export"
-        return self.transactions[self.at]
 
     def file_uris(self):
         return self.files
@@ -3628,48 +3609,19 @@ class TestDeltaRsLog:
 
         return install
 
-    def test_the_head_is_the_transactions_commit(self, engine, log):
-        delta_log = log([None, 76, 77])
-
-        assert engine._transaction_commit("export", 77, 100) == 2
-        assert delta_log.loaded == [1]
-
-    def test_a_later_commit_of_another_writer_is_skipped(self, engine, log):
-        log([None, 76, 77, 77, 77])
-
-        assert engine._transaction_commit("export", 77, 100) == 2
-
-    def test_the_first_commit_of_the_table(self, engine, log):
-        log([77])
-
-        assert engine._transaction_commit("export", 77, 100) == 0
-
-    def test_a_log_without_the_transaction(self, engine, log):
-        log([None, 76, 78])
-
-        assert engine._transaction_commit("export", 77, 100) is None
-
-    def test_the_search_is_bounded(self, engine, log):
-        log([77] * 10)
-
-        assert engine._transaction_commit("export", 77, 3) is None
-
-    def test_a_table_no_commit_created_has_no_data_and_no_transaction(
-        self, engine, mocker, monkeypatch
-    ):
+    def test_a_table_no_commit_created_has_no_data(self, engine, mocker, monkeypatch):
         table = mocker.Mock()
         _, table_not_found_error = _patch_deltalake_modules(mocker, monkeypatch, table)
         table.side_effect = table_not_found_error("none")
 
         assert engine._has_data() is False
-        assert engine._transaction_commit("export", 77, 100) is None
 
     def test_a_table_created_empty_has_no_data(self, engine, log):
-        log([None], files=())
+        log(files=())
 
         assert engine._has_data() is False
 
     def test_a_table_with_a_data_file_has_data(self, engine, log):
-        log([None, 77])
+        log()
 
         assert engine._has_data() is True

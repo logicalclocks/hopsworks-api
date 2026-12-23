@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import threading
 from unittest import mock
 
@@ -33,10 +34,8 @@ from hopsworks_common.core import semantic_layer_text
 from hopsworks_common.semantic_layer import (
     SemanticBuild,
     SemanticExport,
-    SemanticGroupBy,
     SemanticIssue,
-    SemanticMetric,
-    SemanticSavedQuery,
+    SemanticQueryResult,
     SemanticServing,
 )
 
@@ -46,8 +45,17 @@ pytest.importorskip("fastmcp")
 from hopsworks.mcp.tools.semantic_layer import SemanticLayerTools  # noqa: E402
 
 
+STATEMENT = (
+    "SELECT customer.country AS country, AGG(revenue) AS revenue FROM orders GROUP BY 1"
+)
+
+
 def _rows(text):
     return list(csv.reader(io.StringIO(text)))
+
+
+def _ran(columns, **answered):
+    return SemanticQueryResult(rows=pd.DataFrame(columns), **answered)
 
 
 @pytest.fixture
@@ -84,19 +92,29 @@ def test_every_tool_registers_with_the_semantic_layer_tag():
     SemanticLayerTools(mcp)
 
     tags = [call.kwargs["tags"] for call in mcp.tool.call_args_list]
-    assert len(tags) == 15
-    assert all("semantic_layer" in t for t in tags)
-    assert sum("write" in t for t in tags) == 2
     tools = [call.args[0].__name__ for call in mcp.tool.return_value.call_args_list]
     registered = dict(zip(tools, tags, strict=True))
-    assert {"write", "stateful"} <= set(registered["create_dashboard_from_metrics"])
-    for tool in (
+    assert set(registered) == {
+        "list_semantic_projects",
+        "list_metrics",
         "list_saved_queries",
-        "query_saved_query",
         "list_exports",
         "list_query_history",
+        "get_semantic_catalog",
+        "search_semantic_layer",
+        "get_semantic_objects",
+        "query_semantic_layer",
+        "run_saved_query",
+        "get_compiled_sql",
+        "get_semantic_project_tags",
         "validate_semantic_project",
-    ):
+        "compile_semantic_project",
+        "create_dashboard_from_metrics",
+    }
+    assert all("semantic_layer" in t for t in tags)
+    writes = {name for name, t in registered.items() if "write" in t}
+    assert writes == {"compile_semantic_project", "create_dashboard_from_metrics"}
+    for tool in set(registered) - writes:
         assert set(registered[tool]) == {"semantic_layer", "read", "stateful"}
 
 
@@ -112,7 +130,7 @@ def test_list_query_history_is_csv_of_the_newest_queries(tools, sl, sales):
                 "rows": 3,
                 "cache": "hit",
                 "error": None,
-                "request": {"metrics": ["revenue"]},
+                "request": {"sql": "SELECT AGG(revenue) FROM orders"},
                 "started_at": pd.Timestamp("2026-11-08T10:00:00Z"),
                 "sql": "SELECT 1",
             }
@@ -144,7 +162,7 @@ def test_list_query_history_is_csv_of_the_newest_queries(tools, sl, sales):
         "3",
         "hit",
         "",
-        '{"metrics": ["revenue"]}',
+        '{"sql": "SELECT AGG(revenue) FROM orders"}',
         "3f8c2a52-0000-4000-8000-000000000001",
     ]
 
@@ -152,18 +170,22 @@ def test_list_query_history_is_csv_of_the_newest_queries(tools, sl, sales):
 def test_list_exports_is_csv_of_each_export_and_its_last_run(tools, sl, sales):
     sales.exports.return_value = [
         SemanticExport(
-            name="revenue_daily",
+            name="revenue_by_country",
             saved_query="revenue_by_country",
-            feature_group="revenue_daily",
+            feature_group="revenue_by_country",
             version=1,
+            primary_key=["country", "day"],
+            event_time="day",
             schedule="0 0 2 * * ?",
             lookback="7 days",
             enabled=True,
             last_status="TRUNCATED",
             last_run="2026-11-07T02:00:05Z",
-            last_message="Saved query 'revenue_by_country' has more rows than the cap",
+            last_message="Saved query 'revenue_by_country' reached the gateway's cap",
         ),
-        SemanticExport(name="on_demand", saved_query="q", last_status="NEVER_RUN"),
+        SemanticExport(
+            name="on_demand", saved_query="on_demand", last_status="NEVER_RUN"
+        ),
     ]
 
     rows = _rows(_call(tools.list_exports("sales")))
@@ -174,6 +196,8 @@ def test_list_exports_is_csv_of_each_export_and_its_last_run(tools, sl, sales):
             "saved_query",
             "feature_group",
             "version",
+            "primary_key",
+            "event_time",
             "schedule",
             "lookback",
             "enabled",
@@ -183,19 +207,21 @@ def test_list_exports_is_csv_of_each_export_and_its_last_run(tools, sl, sales):
             "last_message",
         ],
         [
-            "revenue_daily",
             "revenue_by_country",
-            "revenue_daily",
+            "revenue_by_country",
+            "revenue_by_country",
             "1",
+            "country day",
+            "day",
             "0 0 2 * * ?",
             "7 days",
             "True",
             "TRUNCATED",
             "2026-11-07T02:00:05Z",
             "",
-            "Saved query 'revenue_by_country' has more rows than the cap",
+            "Saved query 'revenue_by_country' reached the gateway's cap",
         ],
-        ["on_demand", "q", "", "", "", "", "", "NEVER_RUN", "", "", ""],
+        ["on_demand", "on_demand", "", "", "", "", "", "", "", "NEVER_RUN", "", "", ""],
     ]
 
 
@@ -226,174 +252,236 @@ def test_list_semantic_projects_reports_what_each_serves(tools, sl, sales):
 
 def test_list_metrics_is_csv_with_tags_as_json(tools, sl, sales):
     sales.list_metrics.return_value = [
-        SemanticMetric(
-            name="revenue",
-            type="SIMPLE",
-            label="Revenue",
-            description="Gross, in EUR",
-            tags={"ownership": {"owner": "finance"}},
-        ),
-        SemanticMetric(name="orders", type="SIMPLE"),
+        {
+            "name": "orders.revenue",
+            "table": "orders",
+            "field": "revenue",
+            "label": "Revenue",
+            "description": "Gross, in EUR",
+            "datatype": "double",
+            "expr": "SUM(amount)",
+            "tags": {"ownership": {"owner": "finance"}},
+            "group_by": ["ordered_day", "region"],
+        },
+        {
+            "name": "sales.unpaid",
+            "table": "sales",
+            "field": "unpaid",
+            "label": None,
+            "description": None,
+            "datatype": None,
+            "expr": "AGG(revenue) - AGG(paid)",
+            "tags": {},
+            "group_by": [],
+        },
     ]
     ctx = mock.AsyncMock()
 
     rows = _rows(_call(tools.list_metrics("sales", tag=["ownership"], ctx=ctx)))
 
-    sales.list_metrics.assert_called_once_with(tag=["ownership"])
+    sales.list_metrics.assert_called_once_with(tags=["ownership"], as_member=None)
     assert rows == [
-        ["name", "type", "label", "description", "tags"],
         [
+            "table",
+            "metric",
+            "label",
+            "description",
+            "datatype",
+            "expr",
+            "group_by",
+            "tags",
+        ],
+        [
+            "orders",
             "revenue",
-            "SIMPLE",
             "Revenue",
             "Gross, in EUR",
+            "double",
+            "SUM(amount)",
+            "ordered_day, region",
             '{"ownership": {"owner": "finance"}}',
         ],
-        ["orders", "SIMPLE", "", "", ""],
+        ["sales", "unpaid", "", "", "", "AGG(revenue) - AGG(paid)", "", ""],
     ]
     ctx.info.assert_awaited()
 
 
-def test_get_dimensions_lists_granularities_and_entity_paths(tools, sl, sales):
-    sales.dimensions.return_value = [
-        SemanticGroupBy(
-            name="metric_time",
-            type="TIME",
-            entity_path=[],
-            queryable_granularities=["day", "month"],
-        ),
-        SemanticGroupBy(
-            name="customer__country",
-            type="CATEGORICAL",
-            entity_path=["customer"],
-            description="ISO code",
-        ),
+def test_get_semantic_catalog_is_one_row_per_field(tools, sl, sales):
+    sales.catalog.return_value = {
+        "buildId": 12,
+        "stale": False,
+        "tables": [
+            {
+                "name": "orders",
+                "type": "dataset",
+                "fields": [
+                    {"name": "status", "kind": "column", "datatype": "varchar"},
+                    {
+                        "name": "revenue",
+                        "kind": "metric",
+                        "datatype": "double",
+                        "label": "Revenue",
+                    },
+                    {
+                        "name": "customer",
+                        "kind": "relationship",
+                        "target": "customers",
+                        "description": "Who ordered.",
+                    },
+                ],
+            },
+            {"name": "revenue_by_country", "type": "saved_query"},
+        ],
+    }
+
+    rows = _rows(_call(tools.get_semantic_catalog("sales", table="orders")))
+
+    sales.catalog.assert_called_once_with("orders")
+    assert rows == [
+        ["table", "type", "field", "kind", "datatype", "target", "description"],
+        ["orders", "dataset", "status", "column", "varchar", "", ""],
+        ["orders", "dataset", "revenue", "metric", "double", "", "Revenue"],
+        [
+            "orders",
+            "dataset",
+            "customer",
+            "relationship",
+            "",
+            "customers",
+            "Who ordered.",
+        ],
     ]
 
-    rows = _rows(_call(tools.get_dimensions("sales", ["revenue"])))
 
-    sales.dimensions.assert_called_once_with(metrics=["revenue"])
-    assert rows[1:] == [
-        ["metric_time", "TIME", "day month", "", ""],
-        ["customer__country", "CATEGORICAL", "", "customer", "ISO code"],
-    ]
-
-
-def test_get_entities_and_dimension_values(tools, sl, sales):
-    sales.entities.return_value = [
-        SemanticGroupBy(name="customer", type="ENTITY", entity_path=["order"])
-    ]
-    sales.dimension_values.return_value = ["SE", None]
-
-    entities = _rows(_call(tools.get_entities("sales")))
-    values = _rows(
-        _call(tools.get_dimension_values("sales", "customer__country", limit=5))
-    )
-
-    sales.entities.assert_called_once_with(metrics=None)
-    assert entities == [
-        ["name", "entity_path", "description"],
-        ["customer", "order", ""],
-    ]
-    sales.dimension_values.assert_called_once_with(
-        "customer__country", metrics=None, limit=5
-    )
-    assert values == [["customer__country"], ["SE"], [""]]
-
-
-def test_query_metrics_returns_the_rows_as_csv(tools, sl, sales):
-    sales.query.return_value = pd.DataFrame(
-        {"metric_time__month": ["2026-01-01"], "revenue": [100.5]}
-    )
+def test_search_is_csv_and_names_the_next_page(tools, sl, sales):
+    sales.search.return_value = {
+        "results": [
+            {
+                "id": "f:orders:revenue",
+                "type": "Metric",
+                "label": "Revenue",
+                "description": None,
+                "parent": "t:orders",
+                "score": 3.5,
+            }
+        ],
+        "total": 7,
+        "next_offset": 1,
+    }
 
     text = _call(
-        tools.query_metrics(
-            "sales",
-            ["revenue"],
-            group_by=["metric_time__month"],
-            where=["{{ Dimension('customer__country') }} = 'SE'"],
-            order_by=["-revenue"],
-        )
+        tools.search_semantic_layer("sales", "revenue", types=["Metric"], limit=1)
     )
 
-    assert _rows(text) == [["metric_time__month", "revenue"], ["2026-01-01", "100.5"]]
-    sales.query.assert_called_once_with(
-        metrics=["revenue"],
-        group_by=["metric_time__month"],
-        where=["{{ Dimension('customer__country') }} = 'SE'"],
-        order_by=["-revenue"],
-        limit=100,
-        dataframe_type="pandas",
+    sales.search.assert_called_once_with("revenue", limit=1, offset=0, types=["Metric"])
+    assert _rows(text)[:2] == [
+        ["id", "type", "label", "description", "parent", "score"],
+        ["f:orders:revenue", "Metric", "Revenue", "", "t:orders", "3.5"],
+    ]
+    assert text.splitlines()[-1] == (
+        "... 7 results match: ask again with offset 1 for the next ones."
     )
 
 
-def test_list_saved_queries_is_csv_with_space_separated_lists(tools, sl, sales):
-    sales.list_saved_queries.return_value = [
-        SemanticSavedQuery(
-            name="revenue_by_country",
-            label="Revenue by country",
-            description="Monthly, per country",
-            metrics=["revenue", "orders"],
-            group_by=["metric_time__month", "customer__country"],
-        ),
-        SemanticSavedQuery(name="all_revenue", metrics=["revenue"]),
+def test_the_last_page_of_a_search_has_no_note(tools, sl, sales):
+    sales.search.return_value = {"results": [], "total": 0, "next_offset": None}
+
+    text = _call(tools.search_semantic_layer("sales", "nothing"))
+
+    assert text == "id,type,label,description,parent,score\n"
+
+
+def test_get_semantic_objects_is_json_of_each_id(tools, sl, sales):
+    objects = {
+        "dataset:orders": {"id": "dataset:orders", "type": "Dataset"},
+        "metric:orders:nope": None,
+    }
+    sales.get_objects.return_value = objects
+
+    text = _call(
+        tools.get_semantic_objects("sales", ["dataset:orders", "metric:orders:nope"])
+    )
+
+    sales.get_objects.assert_called_once_with(["dataset:orders", "metric:orders:nope"])
+    assert json.loads(text) == objects
+
+
+def test_query_semantic_layer_runs_the_statement_and_returns_csv(tools, sl, sales):
+    sales.execute.return_value = _ran({"country": ["SE"], "revenue": [100.5]})
+
+    text = _call(tools.query_semantic_layer("sales", STATEMENT))
+
+    assert _rows(text) == [["country", "revenue"], ["SE", "100.5"]]
+    sales.execute.assert_called_once_with(
+        STATEMENT, saved_query=None, dataframe_type="pandas", max_rows=100
+    )
+
+
+def test_the_limit_bounds_the_rows_the_gateway_returns_and_a_cut_says_so(
+    tools, sl, sales
+):
+    sales.execute.return_value = _ran({"n": range(2)}, truncated=True)
+
+    text = _call(tools.query_semantic_layer("sales", STATEMENT, limit=2))
+
+    assert sales.execute.call_args.kwargs["max_rows"] == 2
+    assert text.splitlines() == [
+        "n",
+        "0",
+        "1",
+        "... the first 2 rows, and there may be more: add a LIMIT, a WHERE clause "
+        "or group by less to see the rest.",
     ]
-    ctx = mock.AsyncMock()
-
-    rows = _rows(_call(tools.list_saved_queries("sales", ctx=ctx)))
-
-    assert rows == [
-        ["name", "label", "description", "metrics", "group_by"],
-        [
-            "revenue_by_country",
-            "Revenue by country",
-            "Monthly, per country",
-            "revenue orders",
-            "metric_time__month customer__country",
-        ],
-        ["all_revenue", "", "", "revenue", ""],
-    ]
-    ctx.info.assert_awaited()
 
 
-def test_query_saved_query_runs_it_off_the_event_loop_and_returns_csv(tools, sl, sales):
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_limit_below_one_is_refused_before_the_query(tools, sl, sales, limit):
+    with pytest.raises(ValueError, match="limit must be a whole number of 1 or more"):
+        _call(tools.query_semantic_layer("sales", STATEMENT, limit=limit))
+
+    sales.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("call", ["statement", "saved_query"])
+def test_a_result_the_gateway_cut_says_so_below_the_tools_limit(tools, sl, sales, call):
+    sales.execute.return_value = _ran({"n": range(3)}, truncated=True)
+
+    text = _call(
+        tools.query_semantic_layer("sales", STATEMENT, limit=100)
+        if call == "statement"
+        else tools.run_saved_query("sales", "revenue_by_country", limit=100)
+    )
+
+    assert text.splitlines()[:4] == ["n", "0", "1", "2"]
+    assert "cut the result at its row limit, 3 rows" in text.splitlines()[-1]
+
+
+def test_a_complete_result_has_no_notice(tools, sl, sales):
+    sales.execute.return_value = _ran({"n": range(3)}, truncated=False)
+
+    assert _call(tools.query_semantic_layer("sales", STATEMENT)) == "n\n0\n1\n2\n"
+
+
+def test_run_saved_query_runs_it_off_the_event_loop_and_returns_csv(tools, sl, sales):
     callers = []
 
-    def query(**kwargs):
+    def query(*args, **kwargs):
         callers.append(threading.current_thread())
-        return pd.DataFrame({"customer__country": ["SE"], "revenue": [10.0]})
+        return _ran({"country": ["SE"], "revenue": [10.0]})
 
-    sales.query.side_effect = query
+    sales.execute.side_effect = query
 
-    text = _call(
-        tools.query_saved_query(
-            "sales",
-            "revenue_by_country",
-            where=["{{ Dimension('customer__country') }} = 'SE'"],
-        )
-    )
+    text = _call(tools.run_saved_query("sales", "revenue_by_country"))
 
-    assert _rows(text) == [["customer__country", "revenue"], ["SE", "10.0"]]
-    sales.query.assert_called_once_with(
-        saved_query="revenue_by_country",
-        group_by=None,
-        where=["{{ Dimension('customer__country') }} = 'SE'"],
-        limit=100,
-        dataframe_type="pandas",
+    assert _rows(text) == [["country", "revenue"], ["SE", "10.0"]]
+    sales.execute.assert_called_once_with(
+        None, saved_query="revenue_by_country", dataframe_type="pandas", max_rows=100
     )
     assert callers[0] is not threading.main_thread()
 
 
-def test_an_empty_group_by_asks_for_the_saved_query_totals(tools, sl, sales):
-    sales.query.return_value = pd.DataFrame({"revenue": [10.0]})
-
-    _call(tools.query_saved_query("sales", "revenue_by_country", group_by=[]))
-
-    assert sales.query.call_args.kwargs["group_by"] == []
-
-
 def test_an_unknown_saved_query_raises_the_gateway_error(tools, sl, sales):
-    sales.query.side_effect = SemanticLayerException(
+    sales.execute.side_effect = SemanticLayerException(
         "not found",
         status_code=404,
         error_code="SEMANTIC_LAYER_NOT_FOUND",
@@ -401,16 +489,44 @@ def test_an_unknown_saved_query_raises_the_gateway_error(tools, sl, sales):
     )
 
     with pytest.raises(SemanticLayerException, match="not found"):
-        _call(tools.query_saved_query("sales", "nope"))
+        _call(tools.run_saved_query("sales", "nope"))
+
+
+def test_list_saved_queries_is_csv_with_space_separated_columns(tools, sl, sales):
+    sales.list_saved_queries.return_value = [
+        {
+            "name": "revenue_by_country",
+            "label": "Revenue by country",
+            "description": "Per country",
+            "columns": ["country", "revenue"],
+            "sql": STATEMENT,
+            "file": "models/saved/revenue_by_country.sql",
+        },
+        {"name": "all_revenue", "columns": ["revenue"], "sql": "SELECT 1"},
+    ]
+    ctx = mock.AsyncMock()
+
+    rows = _rows(_call(tools.list_saved_queries("sales", ctx=ctx)))
+
+    assert rows == [
+        ["name", "label", "description", "columns", "sql"],
+        [
+            "revenue_by_country",
+            "Revenue by country",
+            "Per country",
+            "country revenue",
+            STATEMENT,
+        ],
+        ["all_revenue", "", "", "revenue", "SELECT 1"],
+    ]
+    ctx.info.assert_awaited()
 
 
 def test_a_long_answer_is_cut_at_a_line_and_says_so(tools, sl, sales, monkeypatch):
     monkeypatch.setattr(semantic_layer_text, "MAX_RESPONSE_CHARS", 30)
-    sales.query.return_value = pd.DataFrame(
-        {"country": [f"c{i:03}" for i in range(50)]}
-    )
+    sales.execute.return_value = _ran({"country": [f"c{i:03}" for i in range(50)]})
 
-    text = _call(tools.query_metrics("sales", ["orders"], limit=None))
+    text = _call(tools.query_semantic_layer("sales", STATEMENT, limit=1000))
 
     kept, note = text.rsplit("\n", 2)[0], text.splitlines()[-1]
     assert len(kept) <= 30
@@ -420,11 +536,11 @@ def test_a_long_answer_is_cut_at_a_line_and_says_so(tools, sl, sales, monkeypatc
 
 def test_a_cut_answer_with_multiline_cells_is_still_csv(tools, sl, sales, monkeypatch):
     monkeypatch.setattr(semantic_layer_text, "MAX_RESPONSE_CHARS", 60)
-    sales.query.return_value = pd.DataFrame(
+    sales.execute.return_value = _ran(
         {"note": [f"line one {i}\nline two" for i in range(20)], "n": range(20)}
     )
 
-    text = _call(tools.query_metrics("sales", ["orders"], limit=None))
+    text = _call(tools.query_semantic_layer("sales", STATEMENT, limit=1000))
 
     data, note = text[: text.rindex("... cut")], text[text.rindex("... cut") :]
     rows = list(csv.reader(io.StringIO(data), strict=True))
@@ -435,26 +551,20 @@ def test_a_cut_answer_with_multiline_cells_is_still_csv(tools, sl, sales, monkey
 
 
 def test_missing_values_are_empty_cells(tools, sl, sales):
-    sales.query.return_value = pd.DataFrame({"country": ["SE", None], "n": [1.0, None]})
+    sales.execute.return_value = _ran({"country": ["SE", None], "n": [1.0, None]})
 
-    text = _call(tools.query_metrics("sales", ["orders"], limit=None))
+    text = _call(tools.query_semantic_layer("sales", STATEMENT))
 
     assert text.splitlines() == ["country,n", "SE,1.0", ","]
 
 
-def test_get_metrics_compiled_sql_passes_the_query(tools, sl, sales):
+def test_get_compiled_sql_compiles_the_statement(tools, sl, sales):
     sales.sql.return_value = "SELECT 1"
 
-    sql = _call(
-        tools.get_metrics_compiled_sql(
-            "sales", ["revenue"], group_by=["metric_time__day"]
-        )
-    )
+    sql = _call(tools.get_compiled_sql("sales", STATEMENT))
 
     assert sql == "SELECT 1"
-    sales.sql.assert_called_once_with(
-        ["revenue"], group_by=["metric_time__day"], where=None, order_by=None, limit=100
-    )
+    sales.sql.assert_called_once_with(STATEMENT)
 
 
 def test_get_semantic_project_tags(tools, sl, sales):
@@ -478,9 +588,9 @@ def test_validate_reports_the_issues_without_compiling(tools, sl, sales):
                 level="ERROR",
                 rule="METRIC_TAG_UNKNOWN_SCHEMA",
                 message="no tag schema 'owner'",
-                file="models/semantic.yml",
+                file="models/orders.yml",
                 line=40,
-                element="metric:revenue",
+                element="calculation:orders.revenue",
             )
         ],
     )
@@ -540,12 +650,20 @@ def test_create_dashboard_from_metrics_returns_id_title_and_url_off_the_event_lo
 
     dashboard = _call(
         tools.create_dashboard_from_metrics(
-            "sales", ["revenue", "orders"], group_by=["customer__country"]
+            "sales",
+            "orders",
+            ["revenue", "order_count"],
+            group_by=["status"],
+            time_column="ordered_at",
         )
     )
 
     sales.create_dashboard.assert_called_once_with(
-        ["revenue", "orders"], group_by=["customer__country"], title=None
+        "orders",
+        ["revenue", "order_count"],
+        group_by=["status"],
+        time_column="ordered_at",
+        title=None,
     )
     assert dashboard.model_dump() == {
         "id": 12,

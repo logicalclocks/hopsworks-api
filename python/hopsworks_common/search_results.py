@@ -392,7 +392,6 @@ class SemanticProjectSearchResult(SearchResultItem):
     def __init__(self, data: dict):
         super().__init__(data)
         self._root_path = data.get("rootPath")
-        self._format = data.get("format")
         self._deployment_mode = data.get("deploymentMode")
         self._semantic_project_id = data.get("semanticProjectId")
 
@@ -401,12 +400,6 @@ class SemanticProjectSearchResult(SearchResultItem):
     def root_path(self) -> str | None:
         """HopsFS directory the semantic project reads its definitions from."""
         return self._root_path
-
-    @public
-    @property
-    def format(self) -> str | None:
-        """Format of the definitions: `AUTO`, `DBT`, `NATIVE` or `MANIFEST_JSON`."""
-        return self._format
 
     @public
     @property
@@ -429,7 +422,6 @@ class SemanticProjectSearchResult(SearchResultItem):
         return {
             **super().json(),
             "root_path": self._root_path,
-            "format": self._format,
             "deployment_mode": self._deployment_mode,
             "semantic_project_id": self._semantic_project_id,
         }

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1240,15 +1242,13 @@ def test_bronze_records_the_metrics_and_the_dashboard_its_generator_has(
     doc = _doc(target)
     assert doc["semantic_project"] == {
         "name": "clickstream_bronze",
-        "path": "dbt",
-        "time_spine": {
-            "start": "2020-01-01",
-            "end": "2030-12-31",
-            "grains": ["day", "hour"],
-        },
+        "path": "semantic",
     }
+    definitions = target / "semantic" / "models"
+    assert (definitions / "clickstream.yml").is_file()
+    assert (definitions / "saved" / "daily_overview.sql").is_file()
     assert doc["dashboard"] == {"program": "clickstream_dashboard.py"}
-    assert set(doc["reconcile"]) >= {"revenue", "sessions"}
+    assert set(doc["reconcile"]) >= {"order_lines.revenue", "sessions.sessions"}
     # Both are built from the tables the backfill writes, before the jobs are scheduled.
     assert list(doc["phases"]) == [
         "code",
@@ -1258,7 +1258,6 @@ def test_bronze_records_the_metrics_and_the_dashboard_its_generator_has(
         "schedule",
         "verify",
     ]
-    assert (target / "dbt" / "models" / "clickstream.yml").is_file()
     assert (target / "clickstream_dashboard.py").is_file()
     # The layer's own tests read its system.yaml, which has no bronze.yaml beside it.
     done = subprocess.run(
@@ -1330,15 +1329,14 @@ def test_semantic_copies_the_blueprint_and_records_its_parts(tmp_path, monkeypat
     }
     assert doc["semantic_project"] == {
         "name": "shop_semantic",
-        "path": "dbt",
-        "time_spine": {"start": "2020-01-01", "end": "2030-12-31"},
+        "path": "semantic",
     }
     assert doc["app"] == {
         "name": "shop-semantic-chat",
         "path": "app",
         "environment": "python-agent-pipeline",
     }
-    assert "revenue" in doc["reconcile"]
+    assert "order_items.revenue" in doc["reconcile"]
     assert list(doc["phases"]) == [
         "code",
         "backfill",
@@ -1352,8 +1350,8 @@ def test_semantic_copies_the_blueprint_and_records_its_parts(tmp_path, monkeypat
     assert app["semantic_project"] == "shop_semantic" and app["examples"]
     for path in (
         "ecommerce.py",
-        "dbt/dbt_project.yml",
-        "dbt/models/ecommerce.yml",
+        "semantic/models/ecommerce.yml",
+        "semantic/models/saved/revenue_by_region_monthly.sql",
         "app/app.py",
         "app/translator.py",
         "app/static/app.js",
@@ -1416,10 +1414,25 @@ def test_the_semantic_chat_app_asks_for_no_endpoint_or_key():
         in guide
     )
     assert "never ask for an endpoint or an API key" in guide
-    # A Terminal is given no model, so the run there sets what a deployed app gets.
-    assert "get_openai_url()" in guide and "HOPSWORKS_LLM_MODEL=default" in guide
     # A Terminal's own server listens on 8080.
     assert "APP_PORT=18080" in guide and "localhost:8080" not in guide
+
+
+def test_the_semantic_chat_app_is_created_to_query_as_each_member():
+    from hopsworks.cli import commands
+
+    guide = (
+        Path(commands.__file__).parents[1] / "templates" / "hops-semantic-layer.md"
+    ).read_text(encoding="utf-8")
+
+    [create] = re.findall(r"`(hops app create <app\.name> [^`]*)`", guide)
+    assert "--semantic-access" in create
+    # Each option is one the command takes.
+    # The command groups load on first use.
+    context = click.Context(cli)
+    command = cli.get_command(context, "app").get_command(context, "create")
+    options = {o for param in command.params for o in param.opts}
+    assert set(re.findall(r"--[a-z-]+", create)) - options == set()
 
 
 def test_semantic_refuses_a_blueprint_the_references_do_not_hold(tmp_path, monkeypatch):
@@ -2169,7 +2182,7 @@ def test_the_shop_app_without_a_usable_model_says_why_and_takes_no_question(shop
 
     assert shop_app._llm() == (None, None, "No LLM is configured for this project.")
     with pytest.raises(HTTPException) as refused:
-        shop_app.ask(shop_app.Ask(question="revenue by month"))
+        shop_app.ask(shop_app.Ask(question="revenue by month"), visitor=None)
     assert refused.value.status_code == 503
     assert "No LLM is configured for this project." in refused.value.detail
     assert "Queries edited by hand still run." in refused.value.detail
@@ -2197,6 +2210,233 @@ def test_the_shop_app_keeps_the_llms_error_text_in_its_log(shop_app):
     assert (
         failed.value.detail == "The LLM did not answer; the app's log has the detail."
     )
+
+
+def _member_token(member: str, minted: int = 1) -> str:
+    """A token as the proxy mints one per request: the same member's differ."""
+    claims = json.dumps({"sub": member, "iat": minted}).encode()
+    return f"h.{base64.urlsafe_b64encode(claims).decode().rstrip('=')}.s"
+
+
+class _MembersProject:
+    """The semantic project behind the gateway: each member reads the regions and the revenue of their own."""
+
+    REGIONS = {"alice": ["Europe"], "bob": ["Asia Pacific"]}
+    REVENUE = {"alice": 1.0, "bob": 2.0}
+    CATALOG = {
+        "tables": [
+            {
+                "name": "orders",
+                "type": "dataset",
+                "fields": [
+                    {"name": "region", "kind": "column", "datatype": "VARCHAR"},
+                    {"name": "revenue", "kind": "metric", "description": "In USD."},
+                ],
+            }
+        ]
+    }
+
+    def __init__(self):
+        self.calls = []
+        self.accepted = set()
+        # The build the catalog and the queries answer from, which a promotion moves on.
+        self.catalog_build = self.query_build = 12
+
+    def _member(self, what, token):
+        self.calls.append((what, token))
+        if token not in self.accepted:
+            err = RuntimeError("Semantic layer request failed (HTTP 401)")
+            err.status_code = 401
+            raise err
+        payload = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=="))["sub"]
+
+    def for_member(self, token):
+        from hopsworks_common.semantic_layer import SemanticProject
+
+        return SemanticProject.for_member(self, token)
+
+    def catalog(self, table=None, as_member=None):
+        self._member("catalog", as_member)
+        return {**self.CATALOG, "buildId": self.catalog_build}
+
+    def sql(self, statement=None, *, saved_query=None, as_member=None):
+        self._member("sql", as_member)
+        return f"-- compiled\n{statement}"
+
+    def query(
+        self,
+        statement=None,
+        *,
+        saved_query=None,
+        cache=True,
+        dataframe_type="default",
+        as_member=None,
+        max_rows=None,
+    ):
+        member = self._member("query", as_member)
+        if statement.startswith("SELECT DISTINCT region"):
+            return [{"region": r} for r in self.REGIONS[member]]
+        return [{"revenue": self.REVENUE[member]}]
+
+    def execute(self, statement=None, *, as_member=None, **options):
+        rows = self.query(statement, as_member=as_member, **options)
+        return SimpleNamespace(rows=rows, build_id=self.query_build)
+
+    def sampled(self, token):
+        return self.calls.count(("query", token))
+
+
+@pytest.fixture
+def visited(shop_app, monkeypatch):
+    """The blueprint's app served over HTTP, and the semantic project it asks."""
+    from fastapi.testclient import TestClient
+
+    semantic = _MembersProject()
+    monkeypatch.setattr(shop_app, "_semantic_project", lambda: semantic)
+    return SimpleNamespace(
+        module=shop_app, http=TestClient(shop_app.app), semantic=semantic
+    )
+
+
+def _as(token: str | None) -> dict:
+    return {} if token is None else {"X-Hopsworks-User-Token": token}
+
+
+REVENUE = {"query": {"table": "orders", "metrics": ["revenue"]}}
+
+
+@pytest.mark.parametrize("token", [None, ""])
+def test_the_shop_app_answers_401_without_a_member_token_and_reads_nothing(
+    visited, token
+):
+    answers = [
+        visited.http.get("/api/catalog", headers=_as(token)),
+        visited.http.post("/api/ask", json={"question": "revenue"}, headers=_as(token)),
+        visited.http.post("/api/run", json=REVENUE, headers=_as(token)),
+    ]
+
+    for answer in answers:
+        assert answer.status_code == 401
+        assert "only project members" in answer.json()["detail"]
+    assert visited.semantic.calls == []
+    assert visited.module.project.serving.asked == []
+    # The page itself and the readiness probe hold no data.
+    assert visited.http.get("/health").status_code == 200
+    assert visited.http.get("/").status_code == 200
+
+
+def test_two_members_of_the_shop_app_share_no_sampled_value_and_no_result(visited):
+    alice, bob = _member_token("alice"), _member_token("bob")
+    visited.semantic.accepted = {alice, bob}
+
+    def regions(token):
+        answer = visited.http.get("/api/catalog", headers=_as(token))
+        assert answer.headers["cache-control"] == "no-store"
+        [table] = answer.json()["tables"]
+        return next(f["values"] for f in table["fields"] if f["name"] == "region")
+
+    for _ in range(2):
+        assert regions(alice) == ["Europe"]
+        assert regions(bob) == ["Asia Pacific"]
+    # Sampled once each, and kept apart.
+    assert (visited.semantic.sampled(alice), visited.semantic.sampled(bob)) == (1, 1)
+
+    rows = [
+        visited.http.post("/api/run", json=REVENUE, headers=_as(token)).json()["rows"]
+        for token in (alice, bob)
+    ]
+    assert rows == [[[1.0]], [[2.0]]]
+    # A value only the other member reads is unknown, as any other is.
+    refused = visited.http.post(
+        "/api/run",
+        json={
+            "query": {
+                **REVENUE["query"],
+                "filters": [{"field": "region", "op": "=", "value": "Asia Pacific"}],
+            }
+        },
+        headers=_as(alice),
+    )
+    assert refused.status_code == 400
+    assert refused.json()["detail"].endswith("it takes Europe")
+
+
+def test_the_shop_app_asks_the_model_with_the_members_values_alone(visited):
+    alice, bob = _member_token("alice"), _member_token("bob")
+    visited.semantic.accepted = {alice, bob}
+    visited.module.project.serving.reply = json.dumps(REVENUE["query"])
+    visited.http.get("/api/catalog", headers=_as(bob))
+
+    answer = visited.http.post(
+        "/api/ask", json={"question": "revenue"}, headers=_as(alice)
+    )
+
+    assert answer.json()["rows"] == [[1.0]]
+    [prompt] = [
+        request["messages"][0]["content"]
+        for kind, request in visited.module.project.serving.asked
+        if kind == "chat"
+    ]
+    assert "Europe" in prompt and "Asia Pacific" not in prompt
+    assert {token for what, token in visited.semantic.calls[-2:]} == {alice}
+
+
+def test_the_shop_app_reuses_a_members_values_only_with_a_token_the_gateway_accepts(
+    visited,
+):
+    first, second = _member_token("alice", 1), _member_token("alice", 2)
+    forged = _member_token("alice", 3)
+    visited.semantic.accepted = {first, second}
+    visited.http.get("/api/catalog", headers=_as(first))
+
+    assert visited.http.get("/api/catalog", headers=_as(second)).status_code == 200
+    refused = visited.http.get("/api/catalog", headers=_as(forged))
+
+    assert visited.semantic.sampled(second) == 0
+    assert refused.status_code == 401
+    assert "Europe" not in refused.text and forged not in refused.text
+    assert list(visited.module._sampled) == [("alice", 12)]
+    # The values are dropped once a token of that time would have expired.
+    visited.module._sampled[("alice", 12)]["until"] = 0
+    visited.http.get("/api/catalog", headers=_as(second))
+    assert visited.semantic.sampled(second) == 1
+
+
+def test_the_shop_app_samples_a_members_values_again_from_a_new_build(visited):
+    alice = _member_token("alice")
+    visited.semantic.accepted = {alice}
+
+    def regions():
+        [table] = visited.http.get("/api/catalog", headers=_as(alice)).json()["tables"]
+        return next(f for f in table["fields"] if f["name"] == "region").get("values")
+
+    assert regions() == ["Europe"]
+    # A promotion that reached the catalog before the replica the sampling query asks.
+    visited.semantic.catalog_build = 13
+    assert regions() is None
+    assert visited.module._sampled[("alice", 13)]["values"] == {}
+    visited.semantic.query_build = 13
+    assert regions() == ["Europe"]
+    assert visited.semantic.sampled(alice) == 3
+
+
+def test_the_shop_app_neither_keeps_nor_logs_a_token(visited, caplog):
+    token = _member_token("alice")
+    visited.semantic.accepted = {token}
+    visited.module.project.serving.reply = None
+
+    with caplog.at_level("DEBUG"):
+        visited.http.get("/api/catalog", headers=_as(token))
+        failed = visited.http.post(
+            "/api/ask", json={"question": "revenue"}, headers=_as(token)
+        )
+        visited.semantic.accepted = set()
+        visited.http.get("/api/catalog", headers=_as(token))
+
+    assert failed.status_code == 502
+    assert token not in caplog.text
+    assert token not in repr(visited.module._sampled)
 
 
 @pytest.mark.parametrize("layer", ["bronze", "silver", "gold", "semantic"])

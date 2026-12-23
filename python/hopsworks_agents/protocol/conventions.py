@@ -127,7 +127,7 @@ FRAMEWORK = "hopsworks.framework"
 
 # How a semantic layer query was answered, on a span of its own for each query a
 # tool runs: the SQL behind a number, the build of the definitions that produced
-# it, and whether the rows were computed, cached or read from an export.
+# it, and whether the rows were computed or read from the result cache.
 SEMANTIC_QUERY_SPAN = "semantic_layer.query"
 SEMANTIC_PROJECT = "hopsworks.semantic.project"
 SEMANTIC_SQL = "hopsworks.semantic.sql"
@@ -135,7 +135,6 @@ SEMANTIC_BUILD_ID = "hopsworks.semantic.build_id"
 SEMANTIC_STALE = "hopsworks.semantic.stale"
 SEMANTIC_TRUNCATED = "hopsworks.semantic.truncated"
 SEMANTIC_CACHE = "hopsworks.semantic.cache"
-SEMANTIC_SERVED_FROM = "hopsworks.semantic.served_from"
 
 # Who the turn ran as and what the client sent with it, stamped when the turn
 # closes. A task promoted from this trace replays both: a turn that read one

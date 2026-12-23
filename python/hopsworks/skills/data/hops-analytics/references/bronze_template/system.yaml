@@ -16,8 +16,8 @@ generator:            # the program that writes the bronze tables, copied from t
   environment: ""     # the Python environment the jobs run in
   backfill: {}        # {args}: run once, before the jobs are scheduled
 tables: []            # the bronze feature groups the program writes: {name, version, primary_key, event_time, partition_key, cadence, rows}
-semantic_project: {}  # a generator's metrics: {name, path, time_spine}, the dbt project in the layer's directory, registered by the semantic phase
-reconcile: {}         # metric: SQL over the tables whose total the metric must equal
+semantic_project: {}  # a generator's metrics: {name, path}, the definitions in the layer's directory, registered by the semantic phase
+reconcile: {}         # metric, as <table>.<field>: SQL over the tables whose total the metric must equal
 dashboard: {}         # a generator's Superset dashboard of the metrics: {program}, run by the dashboard phase
 schedule:
   catchup: true       # replay the windows missed while the scheduler was down
