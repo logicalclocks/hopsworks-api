@@ -19,13 +19,13 @@
 | python/hopsworks/cli/commands/agent.py                                           |      327 |        0 |    100% |           |
 | python/hopsworks/cli/commands/alert.py                                           |      333 |        2 |     99% |   207-208 |
 | python/hopsworks/cli/commands/analytics.py                                       |      688 |        4 |     99% |319, 1102, 1198, 1380 |
-| python/hopsworks/cli/commands/app.py                                             |      294 |        0 |    100% |           |
+| python/hopsworks/cli/commands/app.py                                             |      297 |        0 |    100% |           |
 | python/hopsworks/cli/commands/build.py                                           |      512 |        0 |    100% |           |
 | python/hopsworks/cli/commands/context.py                                         |      100 |        0 |    100% |           |
 | python/hopsworks/cli/commands/datasource.py                                      |     1234 |       11 |     99% |503, 938-939, 2708-2709, 2711-2712, 2842, 2950, 3106-3107 |
 | python/hopsworks/cli/commands/deployment.py                                      |      305 |        0 |    100% |           |
 | python/hopsworks/cli/commands/env.py                                             |       99 |        0 |    100% |           |
-| python/hopsworks/cli/commands/factory.py                                         |      784 |        5 |     99% |478, 742, 848-849, 937 |
+| python/hopsworks/cli/commands/factory.py                                         |      784 |        5 |     99% |479, 743, 849-850, 938 |
 | python/hopsworks/cli/commands/fg.py                                              |     1257 |       25 |     98% |991, 1024, 1032, 1059, 1061, 1123, 1136, 1174, 1261, 1375, 1412, 1414, 1416, 1420, 1427, 1429, 1446, 1448, 1486, 1521, 1616, 1752, 1766, 1843, 2114 |
 | python/hopsworks/cli/commands/files.py                                           |      114 |        0 |    100% |           |
 | python/hopsworks/cli/commands/fv.py                                              |      392 |        1 |     99% |       755 |
@@ -49,10 +49,10 @@
 | python/hopsworks/cli/commands/trino.py                                           |      180 |        0 |    100% |           |
 | python/hopsworks/cli/commands/update.py                                          |       49 |        0 |    100% |           |
 | python/hopsworks/cli/config.py                                                   |      216 |        8 |     96% |178-180, 216-218, 237-240 |
-| python/hopsworks/cli/factory\_spec.py                                            |      646 |        5 |     99% |815, 869, 894-895, 999 |
+| python/hopsworks/cli/factory\_spec.py                                            |      646 |        5 |     99% |816, 870, 895-896, 1000 |
 | python/hopsworks/cli/git\_sync.py                                                |      370 |        0 |    100% |           |
 | python/hopsworks/cli/github\_host.py                                             |      158 |        9 |     94% |223, 278-279, 289-290, 377-378, 441-442 |
-| python/hopsworks/cli/health.py                                                   |      159 |        1 |     99% |       336 |
+| python/hopsworks/cli/health.py                                                   |      173 |        1 |     99% |       366 |
 | python/hopsworks/cli/joinspec.py                                                 |       18 |        0 |    100% |           |
 | python/hopsworks/cli/lineage.py                                                  |       33 |        0 |    100% |           |
 | python/hopsworks/cli/main.py                                                     |      151 |        0 |    100% |           |
@@ -63,7 +63,7 @@
 | python/hopsworks/cli/session.py                                                  |       65 |        2 |     97% |   105-106 |
 | python/hopsworks/cli/silver\_status.py                                           |      141 |        0 |    100% |           |
 | python/hopsworks/cli/system\_doc.py                                              |      246 |        1 |     99% |       173 |
-| python/hopsworks/cli/teardown.py                                                 |     1153 |       20 |     98% |1267, 1296, 1428-1431, 1454, 1467, 1491, 1516, 1747, 1839, 1901-1905, 1911, 2113, 2176 |
+| python/hopsworks/cli/teardown.py                                                 |     1200 |       21 |     98% |427, 1382, 1411, 1543-1546, 1569, 1582, 1606, 1631, 1862, 1954, 2016-2020, 2026, 2228, 2291 |
 | python/hopsworks/cli/templates/\_\_init\_\_.py                                   |        0 |        0 |    100% |           |
 | python/hopsworks/cli/terminal\_api.py                                            |       18 |        0 |    100% |           |
 | python/hopsworks/cli/versions.py                                                 |       23 |        0 |    100% |           |
@@ -176,7 +176,7 @@
 | python/hopsworks\_common/alert.py                                                |      160 |       27 |     83% |97-109, 135, 141, 147, 153, 156, 164, 173, 176, 213, 219, 225, 241, 276, 282, 297, 334, 340, 346, 362, 401, 407, 413, 419, 436 |
 | python/hopsworks\_common/alert\_receiver.py                                      |      212 |       73 |     66% |32-37, 40, 48, 69, 74, 77, 87, 90, 100-105, 108, 116, 137, 142, 145, 155, 158, 169-177, 180, 184, 208, 213, 218, 221, 232, 235, 245-250, 253, 257, 278, 283, 286, 296, 299, 346, 359, 365, 371, 377, 380, 402, 405-413, 416 |
 | python/hopsworks\_common/alert\_route.py                                         |       50 |       12 |     76% |50-51, 56, 61, 66, 71, 76, 86, 89, 93, 104, 107 |
-| python/hopsworks\_common/app.py                                                  |      421 |       12 |     97% |174, 389, 455, 467, 683-686, 773-774, 861, 867 |
+| python/hopsworks\_common/app.py                                                  |      427 |       12 |     97% |176, 391, 457, 475, 691-694, 781-782, 870, 876 |
 | python/hopsworks\_common/client/\_\_init\_\_.py                                  |       95 |        9 |     91% |48, 61-62, 83, 96, 129, 137, 147, 205 |
 | python/hopsworks\_common/client/auth.py                                          |       36 |        9 |     75% |39-40, 77-83 |
 | python/hopsworks\_common/client/base.py                                          |      297 |       43 |     86% |81-83, 91-96, 100, 104, 108-109, 120, 123-124, 222, 249, 274, 292-293, 337, 466, 471, 477, 498, 543, 553-555, 563-567, 571-576, 580-587 |
@@ -203,7 +203,7 @@
 | python/hopsworks\_common/constants.py                                            |      210 |        2 |     99% |    36, 39 |
 | python/hopsworks\_common/core/\_\_init\_\_.py                                    |        0 |        0 |    100% |           |
 | python/hopsworks\_common/core/alerts\_api.py                                     |      270 |      170 |     37% |178-181, 213-216, 245-248, 281-291, 325-336, 375-387, 423-436, 477-491, 540-574, 624-662, 712-737, 778-802, 830-834, 868-873, 916-981, 1005-1009, 1052-1084, 1117-1121, 1133-1136, 1144-1189, 1201-1205, 1208-1221 |
-| python/hopsworks\_common/core/app\_api.py                                        |      209 |       30 |     86% |80-86, 110-116, 286, 299, 308, 310, 395-410, 414-425, 493-494, 535, 556 |
+| python/hopsworks\_common/core/app\_api.py                                        |      211 |       30 |     86% |80-86, 110-116, 291, 304, 313, 315, 403-418, 422-433, 501-502, 543, 564 |
 | python/hopsworks\_common/core/constants.py                                       |       39 |        2 |     95% |     72-73 |
 | python/hopsworks\_common/core/costs\_api.py                                      |       35 |        0 |    100% |           |
 | python/hopsworks\_common/core/dataset.py                                         |       31 |        3 |     90% |48, 56, 60 |
@@ -420,7 +420,7 @@
 | python/hsfs/core/training\_snapshot.py                                           |       40 |        0 |    100% |           |
 | python/hsfs/core/transformation\_execution\_dag.py                               |      222 |       25 |     89% |110, 325, 334-345, 384, 449-450, 468-482 |
 | python/hsfs/core/transformation\_function\_api.py                                |       26 |       16 |     38% |42-51, 80-95, 108-118 |
-| python/hsfs/core/transformation\_function\_engine.py                             |      581 |       65 |     89% |225-226, 234-244, 268, 299-303, 325, 330-343, 383, 831, 882-883, 902-907, 918-919, 985, 987, 1042-1062, 1075-1091, 1176-1186, 1245, 1329, 1456, 1540-1549, 1951, 1985 |
+| python/hsfs/core/transformation\_function\_engine.py                             |      581 |       63 |     89% |225-226, 234-244, 268, 299-303, 325, 330-343, 383, 831, 882-883, 902-907, 918-919, 1042-1062, 1075-1091, 1176-1186, 1245, 1329, 1456, 1540-1549, 1951, 1985 |
 | python/hsfs/core/transformation\_telemetry.py                                    |      142 |       10 |     93% |156, 227, 260-261, 264-266, 334-335, 343-344 |
 | python/hsfs/core/type\_systems.py                                                |        2 |        0 |    100% |           |
 | python/hsfs/core/util\_sql.py                                                    |       38 |       21 |     45% |37-74, 91-106 |
@@ -564,7 +564,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **72893** | **11038** | **85%** |           |
+| **TOTAL**                                                                        | **72965** | **11037** | **85%** |           |
 
 
 ## Setup coverage badge
