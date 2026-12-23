@@ -6620,13 +6620,15 @@ class TestSpark:
 
         monkeypatch.setattr(spark, "_S3_BUCKET_STORES", PausingRegistry())
         outcomes = {}
+        # Built here: the first engine of a process starts the JVM, which can outlast the waits below.
+        engine = spark.Engine()
 
         def claim(name, endpoint):
             connector = storage_connector.S3Connector(
                 id=1, name=name, featurestore_id=99, bucket="landing", endpoint=endpoint
             )
             try:
-                spark.Engine()._claim_s3_buckets(connector, ["landing"])
+                engine._claim_s3_buckets(connector, ["landing"])
                 outcomes[name] = "claimed"
             except exceptions.FeatureStoreException:
                 outcomes[name] = "refused"
