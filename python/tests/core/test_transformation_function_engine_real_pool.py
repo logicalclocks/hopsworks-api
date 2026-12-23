@@ -16,7 +16,7 @@
 
 import atexit
 import errno
-import glob
+import os
 import sys
 import time
 
@@ -87,9 +87,9 @@ def _real_python_engine():
     transformation_function_engine.TransformationFunctionEngine._shutdown_process_pool()
 
 
-def _shm_segments() -> list[str]:
+def _remaining_segments(names: list[str]) -> list[str]:
     if sys.platform.startswith("linux"):
-        return glob.glob("/dev/shm/psm_*")
+        return [name for name in names if os.path.exists(f"/dev/shm/{name}")]
     return []
 
 
@@ -183,20 +183,28 @@ class TestRealPoolExecution:
         with pytest.raises(threading.BrokenBarrierError):
             transformation_function_engine._warmup_barrier_wait(barrier, timeout=0.1)
 
-    def test_apply_worker_exception_cleans_up(self):
+    def test_apply_worker_exception_cleans_up(self, mocker):
         """UDF exception propagates with __cause__, pool reset, no /dev/shm leak."""
         tf_ok = _make_tf(_add_one)
         tf_bad = _make_tf(_raise_in_worker)
         dag = transformation_execution_dag.TransformationExecutionDAG([tf_ok, tf_bad])
 
-        before = set(_shm_segments())
+        # The segments of this call only: other xdist workers create and remove their own meanwhile.
+        cls = transformation_function_engine.TransformationFunctionEngine
+        write = cls._write_to_shared_memory
+        written = []
+
+        def record(data):
+            shm, size, is_polars = write(data)
+            written.append(shm.name)
+            return shm, size, is_polars
+
+        mocker.patch.object(cls, "_write_to_shared_memory", side_effect=record)
         df = pd.DataFrame({"col1": list(range(10))})
 
         with pytest.raises(Exception) as exc_info:
-            (
-                transformation_function_engine.TransformationFunctionEngine._apply_transformation_functions(
-                    execution_graph=dag, data=df, n_processes=2
-                )
+            cls._apply_transformation_functions(
+                execution_graph=dag, data=df, n_processes=2
             )
         assert "UDF intentional failure" in str(exc_info.value) or any(
             "UDF intentional failure" in str(cause)
@@ -205,13 +213,12 @@ class TestRealPoolExecution:
         )
 
         # Pool reset back to None so the next call lazily builds a fresh one.
-        cls = transformation_function_engine.TransformationFunctionEngine
         assert cls._TransformationFunctionEngine__process_pool is None
         assert cls._TransformationFunctionEngine__process_pool_n_processes is None
 
-        # No new /dev/shm psm_* segments leaked.
-        after = set(_shm_segments())
-        assert after - before == set(), f"Leaked shm segments: {after - before}"
+        assert written
+        leaked = _remaining_segments(written)
+        assert leaked == [], f"Leaked shm segments: {leaked}"
 
     def test_apply_shm_enospc_fallback(self, monkeypatch):
         """ENOSPC during shm allocation falls back to pickle IPC and still runs."""

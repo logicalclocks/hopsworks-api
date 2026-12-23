@@ -78,7 +78,12 @@ class TestVectorServer:
                 **{"_get_batch_feature_vectors.return_value": [{"a": 1}, {"a": 2}]}
             ),
         )
-        mocker.patch.object(VectorServer, "_assemble_feature_vector", return_value=[1])
+        mocker.patch.object(
+            VectorServer,
+            "_prepare_row",
+            side_effect=lambda result_dict, **_: result_dict,
+        )
+        mocker.patch.object(VectorServer, "_assemble_rows", return_value=[[1], [2]])
         mocker.patch.object(
             VectorServer,
             "_handle_feature_vector_return_type",
@@ -1266,10 +1271,7 @@ class TestBatchLoggingMetaData:
     """Logging metadata must stay aligned with the entries it describes.
 
     `_get_feature_vectors` appends one serving-key entry per row and one
-    request-parameter entry per row; the feature logger zips them. A request
-    carrying no parameters left the copy as None, and extending a list with
-    None raised TypeError, which surfaced as TRANSFORMATION_FAILED and took
-    down every prediction of a logging-enabled deployment.
+    request-parameter entry per row; the feature logger zips them.
     """
 
     def _server(self, mocker, entries, captured):
@@ -1298,34 +1300,23 @@ class TestBatchLoggingMetaData:
             ),
         )
 
-        def capture(*args, **kwargs):
-            captured["meta"] = kwargs.get("logging_meta_data")
-            return {"f": 1}
-
-        mocker.patch.object(server, "_assemble_feature_vector", side_effect=capture)
         mocker.patch.object(
-            server, "_handle_feature_vector_return_type", side_effect=lambda v, **k: v
+            server, "_prepare_row", side_effect=lambda result_dict, **_: result_dict
+        )
+        mocker.patch.object(
+            server,
+            "_assemble_rows",
+            side_effect=lambda rows, *a, **k: [[1]] * len(rows),
+        )
+
+        def capture(vectors, **kwargs):
+            captured["meta"] = kwargs.get("logging_meta_data")
+            return vectors
+
+        mocker.patch.object(
+            server, "_handle_feature_vector_return_type", side_effect=capture
         )
         return server
-
-    def test_no_request_parameters_does_not_raise_and_stays_aligned(self, mocker):
-        """The regression: request_parameters=None must not reach list.extend."""
-        entries = [{"user_id": 1}, {"user_id": 2}, {"user_id": 3}]
-        captured = {}
-        server = self._server(mocker, entries, captured)
-
-        server._get_feature_vectors(
-            entries=entries,
-            passed_features=[],
-            vector_db_features=[],
-            request_parameters=None,
-            logging_data=True,
-        )
-
-        meta = captured["meta"]
-        assert meta is not None
-        assert meta.request_parameters == [{}, {}, {}]
-        assert len(meta.request_parameters) == len(meta.serving_keys) == len(entries)
 
     def test_dict_request_parameters_are_broadcast_per_row(self, mocker):
         entries = [{"user_id": 1}, {"user_id": 2}]

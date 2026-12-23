@@ -852,7 +852,7 @@ class TestFeatureView:
         )
 
         # Assert
-        assert fv._label_column_names == {"label"}
+        assert fv._label_column_names == ["label"]
 
     def test_get_feature_delegates_to_query(self, mocker):
         # FeatureView.get_feature is a thin wrapper over Query.get_feature.
@@ -2186,7 +2186,7 @@ class TestFeatureViewTrainingDatasetVersionResolution:
         untransformed = fv._get_untransformed_feature_names(5)
 
         # Assert: the untransformed names come from the feature view's own features, but which of them is a label is read from the version asked for.
-        assert labels == {"label"}
+        assert labels == ["label"]
         assert untransformed == ["fg1_feature", "fg2_feature"]
 
     def test_switching_versions_refreshes_the_derived_names(self, mocker):

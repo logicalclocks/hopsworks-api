@@ -26,7 +26,7 @@ from hsfs.engine.python import Engine
 from hsfs.feature import Feature
 from hsfs.feature_group import FeatureGroup
 from hsfs.feature_view import FeatureView
-from hsfs.hopsworks_udf import udf
+from hsfs.hopsworks_udf import UDFExecutionMode, udf
 from hsfs.serving_key import ServingKey
 from hsfs.transformation_function import TransformationFunction, TransformationType
 
@@ -722,3 +722,23 @@ def test_bulk_float_json_preserves_precision_and_boundaries(
         assert all(
             r["event_time"] is None or type(r["event_time"]) is int for r in rows
         )
+
+
+@pytest.mark.parametrize(
+    ("modes", "row_wise"),
+    [
+        ([], True),
+        (["python", "arrow"], True),
+        (["arrow", "pandas"], False),
+        (["default"], False),
+    ],
+)
+def test_preview_limits_the_read_only_for_row_wise_udfs(modes, row_wise):
+    graph = Mock(
+        nodes=[
+            Mock(hopsworks_udf=Mock(execution_mode=UDFExecutionMode.from_string(mode)))
+            for mode in modes
+        ]
+    )
+
+    assert fv_command._only_row_wise_udfs(graph) is row_wise

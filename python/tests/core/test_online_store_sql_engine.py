@@ -19,6 +19,9 @@ from __future__ import annotations
 import pytest
 from hsfs.core import online_store_sql_engine
 from hsfs.core.online_store_sql_engine import OnlineStoreSqlClient
+from hsfs.serving_key import ServingKey
+
+from tests.core.test_online_store_sql_engine_window import make_engine
 
 
 class TestConcurrencyFollowsTheConfiguredPool:
@@ -111,3 +114,30 @@ class TestAFailedStatementSettlesTheOthers:
             return sorted(settled)
 
         assert asyncio.run(run()) == ["slow", "slower"]
+
+
+class TestBatchKeyOfAJoinedFeatureGroup:
+    """A batch lookup reads the rows that a single lookup of each entry reads."""
+
+    @pytest.mark.parametrize("value", [0, False, "", 0.0])
+    def test_a_falsy_prefixed_key_is_not_replaced(self, value):
+        client = make_engine()
+        client._serving_key_by_serving_index = {
+            1: [ServingKey(feature_name="id", join_index=1, prefix="r_")]
+        }
+        client._prefix_by_serving_index = {1: "r_"}
+        statements = {1: "SELECT"}
+        entries = [{"id": 7, "r_id": value}, {"id": 8, "r_id": 9}]
+
+        singles = [
+            client._single_statements(entry, statements)[1][1]["id"]
+            for entry in entries
+        ]
+        results, bound, prepared, scans = client._batch_statements(entries, statements)
+        rows = {1: [{"r_id": key, "r_name": f"row {key}"} for key in (value, 7, 9)]}
+        vectors, _ = client._stitch_batch_results(
+            entries, results, statements, prepared, rows, scans, {}
+        )
+
+        assert bound[1]["batch_ids"] == [(key,) for key in singles] == [(value,), (9,)]
+        assert [vector["r_name"] for vector in vectors] == [f"row {value}", "row 9"]

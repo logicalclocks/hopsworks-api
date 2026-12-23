@@ -307,9 +307,6 @@ class FeatureViewEngine:
         if not feature_view.transformation_functions:
             # Return the features in the feature view if the no transformation functions in the feature view.
             return feature_view.features
-        transformed_features = []
-        transformed_labels = []
-        dropped_features = set()
 
         # Statistics only required for computing schema if one-hot-encoder in the transformation functions
         statistics_required = feature_view._schema_requires_training_statistics()
@@ -328,63 +325,32 @@ class FeatureViewEngine:
         else:
             transformation_functions = feature_view.transformation_functions
 
-        # Getting all dropped features
-        for tf in transformation_functions:
-            if tf.hopsworks_udf.dropped_features:
-                dropped_features.update(tf.hopsworks_udf.dropped_features)
-
-        # Creating list of features not dropped after transformations
-        transformed_features = [
-            feature
-            for feature in feature_view.features
-            if feature.name not in dropped_features and not feature.label
-        ]
-
-        # Creating list of labels not dropped after transformations
-        transformed_labels = [
-            feature
-            for feature in feature_view.features
-            if feature.name not in dropped_features and feature.label
-        ]
-
-        for tf in transformation_functions:
-            # create transformed labels if a transformation functions take a labels as input.
-            if any(
-                label in tf.hopsworks_udf.transformation_features
-                for label in feature_view.labels
+        graph = transformation_execution_dag.TransformationExecutionDAG(
+            transformation_functions
+        )
+        labels = graph._names_derived_from(feature_view.labels)
+        schema = {feature.name: feature for feature in feature_view.features}
+        for tf in graph.nodes:
+            for name, output_type in zip(
+                tf.output_column_names, tf.hopsworks_udf.return_types, strict=False
             ):
-                transformed_labels.extend(
-                    [
-                        training_dataset_feature.TrainingDatasetFeature(
-                            name=transformed_label_name,
-                            type=output_type,
-                            label=True,
-                        )
-                        for transformed_label_name, output_type in zip(
-                            tf.output_column_names,
-                            tf.hopsworks_udf.return_types,
-                            strict=False,
-                        )
-                    ]
-                )
-            # create transformed features if a transformation functions take a no labels as input.
-            else:
-                transformed_features.extend(
-                    [
-                        training_dataset_feature.TrainingDatasetFeature(
-                            name=transformed_feature_name,
-                            type=output_type,
-                            label=False,
-                        )
-                        for transformed_feature_name, output_type in zip(
-                            tf.output_column_names,
-                            tf.hopsworks_udf.return_types,
-                            strict=False,
-                        )
-                    ]
+                schema[name] = training_dataset_feature.TrainingDatasetFeature(
+                    name=name, type=output_type, label=name in labels
                 )
 
-        return transformed_features + transformed_labels
+        dropped_features, column_order = (
+            self._transformation_function_engine._transformed_column_layout(
+                graph,
+                [feature.name for feature in feature_view.features],
+                None,
+            )
+        )
+        transformed = [
+            schema[name] for name in column_order if name not in dropped_features
+        ]
+        return [feature for feature in transformed if not feature.label] + [
+            feature for feature in transformed if feature.label
+        ]
 
     def _get_batch_query(
         self,
@@ -1235,6 +1201,8 @@ class FeatureViewEngine:
                 n_processes=n_processes,
             )
         except exceptions.TransformationFunctionException as e:
+            if not e.missing_features:
+                raise
             raise FeatureStoreException(
                 f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the dataframe."
                 " Please verify that the correct feature names are used in the transformation function and that these features exist in the dataframe."
@@ -1330,6 +1298,8 @@ class FeatureViewEngine:
                     n_processes=n_processes,
                 )
             except exceptions.TransformationFunctionException as e:
+                if not e.missing_features:
+                    raise
                 raise FeatureStoreException(
                     f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the dataframe."
                     " Please verify that the correct feature names are used in the transformation function and that these features exist in the dataframe."
@@ -1350,6 +1320,9 @@ class FeatureViewEngine:
                 inference_helpers=inference_helper_columns,
                 event_time=event_time,
                 primary_key=primary_keys,
+            )
+            batch_dataframe.hopsworks_logging_metadata.training_dataset_version = (
+                training_dataset_version
             )
 
         return batch_dataframe
@@ -1421,6 +1394,8 @@ class FeatureViewEngine:
                 transformation_functions, dataset=features, inplace=False
             )
         except exceptions.TransformationFunctionException as e:
+            if not e.missing_features:
+                raise
             raise exceptions.FeatureStoreException(
                 f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the feature view. "
                 " Please verify that the correct features are specified in the transformation function."
@@ -2317,7 +2292,7 @@ class FeatureViewEngine:
                     ),
                     predictions=(
                         predictions,
-                        list(fv._get_label_column_names(training_dataset_version)),
+                        fv._get_label_column_names(training_dataset_version),
                         constants.FEATURE_LOGGING.PREDICTIONS,
                     ),
                     serving_keys=(
@@ -2373,7 +2348,7 @@ class FeatureViewEngine:
                     ),
                     predictions=(
                         predictions,
-                        list(fv._get_label_column_names(training_dataset_version)),
+                        fv._get_label_column_names(training_dataset_version),
                         constants.FEATURE_LOGGING.PREDICTIONS,
                     ),
                     serving_keys=(
