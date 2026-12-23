@@ -37,7 +37,10 @@ from typing import TYPE_CHECKING, Any, Literal
 import humps
 from hopsworks_apigen import public
 from hopsworks_common import client
-from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.client.exceptions import (
+    FeatureStoreException,
+    TransformationFunctionException,
+)
 from hopsworks_common.constants import FEATURES
 from hopsworks_common.version import __version__ as current_version
 from hsfs import engine, util
@@ -97,6 +100,8 @@ class UDFExecutionMode(Enum):
     DEFAULT = "default"
     PYTHON = "python"
     PANDAS = "pandas"
+    # A mode that a newer client stored: the function can be listed and read, and not run.
+    UNSUPPORTED = "unsupported"
 
     def _get_current_execution_mode(self, online):
         if self == UDFExecutionMode.DEFAULT and online:
@@ -107,12 +112,25 @@ class UDFExecutionMode(Enum):
 
     @staticmethod
     def from_string(execution_mode: str):
-        try:
-            return UDFExecutionMode[execution_mode.upper()]
-        except KeyError as e:
+        mode = (
+            UDFExecutionMode._from_stored(execution_mode)
+            if execution_mode
+            else UDFExecutionMode.UNSUPPORTED
+        )
+        if mode == UDFExecutionMode.UNSUPPORTED:
             raise FeatureStoreException(
-                f"Ivalid execution mode `{execution_mode}` for UDF. Please use `default`, `python` or `pandas` instead."
-            ) from e
+                f"Invalid execution mode `{execution_mode}` for UDF. Please use `default`, `python` or `pandas` instead."
+            )
+        return mode
+
+    @staticmethod
+    def _from_stored(execution_mode: str | None) -> UDFExecutionMode:
+        """The mode of a function read from the backend, which omits the mode of a function saved without one, as the UI did before 5.4."""
+        if not execution_mode:
+            return UDFExecutionMode.DEFAULT
+        return UDFExecutionMode.__members__.get(
+            execution_mode.upper(), UDFExecutionMode.UNSUPPORTED
+        )
 
 
 class UDFKeyWords(Enum):
@@ -254,6 +272,8 @@ class HopsworksUdf:
         )
 
         self._execution_mode: UDFExecutionMode = execution_mode
+        # The name of an unsupported mode
+        self._stored_execution_mode: str | None = None
 
         self._feature_name_prefix: str | None = (
             feature_name_prefix  # Prefix to be added to feature names
@@ -343,6 +363,11 @@ class HopsworksUdf:
         state["_cached_dropped_features"] = None
         state["_return_types_tuple"] = None
         return state
+
+    def __setstate__(self, state):
+        # A UDF pickled by an older library lacks the attributes added since.
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_stored_execution_mode", None)
 
     @staticmethod
     def _validate_and_convert_drop_features(
@@ -1089,6 +1114,11 @@ def renaming_wrapper(*args):
         """
         engine_type = engine_type or engine._get_type()
         execution_mode = self.execution_mode._get_current_execution_mode(online)
+        if execution_mode == UDFExecutionMode.UNSUPPORTED:
+            raise TransformationFunctionException(
+                f"The transformation function '{self.function_name}' has the execution mode '{self._stored_execution_mode}', which hopsworks {current_version} does not support. Upgrade the hopsworks library to run it.",
+                transformation_function_name=self.function_name,
+            )
 
         # For python/training engines (and online), use cached wrappers to avoid
         # repeated exec()/eval() overhead. The wrapper reads statistics, context,
@@ -1378,7 +1408,8 @@ def renaming_wrapper(*args):
             else None,
             "name": self.function_name,
             "featureNamePrefix": self._feature_name_prefix,
-            "executionMode": self.execution_mode.value.upper(),
+            "executionMode": self._stored_execution_mode
+            or self.execution_mode.value.upper(),
             **(
                 {"outputColumnNames": self.output_column_names}
                 if Version(backend_version) >= Version("4.1.6")
@@ -1483,6 +1514,9 @@ def renaming_wrapper(*args):
                 for arg_index in range(len(arg_list))
             ]
 
+        stored_execution_mode = json_decamelized.get("execution_mode")
+        execution_mode = UDFExecutionMode._from_stored(stored_execution_mode)
+
         hopsworks_udf: HopsworksUdf = cls(
             func=function_source_code,
             return_types=output_types,
@@ -1492,12 +1526,13 @@ def renaming_wrapper(*args):
             dropped_feature_names=dropped_feature_names,
             feature_name_prefix=feature_name_prefix,
             transformation_function_argument_names=transformation_function_argument_names,
-            execution_mode=UDFExecutionMode.from_string(
-                json_decamelized["execution_mode"]
-            ),
+            execution_mode=execution_mode,
             output_column_names=output_column_names,
             generate_output_col_names=not output_column_names,  # Do not generate output column names if they are retrieved from the back
         )
+
+        if execution_mode == UDFExecutionMode.UNSUPPORTED:
+            hopsworks_udf._stored_execution_mode = stored_execution_mode
 
         # Set transformation features if already set.
         return hopsworks_udf

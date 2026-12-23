@@ -15,12 +15,14 @@
 #
 
 import multiprocessing
+import pickle
 import sys
 import threading
 from datetime import date, datetime, time
 
 import pandas as pd
 import pytest
+from hopsworks_common.client.exceptions import TransformationFunctionException
 from hsfs import hopsworks_udf
 from hsfs.client.exceptions import FeatureStoreException
 from hsfs.hopsworks_udf import (
@@ -42,7 +44,7 @@ class TestHopsworksUdf:
 
         assert (
             str(exception.value)
-            == "Ivalid execution mode `invalid` for UDF. Please use `default`, `python` or `pandas` instead."
+            == "Invalid execution mode `invalid` for UDF. Please use `default`, `python` or `pandas` instead."
         )
 
     def test_udf_creation_default_execution_mode(self):
@@ -2012,3 +2014,72 @@ class TestACachedWrapperDoesNotShareOneRequestsContext:
         assert seen == {"a": 11, "b": 21}, (
             f"one request was transformed under the other's context: {seen}"
         )
+
+
+class TestStoredExecutionMode:
+    """A function that a newer client stored with a mode this client lacks, such as `arrow`, loads and fails only when it runs."""
+
+    @pytest.fixture
+    def stored(self, mocker):
+        mocker.patch("hopsworks_common.client._get_connection", return_value=None)
+
+        @udf(float)
+        def add_one(x):
+            return x + 1
+
+        return {**add_one.to_dict(), "executionMode": "ARROW"}
+
+    def test_loads_and_keeps_the_mode(self, stored):
+        loaded = HopsworksUdf.from_response_json(stored)
+
+        assert loaded.execution_mode == UDFExecutionMode.UNSUPPORTED
+        assert loaded.to_dict()["executionMode"] == "ARROW"
+
+    @pytest.mark.parametrize("online", [True, False])
+    def test_fails_when_it_runs(self, stored, online):
+        loaded = HopsworksUdf.from_response_json(stored)
+
+        with pytest.raises(
+            TransformationFunctionException, match="'ARROW'.*Upgrade the hopsworks"
+        ):
+            loaded._get_udf(online=online, engine_type="python")
+
+    def test_stored_without_a_mode_is_default(self):
+        loaded = HopsworksUdf.from_response_json(
+            {
+                "sourceCode": "\n@udf(int)\ndef f(x):\n    return x + 1\n",
+                "name": "f",
+                "outputTypes": ["bigint"],
+                "transformationFeatures": ["x"],
+            }
+        )
+
+        assert loaded.execution_mode == UDFExecutionMode.DEFAULT
+
+    @pytest.mark.parametrize("mode", ["arrow", "unsupported", "", None])
+    def test_a_decorator_with_another_mode_is_refused(self, mode):
+        def identity(x):
+            return x
+
+        with pytest.raises(FeatureStoreException, match="Invalid execution mode"):
+            udf(float, mode=mode)(identity)
+
+    def test_a_udf_pickled_by_an_older_library_serializes(self, stored, mocker):
+        loaded = HopsworksUdf.from_response_json({**stored, "executionMode": "PYTHON"})
+        current_state = HopsworksUdf.__getstate__
+        # The state an older library pickled, without the attributes added since.
+        mocker.patch.object(
+            HopsworksUdf,
+            "__getstate__",
+            lambda self: {
+                key: value
+                for key, value in current_state(self).items()
+                if key != "_stored_execution_mode"
+            },
+        )
+        pickled = pickle.dumps(loaded)
+        mocker.stopall()
+
+        restored = pickle.loads(pickled)
+
+        assert restored.to_dict()["executionMode"] == "PYTHON"
