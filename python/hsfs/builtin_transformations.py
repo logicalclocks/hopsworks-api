@@ -26,46 +26,50 @@ from hsfs.hopsworks_udf import udf
 from hsfs.transformation_statistics import TransformationStatistics
 
 
+# Optional: the functions can be defined without it, and an Arrow UDF has `pa` and `pc` in scope when it runs.
+with contextlib.suppress(ImportError):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+# The source of each function is stored with the feature view that uses it, and runs on the client version that reads it.
+# A function therefore contains all it needs apart from the imports above.
+
 feature_statistics = TransformationStatistics("feature")
 
 
 @public
-@udf(float, drop=["feature"])
+@udf(float, drop=["feature"], mode="arrow")
 def min_max_scaler(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
-    # Online, the feature is a single value: a missing one gives NaN, as it does offline.
-    if feature is None:
-        return float("nan")
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
+    values = pc.cast(feature, pa.float64(), safe=False)
     min_val = statistics.feature.min
     max_val = statistics.feature.max
     if pd.isna(min_val) or pd.isna(max_val) or max_val == min_val:
-        return feature - (min_val if not pd.isna(min_val) else 0)
-    return (feature - min_val) / (max_val - min_val)
+        return pc.subtract(values, 0.0 if pd.isna(min_val) else float(min_val))
+    return pc.divide(pc.subtract(values, float(min_val)), float(max_val - min_val))
 
 
 @public
-@udf(float, drop=["feature"])
+@udf(float, drop=["feature"], mode="arrow")
 def standard_scaler(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
-    # Online, the feature is a single value: a missing one gives NaN, as it does offline.
-    if feature is None:
-        return float("nan")
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
+    values = pc.cast(feature, pa.float64(), safe=False)
     mean = statistics.feature.mean
     stddev = statistics.feature.std_dev
     if pd.isna(mean):
-        return feature
+        return values
     if pd.isna(stddev) or stddev == 0:
-        return feature - mean
-    return (feature - mean) / stddev
+        return pc.subtract(values, float(mean))
+    return pc.divide(pc.subtract(values, float(mean)), float(stddev))
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
+@udf(float, drop=["feature"], mode="arrow")
 def robust_scaler(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
     """Robust scaling using median and IQR.
 
     Scales a feature by removing the median and dividing by the interquartile range (IQR = Q3 - Q1).
@@ -77,12 +81,12 @@ def robust_scaler(
         statistics: Training statistics providing percentile values; populated automatically.
 
     Returns:
-        Series of float64 values centered on the median and scaled by IQR.
+        Array of doubles centered on the median and scaled by IQR.
     """
+    values = pc.cast(feature, pa.float64(), safe=False)
     percentiles = statistics.feature.percentiles
-    scaled_feature = feature.astype("float64")
     if not percentiles or len(percentiles) < 75:
-        return scaled_feature
+        return values
 
     q1 = percentiles[24]
     q2 = percentiles[49]
@@ -91,38 +95,61 @@ def robust_scaler(
 
     if pd.isna(iqr) or iqr == 0:
         # Constant feature or invalid IQR: center only
-        return scaled_feature - q2
+        return pc.subtract(values, float(q2))
 
-    return (scaled_feature - q2) / iqr
+    return pc.divide(pc.subtract(values, float(q2)), float(iqr))
 
 
 @public
-@udf(int, drop=["feature"], mode="pandas")
+@udf(int, drop=["feature"], mode="arrow")
 def label_encoder(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
-    # Missing values get no code: they cannot be sorted with the categories, and missing data stays missing.
-    unique_data = sorted(
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
+    # A missing value cannot be sorted with the categories
+    categories = sorted(
         value for value in statistics.feature.unique_values if not pd.isna(value)
     )
-    value_to_index = {value: index for index, value in enumerate(unique_data)}
-    # Unknown categories not present in training dataset are encoded as -1.
-    return pd.Series(
-        [
-            value_to_index.get(data, -1) if not pd.isna(data) else pd.NA
-            for data in feature
-        ],
-        dtype="Int64",
-        index=feature.index,
+    # -0.0 and 0.0 are the same category
+    values = pc.add(feature, 0.0) if pa.types.is_floating(feature.type) else feature
+    try:
+        known = pa.array(categories)
+        is_text = pa.types.is_string(values.type) or pa.types.is_large_string(
+            values.type
+        )
+        if pa.types.is_string(known.type) != is_text:
+            # Once cast, the text "1" would match the number 1
+            raise pa.ArrowTypeError("text and other categories")
+        if pa.types.is_boolean(known.type) != pa.types.is_boolean(values.type):
+            # Once cast to booleans, every number but 0 would match True
+            raise pa.ArrowTypeError("boolean and other categories")
+        if pa.types.is_floating(known.type):
+            known = pc.add(known, 0.0)
+        if pa.types.is_date(known.type) != pa.types.is_date(values.type):
+            # A date never equals a time stamp, which once cast to a date would match it
+            raise pa.ArrowTypeError("dates and other categories")
+        lookup = known.cast(values.type)
+        if not lookup.cast(known.type).equals(known):
+            # A cast that changes a category would let it match another value
+            raise pa.ArrowTypeError("categories that change when cast")
+        codes = pc.index_in(values, value_set=lookup)
+    except pa.ArrowException:
+        # The statistics hold another type than the feature, or one that Arrow cannot look up
+        index = {value: code for code, value in enumerate(categories)}
+        codes = pa.array(
+            [index.get(value) for value in feature.to_pylist()], type=pa.int32()
+        )
+    # Unknown categories not present in training dataset are encoded as -1, and missing data stays missing
+    return pc.if_else(
+        pc.is_null(feature), pa.scalar(None, pa.int32()), pc.fill_null(codes, -1)
     )
 
 
 @public
-@udf(bool, drop=["feature"], mode="pandas")
+@udf(bool, drop=["feature"], mode="arrow")
 def one_hot_encoder(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
-    """Encode a categorical feature as a boolean one-hot DataFrame.
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
+    """Encode a categorical feature as boolean one-hot columns.
 
     Creates one boolean column per category seen during training.
     Categories absent from training statistics are encoded as all-False.
@@ -134,56 +161,95 @@ def one_hot_encoder(
         statistics: Training statistics providing the set of known categories; populated automatically.
 
     Returns:
-        Boolean DataFrame with one column per category seen during training.
+        One array of booleans per category seen during training.
     """
-    unique_data = list(statistics.feature.unique_values)
-    # Sorting by columns so as to maintain consistency in column order.
+    # Sorted, so that the column order does not depend on the order of the statistics.
     # A missing value cannot be sorted with the categories, so its column goes last.
     # It keeps that column because the output width is the number of unique values in the statistics.
-    categories = sorted(value for value in unique_data if not pd.isna(value))
-    missing = [value for value in unique_data if pd.isna(value)]
-
-    # One hot encode features. Re-indexing to set missing categories to False and drop categories not in training data statistics.
-    # Hence one-hot encoded features would have all categories as False when a category not in training dataset is encountered.
-    return pd.get_dummies(feature, dtype="bool").reindex(
-        categories + missing, axis=1, fill_value=False
+    categories = sorted(
+        value for value in statistics.feature.unique_values if not pd.isna(value)
     )
+    # -0.0 and 0.0 are the same category
+    values = pc.add(feature, 0.0) if pa.types.is_floating(feature.type) else feature
+    try:
+        known = pa.array(categories)
+        is_text = pa.types.is_string(values.type) or pa.types.is_large_string(
+            values.type
+        )
+        if pa.types.is_string(known.type) != is_text:
+            # Once cast, the text "1" would match the number 1
+            raise pa.ArrowTypeError("text and other categories")
+        if pa.types.is_boolean(known.type) != pa.types.is_boolean(values.type):
+            # Once cast to booleans, every number but 0 would match True
+            raise pa.ArrowTypeError("boolean and other categories")
+        if pa.types.is_floating(known.type):
+            known = pc.add(known, 0.0)
+        if pa.types.is_date(known.type) != pa.types.is_date(values.type):
+            # A date never equals a time stamp, which once cast to a date would match it
+            raise pa.ArrowTypeError("dates and other categories")
+        lookup = known.cast(values.type)
+        if not lookup.cast(known.type).equals(known):
+            # A cast that changes a category would let it match another value
+            raise pa.ArrowTypeError("categories that change when cast")
+        codes = pc.index_in(values, value_set=lookup)
+    except pa.ArrowException:
+        # The statistics hold another type than the feature, or one that Arrow cannot look up.
+        # pd.get_dummies of each value then decides what matches, as the former Pandas version did online.
+        codes = None
+    n_rows = len(feature)
+    hot = np.zeros((len(statistics.feature.unique_values), n_rows), dtype=bool)
+    if codes is None:
+        missing = [
+            value for value in statistics.feature.unique_values if pd.isna(value)
+        ]
+        for row, value in enumerate(feature.to_pylist()):
+            hot[:, row] = (
+                pd.get_dummies(pd.Series([value]), dtype="bool")
+                .reindex(categories + missing, axis=1, fill_value=False)
+                .iloc[0]
+                .to_numpy()
+            )
+    else:
+        codes = pc.fill_null(codes, -1).to_numpy(zero_copy_only=False)
+        known = np.flatnonzero(codes >= 0)
+        hot[codes[known], known] = True
+    # Slices of one array: creating an array per column is slow with many categories
+    flat = pa.array(hot.ravel())
+    return [flat.slice(column * n_rows, n_rows) for column in range(len(hot))]
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
-def log_transform(feature: pd.Series) -> pd.Series:
+@udf(float, drop=["feature"], mode="arrow")
+def log_transform(feature: pa.Array) -> pa.Array:
     """Apply natural logarithm to a numeric feature.
 
-    Only strictly positive values are transformed: `y = ln(x) if x > 0 else nan`.
+    Only strictly positive values are transformed: `y = ln(x)` for `x > 0`, and missing otherwise.
     This is useful to reduce skewness or model exponential relationships.
 
     Parameters:
         feature: Numeric feature with positive values to transform.
 
     Returns:
-        Series of float64 values with natural log applied; non-positive inputs become NaN.
+        Array of doubles with natural log applied; non-positive inputs become missing.
     """
-    # Ensure float dtype and handle NaNs; values <= 0 become NaN
-    numeric_feature = feature.astype("float64")
-    return pd.Series(
-        np.where(numeric_feature > 0, np.log(numeric_feature), np.nan),
-        index=feature.index,
+    values = pc.cast(feature, pa.float64(), safe=False)
+    return pc.ln(
+        pc.if_else(pc.greater(values, 0.0), values, pa.scalar(None, pa.float64()))
     )
 
 
 @public
-@udf(int, drop=["feature"], mode="pandas")
+@udf(int, drop=["feature"], mode="arrow")
 def equal_width_binner(
-    feature: pd.Series,
+    feature: pa.Array,
     statistics: TransformationStatistics = feature_statistics,
     context: dict | None = None,
-) -> pd.Series:
+) -> pa.Array:
     """Discretize numeric values into equal-width bins using training min/max.
 
     Default number of bins is 10, configurable via `context["n_bins"]`.
     Values below min are placed in the first bin; values above max in the last bin.
-    NaN inputs remain NaN.
+    Missing values remain missing.
 
     Parameters:
         feature: Numeric feature to discretize.
@@ -191,7 +257,7 @@ def equal_width_binner(
         context: Optional configuration dict; supports `"n_bins"` to set the number of bins (default `10`).
 
     Returns:
-        Series of nullable integer bin indices starting from 0.
+        Array of integer bin indices starting from 0.
 
     Example: Using 20 bins
         ```python
@@ -199,167 +265,103 @@ def equal_width_binner(
         tf.transformation_context = {"n_bins": 20}
         ```
     """
-    numerical_feature = feature.astype("float64")
+    values = pc.cast(feature, pa.float64(), safe=False).to_numpy(zero_copy_only=False)
     min_v = statistics.feature.min
     max_v = statistics.feature.max
 
-    # Handle degenerate/constant features
-    if pd.isna(min_v) or pd.isna(max_v) or min_v == max_v:
-        result = pd.Series(0, index=feature.index, dtype="Int64")
-        result[numerical_feature.isna()] = pd.NA
-        return result
+    # Without statistics, and for a constant feature, every value is in bin 0
+    edges = np.array([])
+    if not (pd.isna(min_v) or pd.isna(max_v) or min_v == max_v):
+        # Get number of bins from context, default to 10
+        ctx = context or {}
+        n_bins = 10
+        with contextlib.suppress(ValueError, TypeError):
+            n_bins = max(2, int(ctx.get("n_bins", n_bins)))  # Ensure at least 2 bins
+        # The first and the last bin are open, so only the edges between bins count
+        edges = np.unique(np.linspace(min_v, max_v, num=n_bins + 1)[1:-1])
 
-    # Get number of bins from context, default to 10
-    ctx = context or {}
-
-    bins = 10
-    with contextlib.suppress(ValueError, TypeError):
-        bins = max(2, int(ctx.get("n_bins", bins)))  # Ensure at least 2 bins
-
-    edges = np.linspace(min_v, max_v, num=bins + 1)
-    edges[0] = -np.inf
-    edges[-1] = np.inf
-    binned = pd.cut(
-        numerical_feature,
-        bins=edges,
-        labels=False,
-        include_lowest=True,
-        right=True,
-        duplicates="drop",
-    )
-
-    # Convert to nullable integer type
-    return binned.astype("Int64")
+    # A value on an edge belongs to the bin below it
+    bins = np.searchsorted(edges, values, side="left")
+    return pa.array(bins, type=pa.int64(), mask=np.isnan(values))
 
 
 @public
-@udf(int, drop=["feature"], mode="pandas")
+@udf(int, drop=["feature"], mode="arrow")
 def equal_frequency_binner(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
     """Discretize numeric values into equal-frequency bins using training quartiles.
 
     Uses Q1/Q2/Q3 percentiles as boundaries to form up to 4 bins.
     If quartiles have duplicates (constant regions), fewer bins are created.
-    NaN inputs remain NaN.
+    Missing values remain missing.
 
     Parameters:
         feature: Numeric feature to discretize.
         statistics: Training statistics providing quartile percentiles; populated automatically.
 
     Returns:
-        Series of nullable integer bin indices from 0 to 3.
+        Array of integer bin indices from 0 to 3.
     """
-    s = feature.astype("float64")
+    values = pc.cast(feature, pa.float64(), safe=False).to_numpy(zero_copy_only=False)
     percentiles = statistics.feature.percentiles
-    if not percentiles or len(percentiles) < 75:
-        result = pd.Series(0, index=feature.index, dtype="Int64")
-        result[s.isna()] = pd.NA
-        return result
 
-    q1 = percentiles[24]
-    q2 = percentiles[49]
-    q3 = percentiles[74]
+    # Without valid quartiles every value is in bin 0
+    edges = np.array([])
+    if percentiles and len(percentiles) >= 75:
+        quartiles = np.array(
+            [percentiles[24], percentiles[49], percentiles[74]], dtype="float64"
+        )
+        if not np.isnan(quartiles).any():
+            # Duplicate quartiles (constant regions) give fewer bins
+            edges = np.unique(quartiles[np.isfinite(quartiles)])
 
-    # Check if we have valid quartiles
-    if any(pd.isna([q1, q2, q3])):
-        # Invalid statistics: assign all to bin 0
-        result = pd.Series(0, index=feature.index, dtype="Int64")
-        result[s.isna()] = pd.NA
-        return result
-
-    # Create bin edges with infinity boundaries
-    edges = np.array([-np.inf, q1, q2, q3, np.inf])
-
-    # Remove duplicate edges (handles constant features)
-    edges = np.unique(edges)
-
-    if len(edges) < 2:
-        # Degenerate case: assign all to bin 0
-        result = pd.Series(0, index=feature.index, dtype="Int64")
-        result[s.isna()] = pd.NA
-        return result
-
-    binned = pd.cut(
-        s,
-        bins=edges,
-        labels=False,
-        include_lowest=True,
-        right=True,
-        duplicates="drop",  # Safety net, though we've already handled this
-    )
-
-    # Convert to nullable integer
-    return binned.astype("Int64")
+    # A value on an edge belongs to the bin below it
+    bins = np.searchsorted(edges, values, side="left")
+    return pa.array(bins, type=pa.int64(), mask=np.isnan(values))
 
 
 @public
-@udf(int, drop=["feature"], mode="pandas")
+@udf(int, drop=["feature"], mode="arrow")
 def quantile_binner(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
     """Discretize numeric values using quantile-based boundaries from training statistics.
 
     Default quantiles are quartiles (0%, 25%, 50%, 75%, 100%).
     Creates up to 4 bins based on Q1, Q2 (median), and Q3.
-    NaN inputs remain NaN.
+    Missing values remain missing.
 
     Parameters:
         feature: Numeric feature to discretize.
         statistics: Training statistics providing quartile percentiles; populated automatically.
 
     Returns:
-        Series of nullable integer bin indices from 0 to 3.
+        Array of integer bin indices from 0 to 3.
     """
-    numerical_feature = feature.astype("float64")
+    values = pc.cast(feature, pa.float64(), safe=False).to_numpy(zero_copy_only=False)
+    percentiles = statistics.feature.percentiles
 
-    # Use quartiles: 25th, 50th, 75th percentiles
-    p = statistics.feature.percentiles
-    if not p or len(p) < 75:
-        result = pd.Series(0, index=feature.index, dtype="Int64")
-        result[numerical_feature.isna()] = pd.NA
-        return result
+    # Without valid quartiles every value is in bin 0
+    edges = np.array([])
+    if percentiles and len(percentiles) >= 75:
+        quartiles = np.array(
+            [percentiles[24], percentiles[49], percentiles[74]], dtype="float64"
+        )
+        if not np.isnan(quartiles).any():
+            # Duplicate quartiles (constant regions) give fewer bins
+            edges = np.unique(quartiles[np.isfinite(quartiles)])
 
-    q25 = p[24]  # Q1
-    q50 = p[49]  # Q2 (median)
-    q75 = p[74]  # Q3
-
-    # Check if we have valid quartiles
-    if any(pd.isna([q25, q50, q75])):
-        result = pd.Series(0, index=feature.index, dtype="Int64")
-        result[numerical_feature.isna()] = pd.NA
-        return result
-
-    # Create bin edges with infinity boundaries
-    edges = np.array([-np.inf, q25, q50, q75, np.inf])
-
-    # Remove duplicate edges (handles constant features)
-    edges = np.unique(edges)
-
-    if len(edges) < 2:
-        # Degenerate case: assign all to bin 0
-        result = pd.Series(0, index=feature.index, dtype="Int64")
-        result[numerical_feature.isna()] = pd.NA
-        return result
-
-    binned = pd.cut(
-        numerical_feature,
-        bins=edges,
-        labels=False,
-        include_lowest=True,
-        right=True,
-        duplicates="drop",
-    )
-
-    # Convert to nullable integer
-    return binned.astype("Int64")
+    # A value on an edge belongs to the bin below it
+    bins = np.searchsorted(edges, values, side="left")
+    return pa.array(bins, type=pa.int64(), mask=np.isnan(values))
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
+@udf(float, drop=["feature"], mode="arrow")
 def quantile_transformer(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
     """Transform features using quantile information to map to a uniform [0, 1] distribution.
 
     Maps the input feature to a uniform distribution using percentiles computed during training.
@@ -373,13 +375,13 @@ def quantile_transformer(
         statistics: Training statistics providing percentile values; populated automatically.
 
     Returns:
-        Series of float64 values in [0, 1] representing the quantile position of each input.
+        Array of doubles in [0, 1] representing the quantile position of each input.
     """
-    numerical_feature = feature.astype("float64")
+    values = pc.cast(feature, pa.float64(), safe=False)
     percentiles = statistics.feature.percentiles
 
     if not percentiles or len(percentiles) < 2:
-        return numerical_feature
+        return values
 
     # Deduplicate percentiles to ensure strictly increasing xp for np.interp.
     # Constant/low-cardinality features can produce duplicate percentile values.
@@ -389,28 +391,20 @@ def quantile_transformer(
     pct_unique = pct_array[unique_mask]
     pos_unique = quantile_pos[unique_mask]
 
+    numbers = values.to_numpy(zero_copy_only=False)
+    missing = np.isnan(numbers)
     if len(pct_unique) < 2:
-        # All percentiles identical (constant feature) — map everything to 0.5
-        result = np.where(numerical_feature.isna(), np.nan, 0.5)
-        return pd.Series(result, index=feature.index)
+        # All percentiles identical (constant feature): map everything to 0.5
+        return pa.array(np.full(len(numbers), 0.5), mask=missing)
 
-    # Handle NaN values
-    result = np.full(len(numerical_feature), np.nan)
-    valid_mask = ~numerical_feature.isna()
-
-    if valid_mask.any():
-        valid_values = numerical_feature[valid_mask].values
-        quantile_positions = np.interp(valid_values, pct_unique, pos_unique)
-        result[valid_mask] = quantile_positions
-
-    return pd.Series(result, index=feature.index)
+    return pa.array(np.interp(numbers, pct_unique, pos_unique), mask=missing)
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
+@udf(float, drop=["feature"], mode="arrow")
 def rank_normalizer(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
     """Replace each value with its percentile rank in the training distribution.
 
     Assigns each value a rank between 0 and 1 based on its position in the sorted training data distribution.
@@ -423,39 +417,27 @@ def rank_normalizer(
         statistics: Training statistics providing percentile values; populated automatically.
 
     Returns:
-        Series of float64 values in [0, 1] representing the percentile rank of each input.
+        Array of doubles in [0, 1] representing the percentile rank of each input.
     """
-    numerical_feature = feature.astype("float64")
+    values = pc.cast(feature, pa.float64(), safe=False)
     percentiles = statistics.feature.percentiles
 
     if not percentiles or len(percentiles) < 2:
-        return numerical_feature
+        return values
 
-    # Handle NaN values
-    result = np.full(len(numerical_feature), np.nan)
-    valid_mask = ~numerical_feature.isna()
-
-    if valid_mask.any():
-        valid_values = numerical_feature[valid_mask].values
-        # For each value, find what percentile it corresponds to
-        # Using searchsorted to find the position in the sorted percentiles
-        ranks = np.searchsorted(percentiles, valid_values, side="right") / len(
-            percentiles
-        )
-        # Clip to [0, 1] range
-        ranks = np.clip(ranks, 0.0, 1.0)
-        result[valid_mask] = ranks
-
-    return pd.Series(result, index=feature.index)
+    numbers = values.to_numpy(zero_copy_only=False)
+    # The share of training percentiles that are less than or equal to the value
+    ranks = np.searchsorted(percentiles, numbers, side="right") / len(percentiles)
+    return pa.array(ranks, mask=np.isnan(numbers))
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
+@udf(float, drop=["feature"], mode="arrow")
 def winsorize(
-    feature: pd.Series,
+    feature: pa.Array,
     statistics: TransformationStatistics = feature_statistics,
     context: dict | None = None,
-) -> pd.Series:
+) -> pa.Array:
     """Winsorization (clipping) to limit extreme values and reduce outlier influence.
 
     Outliers are replaced with percentile boundary values instead of removing rows.
@@ -467,13 +449,13 @@ def winsorize(
         context: Optional configuration dict; supports `"p_low"` and `"p_high"` as percentile indices (defaults `1` and `99`).
 
     Returns:
-        Series of float64 values with extremes clipped to the specified percentile boundaries.
+        Array of doubles with extremes clipped to the specified percentile boundaries.
     """
-    numerical_feature = feature.astype("float64")
+    values = pc.cast(feature, pa.float64(), safe=False)
     percentiles = statistics.feature.percentiles
 
     if not percentiles or len(percentiles) < 2:
-        return numerical_feature
+        return values
 
     # Defaults: 1 and 99 percentiles
     ctx = context or {}
@@ -498,27 +480,26 @@ def winsorize(
 
     # Invalid bounds -> return unchanged
     if pd.isna(lower) or pd.isna(upper) or lower >= upper:
-        return numerical_feature
+        return values
 
-    # Winsorize (no rows dropped), preserving NaN values
-    clipped = numerical_feature.clip(lower=lower, upper=upper)
-
-    return pd.Series(clipped, index=feature.index)
+    # skip_nulls=False: by default a missing value would become the bound
+    raised = pc.max_element_wise(values, float(lower), skip_nulls=False)
+    return pc.min_element_wise(raised, float(upper), skip_nulls=False)
 
 
 @public
-@udf(str, drop=["feature"], mode="pandas")
+@udf(str, drop=["feature"], mode="arrow")
 def top_k_categorical_binner(
-    feature: pd.Series,
+    feature: pa.Array,
     statistics: TransformationStatistics = feature_statistics,
     context: dict | None = None,
-) -> pd.Series:
+) -> pa.Array:
     """Bin categorical features by grouping rare categories into an `"Other"` bucket.
 
     Groups low-frequency categories together based on training data frequencies.
     Keeps the top N most frequent categories and maps all others (including unseen categories) to a single label.
     Useful for high-cardinality categorical features to reduce dimensionality and prevent overfitting.
-    Preserves NaN values as NaN.
+    Missing values remain missing.
     Unseen categories in production data are treated as rare and grouped.
     Configure via context: `"top_n"` sets the number of categories to keep (default `10`), `"other_label"` sets the bucket label (default `"Other"`).
 
@@ -528,7 +509,7 @@ def top_k_categorical_binner(
         context: Optional configuration dict; supports `"top_n"` (default `10`) and `"other_label"` (default `"Other"`).
 
     Returns:
-        Series of strings where rare and unseen categories are replaced by `other_label`.
+        Array of strings where rare and unseen categories are replaced by `other_label`.
 
     Example: Keeping top 20 countries
         ```python
@@ -539,7 +520,8 @@ def top_k_categorical_binner(
     ctx = context or {}
     # Get parameters from context
     top_n = ctx.get("top_n", 10)
-    other_label = ctx.get("other_label", "Other")
+    other_label = str(ctx.get("other_label", "Other"))
+    text = pc.cast(feature, pa.string())
 
     # Get histogram from training statistics (contains value counts)
     histogram = statistics.feature.histogram
@@ -550,87 +532,106 @@ def top_k_categorical_binner(
         sorted_categories = sorted(
             histogram, key=lambda x: x.get("count", 0), reverse=True
         )
-        frequent_categories = {item["value"] for item in sorted_categories[:top_n]}
-    else:
+        frequent = [item["value"] for item in sorted_categories[:top_n]]
+    elif statistics.feature.unique_values is not None:
         # Fallback: if no histogram available, use unique_values (keeps all)
-        unique_values = statistics.feature.unique_values
-        if unique_values is not None:
-            frequent_categories = set(list(unique_values)[:top_n])
-        else:
-            # No statistics available: return feature unchanged
-            return feature
+        frequent = list(statistics.feature.unique_values)[:top_n]
+    else:
+        # No statistics available: return feature unchanged
+        return text
+
+    # -0.0 and 0.0 are the same category
+    values = pc.add(feature, 0.0) if pa.types.is_floating(feature.type) else feature
+    try:
+        categories = pa.array(frequent)
+        is_text = pa.types.is_string(values.type) or pa.types.is_large_string(
+            values.type
+        )
+        if pa.types.is_string(categories.type) != is_text:
+            # Once cast, the text "1" would match the number 1
+            raise pa.ArrowTypeError("text and other categories")
+        if pa.types.is_boolean(categories.type) != pa.types.is_boolean(values.type):
+            # Once cast to booleans, every number but 0 would match True
+            raise pa.ArrowTypeError("boolean and other categories")
+        if pa.types.is_floating(categories.type):
+            categories = pc.add(categories, 0.0)
+        known = pc.is_in(values, value_set=categories.cast(values.type))
+    except pa.ArrowException:
+        # The statistics hold another type than the feature, or one that Arrow cannot look up
+        known = pa.array(
+            [value in frequent for value in feature.to_pylist()], type=pa.bool_()
+        )
 
     # Map rare and unseen categories to other_label
-    def map_category(value):
-        if pd.isna(value):
-            return pd.NA
-        return value if value in frequent_categories else other_label
-
-    return feature.map(map_category)
+    return pc.if_else(
+        pc.is_null(feature),
+        pa.scalar(None, pa.string()),
+        pc.if_else(known, text, other_label),
+    )
 
 
 # region Imputation
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
+@udf(float, drop=["feature"], mode="arrow")
 def impute_mean(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
-    """Replace NaN values with the training mean for numeric features.
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
+    """Replace missing values with the training mean for numeric features.
 
-    If the training mean is itself NaN (no non-null training data), NaN values are left unchanged.
+    If the training mean is itself NaN (no non-null training data), missing values are left unchanged.
 
     Parameters:
-        feature: Numeric feature with NaN values to fill.
+        feature: Numeric feature with missing values to fill.
         statistics: Training statistics providing the mean; populated automatically.
 
     Returns:
-        Series of float64 values with NaN replaced by the training mean.
+        Array of doubles with missing values replaced by the training mean.
     """
+    values = pc.cast(feature, pa.float64(), safe=False)
     fill = statistics.feature.mean
-    s = feature.astype("float64")
-    return s if pd.isna(fill) else s.fillna(fill)
+    return values if pd.isna(fill) else pc.fill_null(values, float(fill))
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
+@udf(float, drop=["feature"], mode="arrow")
 def impute_median(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
-    """Replace NaN values with the training median (50th percentile) for numeric features.
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
+    """Replace missing values with the training median (50th percentile) for numeric features.
 
-    If the training median is NaN (no non-null training data), NaN values are left unchanged.
+    If the training median is NaN (no non-null training data), missing values are left unchanged.
 
     Parameters:
-        feature: Numeric feature with NaN values to fill.
+        feature: Numeric feature with missing values to fill.
         statistics: Training statistics providing percentiles; populated automatically.
 
     Returns:
-        Series of float64 values with NaN replaced by the training median.
+        Array of doubles with missing values replaced by the training median.
     """
+    values = pc.cast(feature, pa.float64(), safe=False)
     percentiles = statistics.feature.percentiles
     median = percentiles[49] if percentiles and len(percentiles) > 49 else None
-    s = feature.astype("float64")
-    return s if median is None or pd.isna(median) else s.fillna(median)
+    return values if pd.isna(median) else pc.fill_null(values, float(median))
 
 
 @public
-@udf(float, drop=["feature"], mode="pandas")
+@udf(float, drop=["feature"], mode="arrow")
 def impute_constant(
-    feature: pd.Series,
+    feature: pa.Array,
     context: dict | None = None,
-) -> pd.Series:
-    """Replace NaN values with a constant numeric fill value for numeric features.
+) -> pa.Array:
+    """Replace missing values with a constant numeric fill value for numeric features.
 
     The fill value is taken from `context["value"]` (default: `0.0`).
 
     Parameters:
-        feature: Numeric feature with NaN values to fill.
+        feature: Numeric feature with missing values to fill.
         context: Optional configuration dict; supports `"value"` to set the fill value (default `0.0`).
 
     Returns:
-        Series of float64 values with NaN replaced by the configured constant.
+        Array of doubles with missing values replaced by the configured constant.
 
     Example: Using a custom fill value
         ```python
@@ -638,46 +639,48 @@ def impute_constant(
         tf.transformation_context = {"value": -1.0}
         ```
     """
+    values = pc.cast(feature, pa.float64(), safe=False)
     ctx = context or {}
     fill = 0.0
     with contextlib.suppress(ValueError, TypeError):
         fill = float(ctx.get("value", fill))
-    return feature.astype("float64").fillna(fill)
+    return pc.fill_null(values, fill)
 
 
 @public
-@udf(str, drop=["feature"], mode="pandas")
+@udf(str, drop=["feature"], mode="arrow")
 def impute_mode(
-    feature: pd.Series, statistics: TransformationStatistics = feature_statistics
-) -> pd.Series:
-    """Replace NaN values with the most frequent category from the training histogram for categorical features.
+    feature: pa.Array, statistics: TransformationStatistics = feature_statistics
+) -> pa.Array:
+    """Replace missing values with the most frequent category from the training histogram for categorical features.
 
     The mode is derived from the training-time histogram (the category with the highest count).
     Because the mode was seen during training, this chains safely into [`label_encoder`][hsfs.builtin_transformations.label_encoder] and [`one_hot_encoder`][hsfs.builtin_transformations.one_hot_encoder] without producing unseen-category fallback values.
-    If no histogram is available (statistics not computed), NaN values are left unchanged.
+    If no histogram is available (statistics not computed), missing values are left unchanged.
 
     Parameters:
-        feature: Categorical feature with NaN values to fill.
+        feature: Categorical feature with missing values to fill.
         statistics: Training statistics providing the histogram; populated automatically.
 
     Returns:
-        Series of strings with NaN replaced by the most frequent training category.
+        Array of strings with missing values replaced by the most frequent training category.
     """
+    text = pc.cast(feature, pa.string())
     histogram = statistics.feature.histogram
     if not histogram:
-        return feature.astype(str).where(feature.notna(), other=pd.NA)
-    sorted_hist = sorted(histogram, key=lambda x: x["count"], reverse=True)
-    mode_value = str(sorted_hist[0]["value"])
-    return feature.where(feature.notna(), other=mode_value)
+        return text
+    mode_value = max(histogram, key=lambda x: x["count"])["value"]
+    # Cast as the feature is: a boolean is "true" in Arrow and "True" in Python
+    return pc.fill_null(text, pa.scalar(mode_value).cast(pa.string()))
 
 
 @public
-@udf(str, drop=["feature"], mode="pandas")
+@udf(str, drop=["feature"], mode="arrow")
 def impute_category(
-    feature: pd.Series,
+    feature: pa.Array,
     context: dict | None = None,
-) -> pd.Series:
-    """Replace NaN values with a sentinel category string for categorical features.
+) -> pa.Array:
+    """Replace missing values with a sentinel category string for categorical features.
 
     The sentinel defaults to `"__MISSING__"` and can be overridden via `context["value"]`.
 
@@ -686,11 +689,11 @@ def impute_category(
         To get a dedicated encoding for the missing category, compute encoder statistics on already-imputed training data.
 
     Parameters:
-        feature: Categorical feature with NaN values to fill.
+        feature: Categorical feature with missing values to fill.
         context: Optional configuration dict; supports `"value"` to override the sentinel string (default `"__MISSING__"`).
 
     Returns:
-        Series of strings with NaN replaced by the configured sentinel value.
+        Array of strings with missing values replaced by the configured sentinel value.
 
     Example: Using a custom sentinel
         ```python
@@ -700,4 +703,4 @@ def impute_category(
     """
     ctx = context or {}
     sentinel = str(ctx.get("value", constants.TRANSFORMATIONS.MISSING))
-    return feature.where(feature.notna(), other=sentinel)
+    return pc.fill_null(pc.cast(feature, pa.string()), sentinel)

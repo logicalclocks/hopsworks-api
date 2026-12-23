@@ -34,6 +34,7 @@ from hsfs.core import vector_db_client
 from hsfs.embedding import EmbeddingIndex
 from hsfs.feature import Feature
 from hsfs.feature_group import FeatureGroup
+from hsfs.serving_key import ServingKey
 from opensearchpy.exceptions import (
     AuthenticationException,
     AuthorizationException,
@@ -92,6 +93,19 @@ class TestVectorDbClient:
         self.query = self.fg.select_all()
         self.target = vector_db_client.VectorDbClient(self.query)
         # _opensearch_client is no longer injected; use wrapper search result
+
+    @pytest.mark.parametrize("value", [0, False, "", None])
+    def test_filter_entry_keeps_a_falsy_prefixed_key(self, value):
+        self.target._serving_key_by_serving_index = {
+            1: [ServingKey(feature_name="id", join_index=1, prefix="r_")]
+        }
+
+        complete, entry = self.target._filter_entry_by_join_index(
+            {"id": 7, "r_id": value}, 1
+        )
+
+        assert entry == {"id": value}
+        assert complete is (value is not None)
 
     @pytest.mark.parametrize(
         "feature_attr, filter_expression, expected_result",
