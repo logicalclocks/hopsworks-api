@@ -49,6 +49,7 @@ into bucket folders:
 - [hops-app](dashboards/hops-app/SKILL.md) — Python app deployments (Streamlit + custom apps).
 - [hops-app-db](dashboards/hops-app-db/SKILL.md) — app / agent access to the project's online database (`db_access`) and, via Trino, the offline feature groups (Python, SQL, Node.js with `@hopsworks/app`).
 - [hops-superset](dashboards/hops-superset/SKILL.md) — Superset datasets / charts / dashboards.
+- [hops-dashboard](dashboards/hops-dashboard/SKILL.md) — the Dashboard factory: a code-first dashboard app (pages, metrics, queries, components, theme) with an Ask box whose agent answers questions about the selected panels with the project's LLM, or a Superset dashboard.
 
 ## scaling/ — how served workloads scale (models and agents alike)
 - [hops-autoscaling](scaling/hops-autoscaling/SKILL.md) — deployment mode, autoscaler and scale metric, scale to zero when idle, and how to prove a deployment scales.

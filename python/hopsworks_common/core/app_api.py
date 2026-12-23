@@ -145,6 +145,7 @@ class AppApi:
         llm: dict[str, str] | None = None,
         sign_identity: bool = False,
         overwrite: bool = False,
+        agent_tracing: bool | None = None,
     ) -> app.App:
         """Create a new app.
 
@@ -231,6 +232,10 @@ class AppApi:
                 The app should refuse a request whose signature does not verify or whose time is more than a few minutes old.
                 An app created with `agent` is signed regardless.
             overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
+            agent_tracing: Keep the spans the app's agent exports with OpenTelemetry, as an agent deployment's are kept.
+                The app then runs with the `hops-otlp` collector beside it and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` pointing at it, and the collector writes the spans to the project's agent trace feature groups; the app's page shows them.
+                `None` leaves it to the environment: on for `python-agent-pipeline` and its clones, which have the OpenTelemetry SDK and `hopsworks_agents.protocol.tracing.setup_tracing`, off for the rest.
+                Nothing is traced on a cluster that traces no agents (`agent_deployment_otel_enabled`).
 
         Returns:
             The created App object.
@@ -369,6 +374,9 @@ class AppApi:
         # Left out when off, so a backend without the field still accepts the request.
         if sign_identity:
             config["signIdentity"] = True
+        # Unset is left out: the backend decides by the app's environment.
+        if agent_tracing is not None:
+            config["agentTracing"] = bool(agent_tracing)
 
         path_params = ["project", _client._project_id, "jobs", name]
         headers = {"content-type": "application/json"}
