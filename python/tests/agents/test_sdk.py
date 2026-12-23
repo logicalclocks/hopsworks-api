@@ -2569,6 +2569,7 @@ class TestTheTurnsState:
 
     @staticmethod
     def handler():
+        pytest.importorskip("fastapi")
         from fastapi.testclient import TestClient
         from hopsworks_agents.protocol import AgentApp
 

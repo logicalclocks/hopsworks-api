@@ -588,12 +588,13 @@ def test_a_claude_tool_runs_off_the_event_loop_with_its_defaults(project, sales)
     import asyncio
 
     sales.execute.return_value = SemanticQueryResult(
-        rows=pd.DataFrame({"revenue": range(150)})
+        rows=pd.DataFrame({"revenue": range(100)}), truncated=True
     )
     tools = {t.name: t for t in semantic_tools("claude_agents", "sales")}
 
     result = asyncio.run(tools["query_semantic_layer"].handler({"sql": STATEMENT}))
 
+    assert sales.execute.call_args.kwargs["max_rows"] == 100
     text = result["content"][0]["text"]
     rows, notes = semantic.split_notes(text)
     assert len(rows.splitlines()) == 101
