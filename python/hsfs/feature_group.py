@@ -3323,6 +3323,19 @@ class FeatureGroupBase:
             raise FeatureStoreException(f"Failed to construct Avro Schema: {e}") from e
         return schema_s
 
+    def _feature_types(self) -> dict[str, str] | None:
+        """The offline type of each feature that is not computed on demand, or `None` before the features are known.
+
+        The inputs of Arrow UDFs are cast to them, as they are online.
+        """
+        if not self._features:
+            return None
+        return {
+            feature.name: feature.type
+            for feature in self._features
+            if not feature.on_demand
+        }
+
     def _get_feature_avro_schema(self, feature_name: str) -> str | None:
         for field in json.loads(self.avro_schema)["fields"]:
             if field["name"] == feature_name:
@@ -3841,6 +3854,7 @@ class FeatureGroup(FeatureGroupBase):
                     }
                     if self._features
                     else None,
+                    feature_types=self._feature_types(),
                 )
             )
 
@@ -6401,6 +6415,7 @@ class FeatureGroup(FeatureGroupBase):
                 }
                 if self._features
                 else None,
+                feature_types=self._feature_types(),
             )
             if transformation_functions
             else None

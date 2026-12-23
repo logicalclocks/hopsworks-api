@@ -77,7 +77,12 @@ class TestVectorServer:
                 **{"_get_batch_feature_vectors.return_value": [{"a": 1}, {"a": 2}]}
             ),
         )
-        mocker.patch.object(VectorServer, "_assemble_feature_vector", return_value=[1])
+        mocker.patch.object(
+            VectorServer,
+            "_prepare_row",
+            side_effect=lambda result_dict, **_: result_dict,
+        )
+        mocker.patch.object(VectorServer, "_assemble_rows", return_value=[[1], [2]])
         mocker.patch.object(
             VectorServer,
             "_handle_feature_vector_return_type",

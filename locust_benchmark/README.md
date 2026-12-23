@@ -123,6 +123,45 @@ locust -f locustfile.py RESTFeatureVectorLookup --headless -u 4 -r 1 -t 30 -s 1 
 locust -f locustfile.py MySQLFeatureVectorBatchLookup --headless -u 4 -r 1 -t 30 -s 1 --html=result.html
 ```
 
+#### Benchmark transformation functions
+
+`transformations_locustfile.py` measures what transformation functions add to a lookup, for a single feature vector and for a batch of `batch_size` vectors.
+It has its own feature group, whose features vary from row to row, and a user class for each feature view:
+
+| User class | Transformation functions |
+| --- | --- |
+| `Untransformed` | None. It reads the features of the custom ones, so the difference to it is the cost of their transformations. |
+| `CustomPython`, `CustomPandas`, `CustomArrow` | The same on-demand and five model-dependent functions, written as Python, Pandas and Arrow UDFs: arithmetic, a logarithm, a condition, a string and a timestamp. |
+| `BuiltinScaling` | `min_max_scaler`, `standard_scaler`, `robust_scaler`, `log_transform`, `quantile_transformer`, `rank_normalizer`, `winsorize` |
+| `BuiltinEncoding` | `label_encoder`, `one_hot_encoder` |
+| `BuiltinBinning` | `equal_width_binner`, `equal_frequency_binner`, `quantile_binner`, `top_k_categorical_binner` |
+| `BuiltinImputation` | `impute_mean`, `impute_median`, `impute_constant`, `impute_mode`, `impute_category` |
+| `Chain1Python` to `Chain5Arrow` | A chain of 1, 3 or 5 model-dependent functions in Python, Pandas or Arrow mode, each applied to the output of the one before. |
+
+Create the feature group and the feature views, with the configuration and the API key described above:
+
+```bash
+python create_transformation_feature_views.py
+```
+
+It drops and recreates them when `recreate_feature_group` is set, and otherwise creates only the feature views that are missing.
+It stops at a feature group or view of the same name that it did not create.
+A request waits at most `timeout` seconds, 10 unless the configuration sets it, and then counts as a failure.
+
+Run every user class for 30 seconds, one after the other, and print one table with the results:
+
+```bash
+./run_transformations.sh 30
+```
+
+Name the user classes to run only those: `./run_transformations.sh 30 CustomPython CustomArrow`.
+The table is also written to `results/transformations.csv`.
+Compare averages, since locust rounds percentiles to a millisecond.
+A lookup that finds no row counts as a failure, because it has nothing to transform.
+
+Users of one process share its core, so do not run the classes together to compare them.
+To put load on the cluster with one class, run locust with more users and processes, as in the next section, with `-f transformations_locustfile.py CustomArrow`.
+
 ### Distributed Locust Benchmark using Docker Compose
 
 As you will see already with 4 users, the single core tends to be saturated and locust will print a warning.
