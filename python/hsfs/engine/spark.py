@@ -135,6 +135,7 @@ from hsfs.core import (
 from hsfs.core.constants import GE_MAJOR, HAS_AVRO, HAS_GREAT_EXPECTATIONS
 from hsfs.core.feature_logging import FeatureLogging, LoggingMetaData
 from hsfs.decorators import _uses_great_expectations
+from hsfs.hopsworks_udf import _serving_transformation_context
 from hsfs.storage_connector import StorageConnector
 from hsfs.training_dataset_split import TrainingDatasetSplit
 
@@ -1247,6 +1248,7 @@ class Engine:
                         if training_dataset.coalesce
                         else None
                     ),
+                    is_read=to_df and training_dataset_version is not None,
                 )
 
                 path = training_dataset.location + "/" + training_dataset.name
@@ -2451,36 +2453,6 @@ class Engine:
             for c in request_parameters:
                 dataset = dataset.withColumn(c, lit(request_parameters[c]))
 
-        # Pre-compute dropped features and TF outputs, and set context on every TF.
-        dropped_features: set[str] = set()
-        # All TF output columns in topological order. Outputs are tracked
-        # separately (not name-dropped) so that an output whose name reuses an
-        # input feature (an in-place overwrite, e.g. an unaliased `data1` UDF on
-        # feature `data1`) survives and moves to the end, matching the python
-        # engine's column_order. Relying on the final name-based drop instead
-        # would delete the overwrite output.
-        tf_output_cols: list[str] = []
-        tf_output_set: set[str] = set()
-        for tf in execution_graph.nodes:
-            hopsworks_udf = tf.hopsworks_udf
-            hopsworks_udf.transformation_context = transformation_context
-
-            if hopsworks_udf.dropped_features:
-                dropped_features.update(
-                    {
-                        f
-                        for f in hopsworks_udf.dropped_features
-                        if f not in expected_features
-                    }
-                    if expected_features is not None
-                    else hopsworks_udf.dropped_features
-                )
-
-            for col in hopsworks_udf.output_column_names:
-                if col not in tf_output_set:
-                    tf_output_set.add(col)
-                    tf_output_cols.append(col)
-
         # Chain transformations in topological order.
         # Nodes are already topo-sorted, so every dependency is available
         # by the time a dependent is reached. Each .withColumn() is lazy;
@@ -2493,9 +2465,11 @@ class Engine:
                 hopsworks_udf = tf.hopsworks_udf
                 output_col_name = hopsworks_udf.output_column_names[0]
 
+                # The wrapper keeps the context it is built with, so the one of this call does not stay on the function.
+                with _serving_transformation_context(transformation_context):
+                    spark_udf = hopsworks_udf._get_udf()
                 dataset = dataset.withColumn(
-                    output_col_name,
-                    hopsworks_udf._get_udf()(*hopsworks_udf.transformation_features),
+                    output_col_name, spark_udf(*hopsworks_udf.transformation_features)
                 )
 
                 # Multi-output UDFs produce a struct column. Explode it
@@ -2514,20 +2488,14 @@ class Engine:
                         )
                     dataset = dataset.select(*remaining, f"{output_col_name}.*")
 
-            # Surviving untransformed columns (original order), then TF outputs
-            # appended at the end. Mirrors the python engine's column_order: an
-            # overwrite output (output name == a dropped input name) is excluded
-            # from the surviving set but re-appended here, so it is never lost to
-            # the name-based drop.
-            surviving = [
-                c
-                for c in dataset.columns
-                if c not in tf_output_set and c not in dropped_features
-            ]
-            final_columns = surviving + [
-                c for c in tf_output_cols if c in dataset.columns
-            ]
-            return dataset.select(*final_columns)
+            dropped_features, column_order = (
+                transformation_function_engine.TransformationFunctionEngine._transformed_column_layout(
+                    execution_graph, dataset.columns, expected_features
+                )
+            )
+            return dataset.select(
+                *[c for c in column_order if c not in dropped_features]
+            )
         except AnalysisException as e:
             # Extract a likely missing-column name from Spark's message so the
             # wrapped error names the column like the Python-engine path does.

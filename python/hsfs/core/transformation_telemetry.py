@@ -23,7 +23,10 @@ With telemetry on, every on-demand and model-dependent transformation, and each 
 
 Each phase also adds its time to the request's `transformations` stage of this feature view, which [`hopsworks_common.request_metrics`][] exports.
 
-Spans are opened only for sampled requests, and only for the first row of each.
+A batch of feature vectors is transformed together, timed once, and counts as one call per feature vector of the average duration, so every count and duration stays per feature vector.
+The window extremes are then those of the average over a batch.
+
+Spans are opened only for sampled requests, and only for the first call of each phase.
 Each feature view's transformation DAG is exported as one gauge series per edge.
 """
 
@@ -117,10 +120,10 @@ class _Telemetry:
         _register(self)
 
     def _row(self, *execution_graphs: TransformationExecutionDAG | None):
-        """A context manager opening the span that groups the transformation phases of one feature vector, when this row of a sampled request is traced.
+        """A context manager opening the span that groups the transformation phases of one feature vector or batch, when it is the first of a sampled request.
 
         `execution_graphs` are the DAGs the phases inside will run; with none that has a function, no span is opened.
-        It yields whether the phases of this row are traced.
+        It yields whether its phases are traced.
         """
         if not any(graph is not None and graph.nodes for graph in execution_graphs):
             return _UNTRACED_ROW
@@ -146,31 +149,36 @@ class _Telemetry:
         kind: str,
         execution_graph: TransformationExecutionDAG | None,
         traced: bool,
+        vectors: int = 1,
     ):
-        """A context manager timing one phase of one feature vector, yielding the observer the DAG executor reports each function to."""
+        """A context manager timing one phase of `vectors` feature vectors, yielding the observer the DAG executor reports each function to."""
         if execution_graph is None or not execution_graph.nodes:
             return tracing._NO_SPAN
-        return _Phase(self, kind, execution_graph, traced)
+        return _Phase(self, kind, execution_graph, traced, vectors)
 
 
 class _Phase:
-    """One on-demand or model-dependent phase of one feature vector: times itself and the functions the DAG executor reports."""
+    """One on-demand or model-dependent phase of one feature vector or batch: times itself and the functions the DAG executor reports."""
 
     __slots__ = (
         "_telemetry",
         "_kind",
         "_graph",
         "_traced",
+        "_vectors",
         "_span",
         "_start_ns",
         "_wall_offset_ns",
     )
 
-    def __init__(self, telemetry: _Telemetry, kind: str, graph, traced: bool):
+    def __init__(
+        self, telemetry: _Telemetry, kind: str, graph, traced: bool, vectors: int = 1
+    ):
         self._telemetry = telemetry
         self._kind = kind
         self._graph = graph
         self._traced = traced
+        self._vectors = max(vectors, 1)
         self._span = None
 
     def __enter__(self) -> Self:
@@ -192,7 +200,9 @@ class _Phase:
 
     def __exit__(self, exc_type, exc, tb):
         end_ns = time.perf_counter_ns()
-        self._telemetry.phases[self._kind]._observe(end_ns - self._start_ns, end_ns)
+        self._telemetry.phases[self._kind]._observe(
+            end_ns - self._start_ns, end_ns, self._vectors
+        )
         tracing._add_stage_ns(
             "transformations", self._telemetry.stage_name, end_ns - self._start_ns
         )
@@ -216,9 +226,9 @@ class _Phase:
         if entry is None:
             return
         series = entry[2]
-        series._observe(end_ns - start_ns, end_ns)
+        series._observe(end_ns - start_ns, end_ns, self._vectors)
         if error is not None:
-            series.errors += 1
+            series.errors += self._vectors
         if self._traced:
             tracing._record_span(
                 tf.hopsworks_udf.function_name,
@@ -275,12 +285,12 @@ class _Collector:
         )
         phase_min = GaugeMetricFamily(
             "hopsworks_transformations_window_min_seconds",
-            f"Fastest feature vector's transformations in the last complete {_WINDOW_SECONDS} s window",
+            f"Fastest feature vector's transformations, averaged over its batch, in the last complete {_WINDOW_SECONDS} s window",
             labels=_PHASE_LABELS,
         )
         phase_max = GaugeMetricFamily(
             "hopsworks_transformations_window_max_seconds",
-            f"Slowest feature vector's transformations in the last complete {_WINDOW_SECONDS} s window",
+            f"Slowest feature vector's transformations, averaged over its batch, in the last complete {_WINDOW_SECONDS} s window",
             labels=_PHASE_LABELS,
         )
         function_calls = CounterMetricFamily(
@@ -295,17 +305,17 @@ class _Collector:
         )
         function_errors = CounterMetricFamily(
             "hopsworks_transformation_function_errors",
-            "Calls of one transformation function that raised",
+            "Calls of one transformation function that raised, one per feature vector",
             labels=_FUNCTION_LABELS,
         )
         function_min = GaugeMetricFamily(
             "hopsworks_transformation_function_window_min_seconds",
-            f"Fastest call of one transformation function in the last complete {_WINDOW_SECONDS} s window",
+            f"Fastest call of one transformation function, per feature vector of its batch, in the last complete {_WINDOW_SECONDS} s window",
             labels=_FUNCTION_LABELS,
         )
         function_max = GaugeMetricFamily(
             "hopsworks_transformation_function_window_max_seconds",
-            f"Slowest call of one transformation function in the last complete {_WINDOW_SECONDS} s window",
+            f"Slowest call of one transformation function, per feature vector of its batch, in the last complete {_WINDOW_SECONDS} s window",
             labels=_FUNCTION_LABELS,
         )
         dag_edge = GaugeMetricFamily(

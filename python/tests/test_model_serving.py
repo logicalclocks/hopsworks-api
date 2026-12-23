@@ -1158,6 +1158,84 @@ class TestOpenAI:
             ms.get_openai_client()
 
 
+class TestOpenAIClientOfAListedModel:
+    @pytest.fixture
+    def listed(self, mocker, istio):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        # One deployment name in three projects: only the source and the id tell them apart.
+        mocker.patch.object(
+            ms._serving_api,
+            "_get_llm_models",
+            return_value={
+                "items": [
+                    {
+                        "source": source,
+                        "id": id,
+                        "gatewayName": "qwen",
+                        "gatewayNamespace": namespace,
+                    }
+                    for source, id, namespace in [
+                        ("PROJECT", "qwen", "ns"),
+                        ("SHARED", "a/qwen", "a-ns"),
+                        ("SHARED", "b/qwen", "b-ns"),
+                        ("SHARED", "old/qwen", None),
+                    ]
+                ]
+            },
+        )
+        return ms
+
+    @pytest.mark.parametrize(
+        ("llm", "namespace"),
+        [
+            ({"source": "PROJECT", "id": "qwen"}, "ns"),
+            ({"source": "SHARED", "id": "a/qwen"}, "a-ns"),
+            ({"source": "shared", "id": "b/qwen"}, "b-ns"),
+            ({"source": "DEFAULT"}, "ns"),
+            (None, "ns"),
+        ],
+    )
+    def test_calls_the_gateway_that_serves_the_model(
+        self, listed, stub_openai, llm, namespace
+    ):
+        client = listed.get_openai_client(llm=llm, timeout=3)
+
+        assert (
+            client.kwargs["base_url"] == f"https://istio.example.com/v1/{namespace}/v1"
+        )
+        assert client.kwargs["timeout"] == 3
+
+    def test_ignores_the_gateway_url_of_the_passed_model(self, listed, stub_openai):
+        model = next(
+            m for m in listed.get_llm_models()["models"] if m["id"] == "a/qwen"
+        )
+
+        client = listed.get_openai_client(
+            llm={**model, "gateway_url": "https://elsewhere.example.com/v1"}
+        )
+
+        assert client.kwargs["base_url"] == "https://istio.example.com/v1/a-ns/v1"
+
+    def test_bounds_the_lookup_of_the_model(self, listed, stub_openai):
+        listed.get_openai_client(llm={"source": "SHARED", "id": "a/qwen"})
+
+        assert listed._serving_api._get_llm_models.call_args.kwargs["timeout"] == 60
+
+    def test_refuses_a_model_the_project_cannot_use(self, listed, stub_openai):
+        with pytest.raises(ValueError, match="SHARED c/qwen"):
+            listed.get_openai_client(llm={"source": "SHARED", "id": "c/qwen"})
+
+    def test_does_not_fall_back_to_the_projects_gateway(self, listed, stub_openai):
+        with pytest.raises(ModelServingException, match="which LLM gateway serves"):
+            listed.get_openai_client(llm={"source": "SHARED", "id": "old/qwen"})
+
+    def test_raises_without_istio(self, listed, mocker, stub_openai):
+        mocker.patch("hopsworks_common.client.istio._get_instance", return_value=None)
+
+        with pytest.raises(ModelServingException, match="Istio client is not set up"):
+            listed.get_openai_client(llm={"source": "SHARED", "id": "a/qwen"})
+
+
 class TestLlmGateway:
     def test_get_llm_gateway_adds_the_url(self, mocker, istio):
         ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
@@ -1190,6 +1268,7 @@ class TestLlmGateway:
                         "id": "other/qwen",
                         "name": "qwen",
                         "gatewayName": "qwen",
+                        "gatewayNamespace": "other-ns",
                         "servingId": 7,
                         "owner": "other",
                         "native": {"chat": True, "messages": False, "responses": False},
@@ -1207,6 +1286,7 @@ class TestLlmGateway:
                         "id": "acme/big",
                         "name": "big",
                         "gatewayName": "acme/big",
+                        "gatewayNamespace": "ns",
                         "provider": "acme",
                         "projectOwned": True,
                         "status": "RUNNING",
@@ -1228,6 +1308,7 @@ class TestLlmGateway:
                 "id": "other/qwen",
                 "name": "qwen",
                 "gateway_name": "qwen",
+                "gateway_url": "https://istio.example.com/v1/other-ns/v1",
                 "owner": "other",
                 "provider": None,
                 "project_owned": False,
@@ -1241,6 +1322,7 @@ class TestLlmGateway:
                 "id": "acme/big",
                 "name": "big",
                 "gateway_name": "acme/big",
+                "gateway_url": "https://istio.example.com/v1/ns/v1",
                 "owner": None,
                 "provider": "acme",
                 "project_owned": True,
@@ -1250,6 +1332,20 @@ class TestLlmGateway:
                 "reason": None,
             },
         ]
+
+    def test_get_llm_models_has_no_gateway_url_without_a_namespace_or_istio(
+        self, mocker, istio
+    ):
+        ms = model_serving.ModelServing("proj", 1, project_namespace="ns")
+        item = {"source": "SHARED", "id": "other/qwen", "gatewayName": "qwen"}
+        get = mocker.patch.object(ms._serving_api, "_get_llm_models")
+
+        get.return_value = {"items": [item]}
+        assert ms.get_llm_models()["models"][0]["gateway_url"] is None
+
+        mocker.patch("hopsworks_common.client.istio._get_instance", return_value=None)
+        get.return_value = {"items": [{**item, "gatewayNamespace": "other-ns"}]}
+        assert ms.get_llm_models()["models"][0]["gateway_url"] is None
 
     def test_get_llm_models_reads_the_handles_project(self, mocker, istio):
         # The session may have moved to another project since the handle was taken.
@@ -2126,7 +2222,7 @@ class TestDeployAgentFrameworkAndChatConfig:
 
 
 class TestWorkloadLlmClient:
-    NO_LLM = "No LLM is configured for this project: ask a Data Owner of the project or a cluster admin to set the project default model."
+    NO_LLM = "No LLM is configured for this project: ask a Data Owner of the project to set the project default model in Project settings > LLM Gateway, or a cluster admin to set the cluster default model."
 
     @pytest.fixture
     def workload_env(self, monkeypatch):

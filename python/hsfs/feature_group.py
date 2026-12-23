@@ -1447,8 +1447,7 @@ class FeatureGroupBase:
             A list of dicts as returned by the backend.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the source
-                project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         from hsfs.core import share_api
 
@@ -1563,7 +1562,7 @@ class FeatureGroupBase:
             A list of dicts as returned by the backend.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         from hsfs.core import restricted_access_api
 
@@ -3324,6 +3323,19 @@ class FeatureGroupBase:
             raise FeatureStoreException(f"Failed to construct Avro Schema: {e}") from e
         return schema_s
 
+    def _feature_types(self) -> dict[str, str] | None:
+        """The offline type of each feature that is not computed on demand, or `None` before the features are known.
+
+        The inputs of Arrow UDFs are cast to them, as they are online.
+        """
+        if not self._features:
+            return None
+        return {
+            feature.name: feature.type
+            for feature in self._features
+            if not feature.on_demand
+        }
+
     def _get_feature_avro_schema(self, feature_name: str) -> str | None:
         for field in json.loads(self.avro_schema)["fields"]:
             if field["name"] == feature_name:
@@ -3696,14 +3708,19 @@ class FeatureGroup(FeatureGroupBase):
             self.foreign_key: list[str] = [
                 feat.name for feat in self._features if feat.foreign is True
             ]
+            # The backend returns partition_key only for groups created with it;
+            # for older groups and older backends the order is that of the
+            # partition features, which their data was written in.
             # Grain columns synthesised by partitioned_by carry partition=True
             # on the backend FG schema, so they flow into partition_key like any
             # other partition column. The client materializes their values from
             # event_time before the offline write (see DeltaEngine), and the
             # offline_only flag keeps them out of the online write.
-            self._partition_key: list[str] = [
-                feat.name for feat in self._features if feat.partition is True
-            ]
+            self._partition_key: list[str] = (
+                list(partition_key)
+                if partition_key
+                else [feat.name for feat in self._features if feat.partition is True]
+            )
             if (
                 time_travel_format is not None
                 and time_travel_format.upper() == "HUDI"
@@ -3837,6 +3854,7 @@ class FeatureGroup(FeatureGroupBase):
                     }
                     if self._features
                     else None,
+                    feature_types=self._feature_types(),
                 )
             )
 
@@ -6057,6 +6075,7 @@ class FeatureGroup(FeatureGroupBase):
             "ttlEnabled": self._ttl_enabled,
             "sinkEnabled": self._sink_enabled,
             "onlinePartitionColumns": self._online_partition_columns,
+            "partitionKey": self._partition_key,
         }
         # None means unset; [] is the explicit clear sentinel used by the
         # layout evolution APIs, so both fields serialize when not None.
@@ -6192,7 +6211,7 @@ class FeatureGroup(FeatureGroupBase):
     @public
     @property
     def partition_key(self) -> list[str]:
-        """List of features building the partition key."""
+        """List of features building the partition key, in partition nesting order, outermost first."""
         return self._partition_key
 
     @public
@@ -6404,6 +6423,7 @@ class FeatureGroup(FeatureGroupBase):
                 }
                 if self._features
                 else None,
+                feature_types=self._feature_types(),
             )
             if transformation_functions
             else None

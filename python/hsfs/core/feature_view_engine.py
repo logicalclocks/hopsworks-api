@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from hopsworks_common import client, constants
 from hopsworks_common.client import exceptions
 from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.core import project_members_api
 from hopsworks_common.core.constants import HAS_NUMPY
 from hsfs import (
     engine,
@@ -296,19 +297,21 @@ class FeatureViewEngine:
             self._get_training_dataset_metadata(feature_view, training_dataset_version)
         return self._training_schema_for_version(feature_view, training_dataset_version)
 
-    def _training_schema_for_version(self, feature_view, training_dataset_version):
-        """Compute the output schema after the caller has resolved the training dataset."""
+    def _training_schema_for_version(
+        self, feature_view, training_dataset_version, fitted=False
+    ):
+        """Compute the output schema after the caller has resolved the training dataset.
+
+        With `fitted`, the feature view's transformation functions already hold the statistics the data was transformed with, and the stored ones are not read.
+        """
         if not feature_view.transformation_functions:
             # Return the features in the feature view if the no transformation functions in the feature view.
             return feature_view.features
-        transformed_features = []
-        transformed_labels = []
-        dropped_features = set()
 
         # Statistics only required for computing schema if one-hot-encoder in the transformation functions
         statistics_required = feature_view._schema_requires_training_statistics()
 
-        if statistics_required:
+        if statistics_required and not fitted:
             if not training_dataset_version:
                 raise FeatureStoreException(
                     "The feature view includes the one_hot_encoder transformation function. As a result, the schema of the generated training dataset depends on its statistics. Please specify the version of the training dataset for which the schema should be generated."
@@ -322,63 +325,32 @@ class FeatureViewEngine:
         else:
             transformation_functions = feature_view.transformation_functions
 
-        # Getting all dropped features
-        for tf in transformation_functions:
-            if tf.hopsworks_udf.dropped_features:
-                dropped_features.update(tf.hopsworks_udf.dropped_features)
-
-        # Creating list of features not dropped after transformations
-        transformed_features = [
-            feature
-            for feature in feature_view.features
-            if feature.name not in dropped_features and not feature.label
-        ]
-
-        # Creating list of labels not dropped after transformations
-        transformed_labels = [
-            feature
-            for feature in feature_view.features
-            if feature.name not in dropped_features and feature.label
-        ]
-
-        for tf in transformation_functions:
-            # create transformed labels if a transformation functions take a labels as input.
-            if any(
-                label in tf.hopsworks_udf.transformation_features
-                for label in feature_view.labels
+        graph = transformation_execution_dag.TransformationExecutionDAG(
+            transformation_functions
+        )
+        labels = graph._names_derived_from(feature_view.labels)
+        schema = {feature.name: feature for feature in feature_view.features}
+        for tf in graph.nodes:
+            for name, output_type in zip(
+                tf.output_column_names, tf.hopsworks_udf.return_types, strict=False
             ):
-                transformed_labels.extend(
-                    [
-                        training_dataset_feature.TrainingDatasetFeature(
-                            name=transformed_label_name,
-                            type=output_type,
-                            label=True,
-                        )
-                        for transformed_label_name, output_type in zip(
-                            tf.output_column_names,
-                            tf.hopsworks_udf.return_types,
-                            strict=False,
-                        )
-                    ]
-                )
-            # create transformed features if a transformation functions take a no labels as input.
-            else:
-                transformed_features.extend(
-                    [
-                        training_dataset_feature.TrainingDatasetFeature(
-                            name=transformed_feature_name,
-                            type=output_type,
-                            label=False,
-                        )
-                        for transformed_feature_name, output_type in zip(
-                            tf.output_column_names,
-                            tf.hopsworks_udf.return_types,
-                            strict=False,
-                        )
-                    ]
+                schema[name] = training_dataset_feature.TrainingDatasetFeature(
+                    name=name, type=output_type, label=name in labels
                 )
 
-        return transformed_features + transformed_labels
+        dropped_features, column_order = (
+            self._transformation_function_engine._transformed_column_layout(
+                graph,
+                [feature.name for feature in feature_view.features],
+                None,
+            )
+        )
+        transformed = [
+            schema[name] for name in column_order if name not in dropped_features
+        ]
+        return [feature for feature in transformed if not feature.label] + [
+            feature for feature in transformed if feature.label
+        ]
 
     def _get_batch_query(
         self,
@@ -719,13 +691,20 @@ class FeatureViewEngine:
                     transformation_context=transformation_context,
                     n_processes=n_processes,
                 )
-            self._compute_training_dataset_statistics(
-                feature_view_obj, td_updated, split_df
-            )
+            if training_dataset_version:
+                self._compute_read_statistics(feature_view_obj, td_updated, split_df)
+            else:
+                self._compute_training_dataset_statistics(
+                    feature_view_obj, td_updated, split_df
+                )
 
         # Set training dataset schema after training dataset has been generated
+        # The stored statistics can differ from the ones an in-memory read just fitted, when the
+        # caller's role may not save them.
         td_updated.schema = self._training_schema_for_version(
-            feature_view_obj, td_updated.version
+            feature_view_obj,
+            td_updated.version,
+            fitted=td_updated.training_dataset_type == td_updated.IN_MEMORY,
         )
         parquet_read = _pandas_export._enabled.get()
         if parquet_read is not None:
@@ -1100,6 +1079,24 @@ class FeatureViewEngine:
             )
         return None
 
+    def _compute_read_statistics(self, feature_view_obj, training_dataset_obj, td_df):
+        """Compute and save the statistics of an existing in-memory training dataset version after reading it.
+
+        When the caller's project role may not save statistics, warns and returns instead of raising, so the read still returns its data.
+        An Observer, whose role never may, gets the warning without the statistics being computed.
+        Every other error is raised.
+        """
+        if not training_dataset_obj.statistics_config.enabled:
+            return
+        message = statistics_engine._statistics_not_saved(training_dataset_obj.version)
+        if project_members_api._my_team_role() == "Observer":
+            statistics_engine._warn_role_may_not_save(message)
+            return
+        with statistics_engine._warn_if_role_may_not_save(message):
+            self._compute_training_dataset_statistics(
+                feature_view_obj, training_dataset_obj, td_df
+            )
+
     def _get_training_dataset_metadata(
         self, feature_view_obj: feature_view.FeatureView, training_dataset_version
     ):
@@ -1204,6 +1201,8 @@ class FeatureViewEngine:
                 n_processes=n_processes,
             )
         except exceptions.TransformationFunctionException as e:
+            if not e.missing_features:
+                raise
             raise FeatureStoreException(
                 f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the dataframe."
                 " Please verify that the correct feature names are used in the transformation function and that these features exist in the dataframe."
@@ -1299,6 +1298,8 @@ class FeatureViewEngine:
                     n_processes=n_processes,
                 )
             except exceptions.TransformationFunctionException as e:
+                if not e.missing_features:
+                    raise
                 raise FeatureStoreException(
                     f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the dataframe."
                     " Please verify that the correct feature names are used in the transformation function and that these features exist in the dataframe."
@@ -1319,6 +1320,9 @@ class FeatureViewEngine:
                 inference_helpers=inference_helper_columns,
                 event_time=event_time,
                 primary_key=primary_keys,
+            )
+            batch_dataframe.hopsworks_logging_metadata.training_dataset_version = (
+                training_dataset_version
             )
 
         return batch_dataframe
@@ -1390,6 +1394,8 @@ class FeatureViewEngine:
                 transformation_functions, dataset=features, inplace=False
             )
         except exceptions.TransformationFunctionException as e:
+            if not e.missing_features:
+                raise
             raise exceptions.FeatureStoreException(
                 f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the feature view. "
                 " Please verify that the correct features are specified in the transformation function."
@@ -2286,7 +2292,7 @@ class FeatureViewEngine:
                     ),
                     predictions=(
                         predictions,
-                        list(fv._get_label_column_names(training_dataset_version)),
+                        fv._get_label_column_names(training_dataset_version),
                         constants.FEATURE_LOGGING.PREDICTIONS,
                     ),
                     serving_keys=(
@@ -2342,7 +2348,7 @@ class FeatureViewEngine:
                     ),
                     predictions=(
                         predictions,
-                        list(fv._get_label_column_names(training_dataset_version)),
+                        fv._get_label_column_names(training_dataset_version),
                         constants.FEATURE_LOGGING.PREDICTIONS,
                     ),
                     serving_keys=(

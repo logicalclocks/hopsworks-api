@@ -38,7 +38,7 @@ hops transformation create --file my_udf.py --version 1     # or from a .py file
 ## Ask the user (only when state is ambiguous)
 - **Model-dependent** (learns training statistics) or **on-demand** (request-time, no statistics)?
 - A **built-in** transform, or a **custom `@udf`**?
-- For a custom udf: does the logic need Series-only methods? If so it must be `mode="pandas"` (see the online footgun below).
+- For a custom udf: can the logic be written with `pyarrow.compute`? Then use `mode="arrow"`. Does it need Series-only methods? Then it must be `mode="pandas"` (see the online footgun below).
 
 Before reaching for an MDT, check the feature could not just be an **MIT** in the
 feature pipeline (see [hops-fg](../hops-fg/SKILL.md)). If the result is reusable
@@ -61,6 +61,7 @@ name.
 
 ## Built-in transformations (model-dependent)
 Import from `hsfs.builtin_transformations`. All learn statistics from training data.
+They run in `arrow` mode, so every environment that loads the feature view needs `pyarrow` and a client of at least 5.4.
 ```python
 from hsfs.builtin_transformations import standard_scaler, label_encoder, impute_mean
 
@@ -99,8 +100,8 @@ def log_amount(amount):
 | Param | Type | Meaning |
 |---|---|---|
 | `return_type` | `type` or `list[type]` | output type(s): `float`, `int`, `str`, `bool`, `datetime`, `date` |
-| `drop` | `str` or `list[str]` | input features to drop after applying |
-| `mode` | `"default"` / `"python"` / `"pandas"` | execution mode (see below) |
+| `drop` | `str` or `list[str]` | input features to drop after applying; in a chain, also the output of another function |
+| `mode` | `"default"` / `"python"` / `"pandas"` / `"arrow"` | execution mode (see below) |
 
 ### Execution mode — the online HTTP-500 footgun
 | Mode | Offline (batch) | Online (single) |
@@ -108,6 +109,7 @@ def log_amount(amount):
 | `"default"` | `pd.Series` → `pd.Series` | scalar → scalar |
 | `"pandas"` | always `pd.Series` → `pd.Series` | always `pd.Series` |
 | `"python"` | scalar → scalar | scalar → scalar |
+| `"arrow"` | always `pa.Array` → `pa.Array` | always `pa.Array` |
 
 A **default-mode** udf is what the book calls a **mixed-mode UDF**: it runs as a
 Pandas UDF on a `pd.Series` offline (training, batch inference, `td compute`) and as
@@ -122,6 +124,27 @@ import numpy as np, pandas as pd
 logic = lambda x: np.log1p(np.maximum(x, 0))
 assert logic(5.0) == logic(pd.Series([5.0])).iloc[0]   # scalar == Series path
 ```
+
+### Arrow mode
+```python
+from hopsworks import udf
+import pyarrow.compute as pc
+
+@udf(float, drop=["amount"], mode="arrow")
+def log_amount(amount):
+    return pc.log1p(pc.max_element_wise(amount, 0.0, skip_nulls=False))
+
+@udf([float, str], mode="arrow")                 # multiple outputs: a tuple of arrays
+def split(amount, country):
+    return pc.multiply(amount, 2.0), pc.utf8_upper(country)
+```
+- `pa` and `pc` are available inside the function, as `pd` and `np` are.
+- A missing value is null in the arrays, never NaN, and most `pc` functions pass it through. `pc.max_element_wise` and `pc.min_element_wise` ignore it unless given `skip_nulls=False`. Use `pc.fill_null` before a comparison used as a condition. A `None` operand, such as a statistic of an empty column, makes the whole result null.
+- The function must be **row-wise**: the same body gets a Spark batch offline and the feature vectors of one request online, so a `pc.mean(amount)` over the array gives different results in each. Use `TransformationStatistics` for that.
+- An input has the type of its feature. A request parameter has the type of the value passed, or `null` when it is `None` in every vector of the call, so cast it: `pc.cast(budget, pa.float64())`.
+- The result is cast to the declared `return_type` with Arrow's casts: a value that does not fit, as `1.5` does not fit `int`, is an error, and a timestamp is cut to microseconds.
+- In PySpark it needs Spark 4.1 and Hopsworks 5.4. `datetime.time` is not a supported return type.
+- `get_feature_vectors` calls it once for the batch, once per type when a request parameter has values of several types, and once per vector when the feature view also has a Pandas UDF. Batched, it is faster than any other mode for most functions. For one vector online it is faster than `pandas` and slower than `python`. Keep trivial per-request arithmetic in `default` or `python` mode.
 
 ### Statistics, context, multiple outputs, alias
 ```python

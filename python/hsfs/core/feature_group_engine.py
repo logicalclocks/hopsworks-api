@@ -70,7 +70,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         if not feature_group.transformation_functions:
             return features
         transformed_features = []
-        dropped_features = []
+        dropped_features = transformation_execution_dag._dropped_feature_names(
+            feature_group.transformation_functions
+        )
         feature_names = [f.name for f in features]
         for tf in feature_group.transformation_functions:
             transformed_features.extend(
@@ -89,8 +91,6 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                     not in feature_names  # Don't add features that are already in the feature group. Feature names can already be in the feature group if the user explicitly added them in the feature group creation or if the feature group drop
                 ]
             )
-            if tf.hopsworks_udf.dropped_features:
-                dropped_features.extend(tf.hopsworks_udf.dropped_features)
         updated_schema = []
 
         for feat in features:
@@ -246,6 +246,8 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 n_processes=n_processes,
             )
         except exceptions.TransformationFunctionException as e:
+            if not e.missing_features:
+                raise
             raise exceptions.FeatureStoreException(
                 f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the feature group. "
                 " Please verify that the correct features are specified in the transformation function."
@@ -289,6 +291,8 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                     n_processes=n_processes,
                 )
             except exceptions.TransformationFunctionException as e:
+                if not e.missing_features:
+                    raise
                 raise exceptions.FeatureStoreException(
                     f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}'  are not present in the dataframe being inserted into the feature group. "
                     "Please verify that the correct feature names are used in the transformation function and that these features exist in the dataframe being inserted"
@@ -964,6 +968,8 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                     transformation_context=transformation_context,
                 )
             except exceptions.TransformationFunctionException as e:
+                if not e.missing_features:
+                    raise
                 raise exceptions.FeatureStoreException(
                     f"The following feature(s): {e.missing_features}, specified in the {e.transformation_type} transformation function '{e.transformation_function_name}' are not present in the dataframe being inserted into the feature group. "
                     "Please verify that the correct feature names are used in the transformation function and that these features exist in the dataframe being inserted"
