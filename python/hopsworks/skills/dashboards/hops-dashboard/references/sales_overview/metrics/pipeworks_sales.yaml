@@ -1,0 +1,30 @@
+# The metrics of Pipeworks Supply's sales, over one row per order line (queries/pipeworks_sales.sql).
+# Every panel aggregates them from those rows at its own grain, so distinct counts and averages stay right.
+source: pipeworks_sales
+time: order_date
+dimensions:
+  segment: {label: Segment}
+  region: {label: Region}
+  category: {label: Category}
+  product: {label: Product}
+metrics:
+  net_revenue:
+    label: Net revenue
+    expr: sum(net_amount)
+    format: usd
+    description: Revenue after discounts, in USD.
+  orders:
+    label: Orders
+    expr: count(DISTINCT order_id)
+    format: number
+    description: Orders placed.
+  average_order_value:
+    label: Average order value
+    expr: sum(net_amount) / nullif(count(DISTINCT order_id), 0)
+    format: usd2
+    description: Net revenue per order, in USD.
+  ordering_accounts:
+    label: Ordering accounts
+    expr: count(DISTINCT account_id)
+    format: number
+    description: Accounts that placed at least one order.

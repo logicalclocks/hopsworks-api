@@ -1,0 +1,2 @@
+# The Hopsworks UI's look; auto follows the light or dark mode the user picked in Hopsworks.
+mode: auto

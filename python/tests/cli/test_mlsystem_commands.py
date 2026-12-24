@@ -919,7 +919,7 @@ def test_status_of_a_nested_repository_system_writes_the_report(
     )
     assert done.exit_code == 0, done.output
     assert "degraded: 0 of 0 job runs failed in 24 h" in done.output
-    assert "1 of 1 deployments and apps unhealthy" in done.output
+    assert "1 of 1 deployments, apps and dashboards unhealthy" in done.output
     page = (repo / "churn" / "status" / "report.html").read_text()
     assert '"state": "missing"' in page
 

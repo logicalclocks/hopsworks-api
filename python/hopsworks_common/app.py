@@ -102,6 +102,7 @@ class App:
         llm: dict[str, str] | None = None,
         sign_identity=None,
         semantic_access=None,
+        agent_tracing=None,
         **kwargs,
     ):
         self._job_id = job_id
@@ -147,6 +148,7 @@ class App:
         self._cold_start_timeout_seconds = cold_start_timeout_seconds
         self._agent_deployment_id = agent_deployment_id
         self._agent_chat_app = bool(agent_chat_app)
+        self._agent_tracing = bool(agent_tracing)
         self._llm = llm
         # Envoy traffic monitoring, {"enabled": ..., "routes": [{"path": ..., "match_type": ...}]}; None from older servers.
         # The backend's field arrives through kwargs, which keeps the constructor's signature unchanged.
@@ -461,6 +463,12 @@ class App:
     def llm(self) -> dict[str, str] | None:
         """The model of the project's LLM gateway that code in the app gets by default, as `{"source": ..., "id": ...}`; `None` when the app follows the project default model."""
         return self._llm
+
+    @public
+    @property
+    def agent_tracing(self) -> bool:
+        """Whether the spans of the app's agent are kept in the project's agent trace feature groups, see [`AppApi.create_app`][hopsworks.core.app_api.AppApi.create_app]."""
+        return self._agent_tracing
 
     @public
     @property
@@ -840,6 +848,7 @@ class App:
         self._llm = updated._llm
         self._agent_deployment_id = updated._agent_deployment_id
         self._agent_chat_app = updated._agent_chat_app
+        self._agent_tracing = updated._agent_tracing
         self._sign_identity = updated._sign_identity
         self._semantic_access = updated._semantic_access
         return self

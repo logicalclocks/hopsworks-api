@@ -37,6 +37,7 @@ def _fake_app(**overrides):
     a.proxy_path_mode = overrides.get("proxy_path_mode")
     a.readiness_probe_path = overrides.get("readiness_probe_path")
     a.db_access = overrides.get("db_access", True)
+    a.agent_tracing = overrides.get("agent_tracing", False)
     a.idle_scale_to_zero = overrides.get("idle_scale_to_zero", False)
     a.idle_cooldown_seconds = overrides.get("idle_cooldown_seconds")
     a.cold_start_timeout_seconds = overrides.get("cold_start_timeout_seconds")
@@ -372,6 +373,23 @@ def test_app_create_no_db_access(mock_project):
     )
     assert result.exit_code == 0, result.output
     assert apps.create_app.call_args.kwargs["db_access"] is False
+
+
+def test_app_create_agent_tracing_is_sent_only_when_chosen(mock_project):
+    apps = mock_project.get_app_api.return_value
+    apps.create_app.return_value = _fake_app(name="dash")
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["app", "create", "dash", "--path", "Resources/dash.py"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "agent_tracing" not in apps.create_app.call_args.kwargs
+    result = runner.invoke(
+        cli,
+        ["app", "create", "dash", "--path", "Resources/dash.py", "--no-agent-tracing"],
+    )
+    assert result.exit_code == 0, result.output
+    assert apps.create_app.call_args.kwargs["agent_tracing"] is False
 
 
 def test_app_create_refuses_an_existing_name(mock_project):
