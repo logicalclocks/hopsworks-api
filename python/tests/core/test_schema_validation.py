@@ -267,6 +267,26 @@ class BaseDataFrameTest:
         "online_enabled",
         [True, False],
     )
+    def test_string_schema_without_online_type(
+        self, online_enabled, df, feature_group_data
+    ):
+        # A user schema whose string feature has no online type: the backend creates it
+        # as varchar(100), so the first write sizes it, as it does with no schema.
+        self._update_online_enabled(feature_group_data, online_enabled)
+        feature_group_data.columns[2].online_type = None
+        modified_df = self._modify_row(df, 0, string_col="a" * 140)
+
+        DataFrameValidator()._validate_schema(
+            feature_group_data, modified_df, feature_group_data.columns
+        )
+
+        expected = "varchar(200)" if online_enabled else None
+        assert feature_group_data.columns[2].online_type == expected
+
+    @pytest.mark.parametrize(
+        "online_enabled",
+        [True, False],
+    )
     def test_string_length_warning_only_when_online(
         self, online_enabled, df, feature_group_data, caplog
     ):

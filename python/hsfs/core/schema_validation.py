@@ -88,16 +88,26 @@ class DataFrameValidator:
 
         # Handle errors
         if is_pk_null or (
-            is_string_length_exceeded and (feature_group.id or feature_group.columns)
+            is_string_length_exceeded
+            and (
+                feature_group.id
+                or self._has_explicit_online_type(feature_group, column_lengths)
+            )
         ):
             self._raise_validation_error(errors)
         elif is_string_length_exceeded:
-            # If the feature group is not created and string lengths exceed default, adjust the string columns
-            df_features = self._increase_string_columns(
-                column_lengths,
-                df_features,
-                online_enabled=getattr(feature_group, "online_enabled", False),
-            )
+            # The feature group is not created yet: size its string columns from this write.
+            # A user schema is what gets saved, so its own Feature objects are sized in place:
+            # a features list reused for another group carries the widened online_type.
+            online_enabled = getattr(feature_group, "online_enabled", False)
+            if feature_group.columns:
+                self._increase_string_columns(
+                    column_lengths, feature_group.columns, online_enabled=online_enabled
+                )
+            else:
+                df_features = self._increase_string_columns(
+                    column_lengths, df_features, online_enabled=online_enabled
+                )
 
         return df_features
 
@@ -119,6 +129,29 @@ class DataFrameValidator:
         pattern = r"\d+"
         # Use re.findall() to find all occurrences of the pattern in the input string
         return re.findall(pattern, input_string)
+
+    def _online_string_limit(self, feature_group, col):
+        """The online length a string column is checked against, or None for no check."""
+        if not feature_group.columns:
+            return 100
+        feature = self._get_feature_from_list(col, feature_group.columns)
+        if (
+            feature is not None
+            and not feature.online_type
+            and feature.type == "string"
+            and feature_group.id is None
+            and getattr(feature_group, "online_enabled", False)
+        ):
+            # The backend creates a string feature with no online type as varchar(100).
+            return 100
+        return self._get_online_varchar_length(feature)
+
+    def _has_explicit_online_type(self, feature_group, column_lengths):
+        for col in column_lengths:
+            feature = self._get_feature_from_list(col, feature_group.columns or [])
+            if feature is not None and feature.online_type:
+                return True
+        return False
 
     def _get_online_varchar_length(self, feature):
         # check of online_type is not null and starts with varchar
@@ -191,13 +224,7 @@ class PandasValidator(DataFrameValidator):
         string_columns = self._get_string_columns(df)
         for col in string_columns:
             currentmax = df[col].str.len().max()
-            col_max_len = (
-                self._get_online_varchar_length(
-                    self._get_feature_from_list(col, feature_group.columns)
-                )
-                if feature_group.columns
-                else 100
-            )
+            col_max_len = self._online_string_limit(feature_group, col)
 
             if col_max_len is not None and currentmax > col_max_len:
                 errors[col] = (
@@ -228,13 +255,7 @@ class PolarsValidator(DataFrameValidator):
         # Check string lengths
         for col in df.select(pl.col(pl.String)).columns:
             currentmax = df[col].str.len_chars().max()
-            col_max_len = (
-                self._get_online_varchar_length(
-                    self._get_feature_from_list(col, feature_group.columns)
-                )
-                if feature_group.columns
-                else 100
-            )
+            col_max_len = self._online_string_limit(feature_group, col)
 
             if col_max_len is not None and currentmax > col_max_len:
                 errors[col] = (
@@ -296,13 +317,7 @@ class PySparkValidator(DataFrameValidator):
             currentmax = agg_row[f"__maxlen_{col}"]
             currentmax = 0 if currentmax is None else int(currentmax)
 
-            col_max_len = (
-                self._get_online_varchar_length(
-                    self._get_feature_from_list(col, feature_group.columns)
-                )
-                if feature_group.columns
-                else 100
-            )
+            col_max_len = self._online_string_limit(feature_group, col)
 
             if col_max_len is not None and currentmax > col_max_len:
                 errors[col] = (
