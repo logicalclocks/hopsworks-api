@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9aa91518e9d281fe_project_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-23 22:16 +0000
+            created at 2026-12-24 11:48 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -228,16 +228,16 @@
     <p class="mis mis2 show_mis"><span class="n"><a id="t146" href="#t146">146</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t147" href="#t147">147</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t148" href="#t148">148</a></span><span class="t">    <span class="key">async</span> <span class="key">def</span> <span class="nam">get_term_metrics</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">system</span><span class="op">:</span> <span class="nam">str</span><span class="op">,</span> <span class="nam">term_id</span><span class="op">:</span> <span class="nam">str</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="nam">Any</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t149" href="#t149">149</a></span><span class="t">        <span class="str">&quot;&quot;&quot;List the metrics of the system&#x27;s semantic project that read a glossary term&#x27;s tables, and the dimensions over their columns.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t149" href="#t149">149</a></span><span class="t">        <span class="str">&quot;&quot;&quot;List the metrics of the system&#x27;s semantic project that read a glossary term&#x27;s tables, and the fields over their columns.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t150" href="#t150">150</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t151" href="#t151">151</a></span><span class="t"><span class="str">        Prefer one of these metrics to writing the arithmetic yourself; the dimensions, such as `order__status`, are what a question can group and filter its metrics by.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t151" href="#t151">151</a></span><span class="t"><span class="str">        Prefer one of these metrics to writing the arithmetic yourself; the fields, such as `orders.status`, are what a question can group and filter its metrics by.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t152" href="#t152">152</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t153" href="#t153">153</a></span><span class="t"><span class="str">        Parameters:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t154" href="#t154">154</a></span><span class="t"><span class="str">            system: The ontology system&#x27;s slug, also its app&#x27;s name.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t155" href="#t155">155</a></span><span class="t"><span class="str">            term_id: The term&#x27;s id, from search_terms.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t156" href="#t156">156</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t157" href="#t157">157</a></span><span class="t"><span class="str">        Returns:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t158" href="#t158">158</a></span><span class="t"><span class="str">            `metrics`, each with its name, label, description, type and origin (generated, drafted or authored), and `dimensions`, each with its column, table and group-by name.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t158" href="#t158">158</a></span><span class="t"><span class="str">            `metrics`, each with its name, label, description, type and origin (generated, drafted or authored), and `dimensions`, each with its column, table and the `&lt;dataset&gt;.&lt;field&gt;` a statement names it by.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t159" href="#t159">159</a></span><span class="t"><span class="str">        &quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t160" href="#t160">160</a></span><span class="t">        <span class="key">return</span> <span class="key">await</span> <span class="nam">_call</span><span class="op">(</span><span class="nam">system</span><span class="op">,</span> <span class="nam">ontology_api</span><span class="op">.</span><span class="nam">_term_metrics</span><span class="op">,</span> <span class="nam">term_id</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t161" href="#t161">161</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -250,7 +250,7 @@
     <p class="pln"><span class="n"><a id="t168" href="#t168">168</a></span><span class="t"><span class="str">            system: The ontology system&#x27;s slug, also its app&#x27;s name.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t169" href="#t169">169</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t170" href="#t170">170</a></span><span class="t"><span class="str">        Returns:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t171" href="#t171">171</a></span><span class="t"><span class="str">            The semantic project&#x27;s name, the build it serves and its metrics, each with its name, label, description, type and the grains its time can be grouped by.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t171" href="#t171">171</a></span><span class="t"><span class="str">            The semantic project&#x27;s name, the build it serves and its metrics, each with its name (`&lt;table&gt;.&lt;field&gt;`), table, field, label, description, data type, expression and tags; read one with `SELECT AGG(&lt;field&gt;) FROM &lt;table&gt;`.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t172" href="#t172">172</a></span><span class="t"><span class="str">        &quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t173" href="#t173">173</a></span><span class="t">        <span class="key">try</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t174" href="#t174">174</a></span><span class="t">            <span class="key">return</span> <span class="key">await</span> <span class="nam">run_sdk</span><span class="op">(</span><span class="nam">ontology_api</span><span class="op">.</span><span class="nam">_metrics</span><span class="op">,</span> <span class="nam">system</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
@@ -414,7 +414,7 @@
             <a class="nav" href="z_9aa91518e9d281fe_project_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-23 22:16 +0000
+            created at 2026-12-24 11:48 +0000
         </p>
     </div>
 </footer>
