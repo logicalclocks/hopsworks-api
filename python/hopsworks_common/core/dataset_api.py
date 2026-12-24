@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import posixpath
+import re
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -129,23 +130,28 @@ class DatasetApi:
         if os.path.isdir(local_path):
             local_path = os.path.join(local_path, os.path.basename(path))
 
+        if not overwrite and os.path.exists(local_path):
+            raise OSError(
+                f"{local_path} already exists, set overwrite=True to overwrite it"
+            )
+
+        # Before the removal: a path that Hopsworks does not have costs no local file.
+        file_size = int(self._get(path)["attributes"]["size"])
+        if overwrite and self._is_source(
+            path, util._hopsfs_location(local_path, _client._project_name)
+        ):
+            return local_path
+        # The local file goes only once Hopsworks has answered.
+        answer = _client._send_request(
+            "GET", path_params, query_params=query_params, stream=True
+        )
         if overwrite:
             if os.path.isfile(local_path):
                 os.remove(local_path)
             elif os.path.isdir(local_path):
                 shutil.rmtree(local_path)
-        elif os.path.exists(local_path):
-            raise OSError(
-                f"{local_path} already exists, set overwrite=True to overwrite it"
-            )
 
-        file_size = int(self._get(path)["attributes"]["size"])
-        with (
-            _client._send_request(
-                "GET", path_params, query_params=query_params, stream=True
-            ) as response,
-            open(local_path, "wb") as f,
-        ):
+        with answer as response, open(local_path, "wb") as f:
             pbar = None
             try:
                 pbar = tqdm(
@@ -169,6 +175,40 @@ class DatasetApi:
                 self._log.info("Download finished")
 
         return local_path
+
+    def _absolute(self, path: str) -> str:
+        """The one spelling `/Projects/<project>/...` of a HopsFS path, whichever of its forms the caller gave."""
+        path = re.sub(r"^(hdfs|hopsfs):(//[^/]*)?", "", path)
+        owner, shared, inside = path.partition("::")
+        # A share is named in the first part of a path; elsewhere "::" belongs to a file's name.
+        if shared and "/" not in owner.lstrip("/"):
+            path = f"Projects/{owner}/{inside}"
+        path = path.lstrip("/")
+        if not path.startswith("Projects/"):
+            path = f"Projects/{client._get_instance()._project_name}/{path}"
+        return posixpath.normpath(f"/{path}")
+
+    def _is_source(self, source: str | None, destination: str | None) -> bool:
+        """Whether an overwrite would remove the very file or folder it reads.
+
+        Parameters:
+            source: The HopsFS path that is read; None when it is not on HopsFS.
+            destination: The HopsFS path that is removed first; None when it is not on HopsFS.
+
+        Returns:
+            True when both name the same path, so there is nothing to do.
+
+        Raises:
+            hopsworks.client.exceptions.DatasetException: If one of the two lies inside the other.
+        """
+        if source is None or destination is None:
+            return False
+        source, destination = self._absolute(source), self._absolute(destination)
+        if source.startswith(destination + "/") or destination.startswith(source + "/"):
+            raise DatasetException(
+                f"overwrite=True removes {destination} first, and with it the source {source} or a part of it"
+            )
+        return source == destination
 
     @public
     @usage._method_logger
@@ -218,13 +258,13 @@ class DatasetApi:
                 With `overwrite=True` the policy is checked before the existing path is removed, so a refusal leaves it untouched.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        # local path could be absolute or relative,
-        if not os.path.isabs(local_path) and os.path.exists(
-            os.path.join(os.getcwd(), local_path)
-        ):
-            local_path = os.path.join(os.getcwd(), local_path)
+        # The name comes from the resolved path: `my_dir/` and `.` have none of their own, and the
+        # destination would be the folder `upload_path` itself, which an overwrite removes.
+        local_path = os.path.abspath(local_path)
 
-        _, file_name = os.path.split(local_path)
+        file_name = os.path.basename(local_path)
+        if not file_name:
+            raise DatasetException(f"{local_path} has no name to upload it under")
 
         destination_path = upload_path + "/" + file_name
 
@@ -234,6 +274,14 @@ class DatasetApi:
                     raise DatasetException(
                         "overwrite=True not supported on a top-level dataset"
                     )
+                # The file on the project's own mount: HopsFS holds these bytes already.
+                source = util._hopsfs_location(
+                    local_path, client._get_instance()._project_name
+                )
+                if self._is_source(source, destination_path):
+                    return destination_path
+                if not os.path.exists(local_path):
+                    raise FileNotFoundError(local_path)
                 # Before the removal, never after: see _assert_upload_allowed.
                 self._assert_upload_allowed(destination_path)
                 self.remove(destination_path)
@@ -775,6 +823,10 @@ class DatasetApi:
                     raise DatasetException(
                         "overwrite=True not supported on a top-level dataset"
                     )
+                if self._is_source(source_path, destination_path):
+                    return
+                # Raises for a source that is not there, before the removal.
+                self._get(source_path)
                 self.remove(destination_path)
             else:
                 raise DatasetException(
@@ -819,6 +871,10 @@ class DatasetApi:
                     raise DatasetException(
                         "overwrite=True not supported on a top-level dataset"
                     )
+                if self._is_source(source_path, destination_path):
+                    return
+                # Raises for a source that is not there, before the removal.
+                self._get(source_path)
                 self.remove(destination_path)
             else:
                 raise DatasetException(

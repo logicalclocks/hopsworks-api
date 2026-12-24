@@ -51,6 +51,21 @@ class TestAppApiCreate:
         mocker.patch.object(api, "get_app", return_value=App(name="created"))
         return api
 
+    def test_an_app_file_on_the_local_disk_is_refused_with_the_command_that_uploads_it(
+        self, mock_client, api, mocker
+    ):
+        mocker.patch("os.path.exists", return_value=True)
+        mocker.patch("hopsworks_common.util._hopsfs_path", return_value=None)
+
+        with pytest.raises(ValueError, match="hops files upload <file> Resources"):
+            api.create_app(
+                "my_app",
+                app_path="/Projects/demo/Users/ann/churn/app.py",
+                app_kind="STREAMLIT",
+            )
+
+        mock_client._send_request.assert_not_called()
+
     def test_create_streamlit_app_defaults(self, mock_client, api, mocker):
         mocker.patch(
             "hopsworks_common.core.app_api.util._convert_to_abs",

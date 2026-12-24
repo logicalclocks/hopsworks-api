@@ -18,6 +18,7 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from hopsworks_common.client import external
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
 from hopsworks_common.core.dataset_api import Chunk, DatasetApi
 from hopsworks_common.user import User
@@ -37,7 +38,22 @@ def _make_rest_api_error(error_code: int, status_code: int = 500) -> RestAPIErro
     return RestAPIError("http://localhost/upload", mock_response)
 
 
+def _real_client(mocker) -> external.Client:
+    """A client of the package's own class, connected to project `demo` with no server: an attribute that the class never sets fails here as it does for a user."""
+    client = external.Client.__new__(external.Client)
+    client._project_id, client._project_name = "119", "demo"
+    mocker.patch.object(client, "_send_request")
+    mocker.patch(
+        "hopsworks_common.core.dataset_api.client._get_instance", return_value=client
+    )
+    return client
+
+
 class TestDatasetApiUploadChunk:
+    @pytest.fixture(autouse=True)
+    def project(self, mocker):
+        _real_client(mocker)
+
     def test_disk_space_error_raises_dataset_exception(self, mocker):
         # Arrange
         api = DatasetApi()
@@ -487,3 +503,223 @@ class TestDatasetApiList:
         DatasetApi().list("Resources/ontology/sales/graph")
 
         assert listed.call_args.args[0] == "Resources/ontology/sales/graph"
+
+
+class TestOverwriteKeepsItsSource:
+    """An overwrite removes the destination first. The source may be that very file: on the project's HopsFS mount."""
+
+    @pytest.fixture
+    def api(self, mocker):
+        api = DatasetApi()
+        _real_client(mocker)
+        mocker.patch.object(api, "exists", return_value=True)
+        mocker.patch.object(api, "_get", return_value={"attributes": {"size": 3}})
+        mocker.patch.object(api, "remove")
+        mocker.patch.object(api, "_upload_file")
+        mocker.patch.object(api, "_assert_upload_allowed")
+        return api
+
+    @pytest.fixture
+    def script(self, mocker, tmp_path):
+        """`run.py` in a folder that the mount table shows as the HopsFS folder Resources/jobs/daily."""
+        self.serve(mocker, tmp_path, "fuse.hopsfs")
+        script = tmp_path / "run.py"
+        script.write_text("new")
+        return script
+
+    @staticmethod
+    def serve(mocker, folder, kind):
+        mocker.patch(
+            "hopsworks_common.util.open",
+            mocker.mock_open(
+                read_data="20 1 8:1 / / rw - ext4 /dev/vda rw\n"
+                f"31 20 0:40 /Resources/jobs/daily {folder.resolve()} rw - {kind} hopsfs rw\n"
+            ),
+            create=True,
+        )
+
+    @pytest.mark.parametrize(
+        "folder",
+        [
+            "Resources/jobs/daily",
+            "/Projects/demo/Resources/jobs/daily/",
+            "hdfs://namenode:8020/Projects/demo/Resources/jobs/daily",
+            "hdfs:/Projects/demo/Resources/jobs/daily",
+            "hopsfs://namenode:8020/Projects/demo/Resources/jobs/daily",
+            "Projects/demo/Resources/jobs/daily",
+            "/Projects//demo/Resources/jobs/daily",
+            "Resources/jobs/../jobs/daily",
+            "demo::Resources/jobs/daily",
+        ],
+    )
+    def test_upload_of_a_file_onto_itself_removes_nothing(self, api, script, folder):
+        assert api.upload(str(script), folder, overwrite=True) == f"{folder}/run.py"
+
+        api.remove.assert_not_called()
+        api._upload_file.assert_not_called()
+
+    def test_upload_onto_itself_by_a_relative_path_and_through_a_link(
+        self, api, script, tmp_path_factory, monkeypatch
+    ):
+        monkeypatch.chdir(script.parent)
+        api.upload("run.py", "Resources/jobs/daily", overwrite=True)
+        link = tmp_path_factory.mktemp("elsewhere") / "run.py"
+        link.symlink_to(script)
+        api.upload(str(link), "Resources/jobs/daily", overwrite=True)
+
+        api.remove.assert_not_called()
+
+    @pytest.mark.parametrize("into", ["other::data", "/Projects/other/data"])
+    def test_upload_of_a_shared_datasets_file_onto_itself_removes_nothing(
+        self, api, mocker, monkeypatch, tmp_path, into
+    ):
+        self.serve(mocker, tmp_path, "fuse.hopsfs")
+        shared = tmp_path / "shared-datasets"
+        monkeypatch.setenv("SHARED_DATASETS_DIR", str(shared))
+        script = shared / "other/data/run.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("theirs")
+
+        assert api.upload(str(script), into, overwrite=True) == f"{into}/run.py"
+        api.remove.assert_not_called()
+
+        link = script.parent.parent / "run.py"
+        link.symlink_to(script)
+        api.upload(str(link), into, overwrite=True)
+        api.download(f"{into}/run.py", str(script), overwrite=True)
+        api.remove.assert_not_called()
+        assert script.read_text() == "theirs"
+
+        api.upload(str(script), "Resources", overwrite=True)
+        api.remove.assert_called_once_with("Resources/run.py")
+
+    def test_colons_in_a_files_name_name_no_share(self, api, mocker, tmp_path):
+        self.serve(mocker, tmp_path, "fuse.hopsfs")
+        script = tmp_path / "a::b.txt"
+        script.write_text("mine")
+
+        api.upload(str(script), "Resources/jobs/daily", overwrite=True)
+
+        api.remove.assert_not_called()
+
+    def test_upload_from_the_mount_to_another_place_goes_on(self, api, script):
+        api.upload(str(script), "Resources/jobs/weekly", overwrite=True)
+
+        api.remove.assert_called_once_with("Resources/jobs/weekly/run.py")
+        api._upload_file.assert_called_once()
+
+    def test_upload_from_a_local_disk_at_that_path_goes_on(self, api, script, mocker):
+        self.serve(mocker, script.parent, "ext4")
+
+        api.upload(str(script), "Resources/jobs/daily", overwrite=True)
+
+        api.remove.assert_called_once()
+        api._upload_file.assert_called_once()
+
+    def test_a_path_that_only_holds_the_projects_path_is_another_place(
+        self, api, script
+    ):
+        api.upload(
+            str(script),
+            "/Projects/other/Projects/demo/Resources/jobs/daily",
+            overwrite=True,
+        )
+
+        api.remove.assert_called_once()
+
+    def test_upload_of_a_source_inside_the_destination_is_refused(self, api, script):
+        inner = script.with_name("daily")
+        inner.write_text("new")
+
+        with pytest.raises(DatasetException, match="removes /Projects/demo/Resources/"):
+            api.upload(str(inner), "Resources/jobs", overwrite=True)
+
+        api.remove.assert_not_called()
+
+    def test_upload_of_a_folder_that_holds_the_destination_is_refused(
+        self, api, script
+    ):
+        (script.parent / script.parent.name).mkdir()
+
+        with pytest.raises(DatasetException, match="or a part of it"):
+            api.upload(str(script.parent), "Resources/jobs/daily", overwrite=True)
+
+        api.remove.assert_not_called()
+
+    @pytest.mark.parametrize("given", ["my_dir/", "my_dir//", "./my_dir", "."])
+    def test_overwrite_never_removes_the_folder_it_uploads_into(
+        self, api, tmp_path, monkeypatch, mocker, given
+    ):
+        folder = tmp_path / "my_dir"
+        folder.mkdir()
+        (folder / "a.txt").write_text("a")
+        monkeypatch.chdir(folder if given == "." else tmp_path)
+        mocker.patch.object(api, "mkdir")
+
+        uploaded = api.upload(given, "Resources/shared", overwrite=True)
+
+        assert uploaded == "Resources/shared/my_dir"
+        api.remove.assert_called_once_with("Resources/shared/my_dir")
+        assert api._upload_file.call_args.args[:3] == (
+            "a.txt",
+            str(folder / "a.txt"),
+            "Resources/shared/my_dir",
+        )
+
+    def test_upload_of_the_root_is_refused(self, api):
+        with pytest.raises(DatasetException, match="no name to upload it under"):
+            api.upload("/", "Resources/shared", overwrite=True)
+
+        api.remove.assert_not_called()
+
+    def test_upload_of_a_missing_file_removes_nothing(self, api, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            api.upload(str(tmp_path / "typo.py"), "Resources", overwrite=True)
+
+        api.remove.assert_not_called()
+
+    def test_download_onto_itself_keeps_the_file(self, api, script):
+        path = "Resources/jobs/daily/run.py"
+
+        assert api.download(path, str(script), overwrite=True) == str(script)
+
+        assert script.read_text() == "new"
+
+    def test_download_of_a_missing_file_keeps_the_local_one(self, api, tmp_path):
+        local = tmp_path / "kept.py"
+        local.write_text("kept")
+        api._get.side_effect = _make_rest_api_error(110008, 404)
+
+        with pytest.raises(RestAPIError):
+            api.download("Resources/typo.py", str(local), overwrite=True)
+
+        assert local.read_text() == "kept"
+
+    def test_download_that_hopsworks_refuses_keeps_the_local_file(
+        self, api, tmp_path, mocker
+    ):
+        local = tmp_path / "kept.py"
+        local.write_text("kept")
+        _real_client(mocker)._send_request.side_effect = _make_rest_api_error(110050)
+
+        with pytest.raises(RestAPIError):
+            api.download("Resources/kept.py", str(local), overwrite=True)
+
+        assert local.read_text() == "kept"
+
+    @pytest.mark.parametrize("call", ["copy", "move"])
+    def test_copy_and_move_remove_nothing_they_read(self, api, call):
+        act = getattr(api, call)
+
+        act("Resources/a.py", "/Projects/demo/Resources/a.py", overwrite=True)
+        for source, destination in [
+            ("Resources/a/b", "Resources/a"),
+            ("Resources/a", "Resources/a/b"),
+        ]:
+            with pytest.raises(DatasetException, match="or a part of it"):
+                act(source, destination, overwrite=True)
+        api._get.side_effect = [{}, _make_rest_api_error(110008, 404)]
+        with pytest.raises(RestAPIError):
+            act("Resources/typo", "Resources/b", overwrite=True)
+
+        api.remove.assert_not_called()
