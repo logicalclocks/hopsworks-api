@@ -89,6 +89,13 @@ typical commit sizes, near the engine's own target file size), and otherwise onc
 a day. Read the last compaction time from the table's own history rather than
 keeping state, so the schedule survives restarts and multiple writers.
 
+A Python client write compacts the table itself once the table holds 50 files
+under 16 MiB, after the write's commit is registered. The table property
+`delta.autoOptimize.autoCompact` set to `false` turns that off. A compaction
+that fails, such as on a conflict with another writer, logs one warning and
+leaves the write committed. It deletes nothing: the vacuum above still reclaims
+the space.
+
 Bound the daily one with `after_ingest_date`. Only files written since the last
 compaction need rewriting, and on a date-partitioned table they are all at or
 after that date, so passing it keeps the cost flat. Without it every run rewrites
@@ -100,10 +107,11 @@ late.
 
 - **Favour `append` when you know the rows are new.** An append writes new files
   and reads none of the existing data, so its cost and memory are bounded by the
-  batch, not by the table. An upsert or merge must read the overlapping
-  partitions to join against them, which grows with the table. Pass
-  `write_options={"mode": "append"}` when the rows cannot collide; that one
-  option is the difference between a bounded write and a growing one.
+  batch, not by the table. An upsert or merge reads every file whose partition
+  and key statistics overlap the batch's key values: a batch of new, increasing
+  keys reads none, and a batch whose keys span the table reads most of it. Pass
+  `write_options={"mode": "append"}` when the rows cannot collide, so the write
+  never depends on how the keys spread.
 - **Partition on a low-cardinality column you filter on**, most often a date.
   Partitioning by a high-cardinality id is the classic mistake: it produces one
   tiny file per value and makes every read worse.
