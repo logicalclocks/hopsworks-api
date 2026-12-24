@@ -115,7 +115,7 @@ def _composite_expected(inner):
                     b,
                     at,
                     label,
-                    tuple(reversed(events[-2:])) or None,
+                    tuple(reversed(events[-2:])),
                     sum(v for _, v in events) or None,
                     len(events),
                 )
@@ -131,8 +131,10 @@ def _composite_normalized(rows):
                 b,
                 _epoch_seconds(ts),
                 label,
-                tuple((_epoch_seconds(e["ts"]), e["amount"]) for e in collected or ())
-                or None,
+                # a label without events collects an empty list, never a missing value
+                None
+                if collected is None
+                else tuple((_epoch_seconds(e["ts"]), e["amount"]) for e in collected),
                 total,
                 count,
             )

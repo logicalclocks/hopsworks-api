@@ -88,7 +88,8 @@ def _expected_collect(inner):
         if live:
             rows.append((entity, _seconds(at), label, entity, live[0][0], live))
         elif not inner:
-            rows.append((entity, _seconds(at), label, None, None, None))
+            # no live event: the history's key and time are missing, its collected list empty
+            rows.append((entity, _seconds(at), label, None, None, []))
     return sorted(rows, key=str)
 
 
