@@ -18,6 +18,8 @@ import importlib
 import os
 import shutil
 import tempfile
+import threading
+import time
 import uuid
 from contextlib import contextmanager
 from unittest import TestCase, mock, skip
@@ -269,10 +271,12 @@ class TestLoginUnit:
         # Arrange — reset module globals so tests are isolated.
         hopsworks._connected_project = None
         hopsworks._hw_connection = hopsworks.Connection._connection
+        hopsworks._login_key = None
 
     def teardown_method(self):
         hopsworks._connected_project = None
         hopsworks._hw_connection = hopsworks.Connection._connection
+        hopsworks._login_key = None
 
     def _mock_conn_factory(self, mocker, mock_project):
         """Patch Connection.connection to return a mock connection instance."""
@@ -480,3 +484,97 @@ class TestLoginUnit:
         mock_conn_instance._get_project.assert_called_once()
         mock_prompt_project.assert_not_called()
         assert result is mock_project
+
+    # ── One live login per process ────────────────────────────────────────────
+
+    def _live_connection(self, mocker, monkeypatch, delay=0.0):
+        """An on-cluster login whose connection counts as live and takes `delay` to open."""
+        monkeypatch.setenv("REST_ENDPOINT", "http://localhost:8181")
+        mock_project = mocker.MagicMock()
+        mock_conn_instance = mocker.MagicMock()
+        mock_conn_instance._get_project.return_value = mock_project
+
+        def connect(*args, **kwargs):
+            time.sleep(delay)
+            return mock_conn_instance
+
+        factory = mocker.patch.object(
+            hopsworks.Connection, "_connection", side_effect=connect
+        )
+        stop = mocker.patch("hopsworks.client._stop", create=True)
+        mocker.patch("hopsworks._initialize_module_apis")
+        mocker.patch(
+            "hopsworks._is_connection_active",
+            side_effect=lambda: hopsworks._hw_connection is mock_conn_instance,
+        )
+        return factory, stop, mock_project
+
+    def test_login_again_returns_the_live_project(self, mocker, monkeypatch):
+        factory, stop, mock_project = self._live_connection(mocker, monkeypatch)
+
+        first = hopsworks.login()
+        second = hopsworks.login()
+
+        assert first is mock_project
+        assert second is mock_project
+        factory.assert_called_once()
+        stop.assert_called_once()
+
+    def test_concurrent_logins_share_one_client(self, mocker, monkeypatch):
+        # Two app routes log in at once: the second must not log out the first's client.
+        factory, stop, mock_project = self._live_connection(
+            mocker, monkeypatch, delay=0.2
+        )
+        results = []
+        threads = [
+            threading.Thread(target=lambda: results.append(hopsworks.login()))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+
+        assert results == [mock_project, mock_project]
+        factory.assert_called_once()
+        stop.assert_called_once()
+
+    def test_login_with_other_arguments_connects_again(self, mocker, monkeypatch):
+        factory, stop, _ = self._live_connection(mocker, monkeypatch)
+
+        hopsworks.login()
+        hopsworks.login(engine="python")
+
+        assert factory.call_count == 2
+        assert stop.call_count == 2
+
+    def test_a_changed_api_key_in_the_environment_logs_in_again(
+        self, mocker, monkeypatch
+    ):
+        factory, _, _ = self._live_connection(mocker, monkeypatch)
+        monkeypatch.setenv("HOPSWORKS_API_KEY", "first.key")
+        hopsworks.login()
+        monkeypatch.setenv("HOPSWORKS_API_KEY", "second.key")
+        hopsworks.login()
+
+        assert factory.call_count == 2
+
+    def test_a_rotated_key_file_logs_in_again(self, mocker, monkeypatch, tmp_path):
+        factory, _, _ = self._live_connection(mocker, monkeypatch)
+        key_file = tmp_path / "api.key"
+        key_file.write_text("first.key")
+        hopsworks.login(api_key_file=str(key_file))
+        hopsworks.login(api_key_file=str(key_file))
+        key_file.write_text("second.key")
+        hopsworks.login(api_key_file=str(key_file))
+
+        assert factory.call_count == 2
+
+    def test_logout_forgets_the_live_login(self, mocker, monkeypatch):
+        factory, _, _ = self._live_connection(mocker, monkeypatch)
+
+        hopsworks.login()
+        hopsworks.logout()
+        hopsworks.login()
+
+        assert factory.call_count == 2
