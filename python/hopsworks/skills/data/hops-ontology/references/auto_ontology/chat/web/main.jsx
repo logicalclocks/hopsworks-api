@@ -6,12 +6,13 @@
 // system's app in place of <app>; the chat app builds it when it starts, and
 // the system's app frames it as its Chat page.
 //
-// Added here: the questions a conversation starts from, a question handed
-// over from the app's search, the steps of the app's chat by name, and,
-// under a reply whose answer the app kept, that answer's query, chart or
-// table as the app shows them.
+// Added here: the session the system's app keeps the member's token under
+// for the agent's questions, the questions a conversation starts from, a
+// question handed over from the app's search, the steps of the app's chat by
+// name, and, under a reply whose answer the app kept, that answer's query,
+// chart or table as the app shows them.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   randomUUID,
   useAgent,
@@ -32,6 +33,21 @@ const STARTING = 6;
 const KEPT = /\n*\[[^\]\n]*\]\([^()\s]*#\/chat\?focus=([0-9a-f-]{36})&message=([0-9a-f-]{36})\)\s*$/;
 // What the answer's frame says of its height (the app's AnswerView).
 const ANSWER_HEIGHT = "ontology-answer-height";
+// Where each run carries the session to the agent: its state, which the
+// agent's trace does not record, unlike its context (SESSION_STATE in
+// auto_ontology/agent/app.py of the ontology app).
+const SESSION_STATE = "ontology_session";
+// The app keeps a token for four minutes after the session's last renewal.
+const RENEW_MS = 60_000;
+// Until the app has given a session, a failed request is sent again after
+// this long, doubled each time, until RENEW_MS takes over.
+const RETRY_MS = 2_000;
+// A request for the session that has not answered in this long has failed.
+const REQUEST_MS = 10_000;
+// How the app's reply starts when it keeps no token for the member, such as
+// after it restarted (NO_AGENT_TOKEN in auto_ontology/server/authz.py of the
+// ontology app): the page asks for a session again at once.
+const NO_TOKEN = "The ontology app keeps no member token of yours";
 
 // Light or dark as Hopsworks shows the app around this page: its user menu
 // keeps the choice under these keys, and this page is on its origin.
@@ -50,6 +66,90 @@ function followTheme() {
     : read("chakra-ui-color-mode") === "dark";
   document.documentElement.classList.toggle("dark", Boolean(dark));
   document.documentElement.classList.toggle("light", !dark);
+}
+
+// The session the system's app keeps the member's token under, made by the
+// app's turn route, which the app proxy sends the token to: asked for when
+// the page opens, every RENEW_MS and when the page is shown again, whose
+// timers the browser may have slowed. The app renews the session it is
+// given while it lives and makes a new one otherwise. A request that fails
+// is not said here: the agent's reply says why the app refused its question.
+// `settled` is set once the first request has ended, with a session or not,
+// within REQUEST_MS; `renew` asks again now.
+function useKeptSession() {
+  const [session, setSession] = useState(null);
+  const [settled, setSettled] = useState(false);
+  const keeping = useRef(() => {});
+  const renew = useCallback(() => keeping.current(), []);
+  useEffect(() => {
+    let current = true;
+    let held = null;
+    let retry = null;
+    let wait = RETRY_MS;
+    const keep = () =>
+      fetch(`${APP}api/agent-chat/turn`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(held ? { session: held } : {}),
+        signal: AbortSignal.timeout(REQUEST_MS),
+      })
+        .then((response) => (response.ok ? response.json() : null))
+        .catch(() => null)
+        .then((kept) => {
+          if (!current) return;
+          if (typeof kept?.session === "string") {
+            held = kept.session;
+            setSession(kept.session);
+          } else if (!held && retry === null && wait < RENEW_MS) {
+            retry = setTimeout(() => {
+              retry = null;
+              keep();
+            }, wait);
+            wait *= 2;
+          }
+          setSettled(true);
+        });
+    const shown = () => {
+      if (document.visibilityState === "visible") keep();
+    };
+    keeping.current = keep;
+    keep();
+    const timer = setInterval(keep, RENEW_MS);
+    document.addEventListener("visibilitychange", shown);
+    return () => {
+      current = false;
+      keeping.current = () => {};
+      clearInterval(timer);
+      clearTimeout(retry);
+      document.removeEventListener("visibilitychange", shown);
+    };
+  }, []);
+  return { session, settled, renew };
+}
+
+// The session in the agent's state, which every run sends: put back
+// whenever the state changes, since CopilotKit empties it when the chat
+// opens another conversation. A reply saying the app keeps no token for the
+// member asks for a session again at once, rather than at the next renewal.
+function Session({ session, renew }) {
+  const { config, threadId } = useChat();
+  const { agent } = useAgent({ agentId: config.agentId, updates: [] });
+  useEffect(() => {
+    const put = () => {
+      if (session && agent.state?.[SESSION_STATE] !== session) {
+        agent.setState({ ...agent.state, [SESSION_STATE]: session });
+      }
+    };
+    const refused = ({ messages }) => {
+      const reply = [...messages].reverse().find((message) => message.role === "assistant");
+      if (typeof reply?.content === "string" && reply.content.startsWith(NO_TOKEN)) renew();
+    };
+    put();
+    const { unsubscribe } = agent.subscribe({ onStateChanged: put, onRunFinalized: refused });
+    return unsubscribe;
+  }, [agent, session, threadId, renew]);
+  return null;
 }
 
 // The questions the ontology suggested, the certified ones first, offered
@@ -89,8 +189,10 @@ function StartingQuestions() {
 }
 
 // A question the app's search handed over (?ask=), asked once in the
-// conversation the page opens on.
-function HandedOver() {
+// conversation the page opens on: with the session, or without one once the
+// first request for it has failed, so that the agent's reply says why the
+// app refused it rather than the question waiting for good.
+function HandedOver({ session, settled }) {
   const { config, threadId } = useChat();
   const { agent } = useAgent({ agentId: config.agentId });
   const { copilotkit } = useCopilotKit();
@@ -100,7 +202,8 @@ function HandedOver() {
     if (!question || asked.current) return undefined;
     // Once the chat has put the agent on this conversation.
     const waiting = setInterval(() => {
-      if (asked.current || agent.threadId !== threadId) return;
+      const ready = session ? agent.state?.[SESSION_STATE] === session : settled;
+      if (asked.current || agent.threadId !== threadId || !ready) return;
       asked.current = true;
       clearInterval(waiting);
       history.replaceState(null, "", location.pathname);
@@ -108,8 +211,19 @@ function HandedOver() {
       copilotkit.runAgent({ agent }).catch(() => {});
     }, 100);
     return () => clearInterval(waiting);
-  }, [agent, copilotkit, threadId]);
+  }, [agent, copilotkit, threadId, session, settled]);
   return null;
+}
+
+// The session, kept once for both the agent's state and a handed-over question.
+function KeptSession() {
+  const { session, settled, renew } = useKeptSession();
+  return (
+    <>
+      <Session session={session} renew={renew} />
+      <HandedOver session={session} settled={settled} />
+    </>
+  );
 }
 
 const parsed = (value) => {
@@ -195,8 +309,8 @@ document.documentElement.classList.toggle("framed", window.parent !== window);
 
 mount(
   <HopsworksChat components={{ AssistantMessage: Reply }}>
+    <KeptSession />
     <StartingQuestions />
-    <HandedOver />
     <Steps />
   </HopsworksChat>,
 );

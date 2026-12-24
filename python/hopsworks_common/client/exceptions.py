@@ -352,7 +352,7 @@ class SemanticLayerException(Exception):
 
     `status_code` is the HTTP status, and `None` when the client raised the error itself.
     `error_code` is the gateway's code, such as `SEMANTIC_LAYER_NO_VALID_BUILD` or `SEMANTIC_LAYER_INVALID_QUERY`, or the Hopsworks REST API's numeric code for a dashboard, Explore or definition file request it refused.
-    `error_msg` names what was wrong, for example the unknown metric or group-by of an invalid query.
+    `error_msg` names what was wrong, for example the unknown table or field of an invalid statement.
     `usr_msg` carries the query engine's own message when execution failed.
     """
 

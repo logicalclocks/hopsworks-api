@@ -773,14 +773,14 @@ def _matched(deleter: Any, asset: Any) -> tuple[list[str], list[str]]:
         ) from exc
 
 
-def _authored(project: Any, planned: list) -> list[str]:
+def _authored(project: Any, planned: list, slug: str) -> list[str]:
     """A line for each semantic project of the plan whose root holds definitions members wrote, which the delete takes with it."""
     from hopsworks.cli import teardown
 
     lines = []
     for asset in planned:
         try:
-            files = teardown.authored_definitions(project, asset)
+            files = teardown.authored_definitions(project, asset, slug)
         except Exception as exc:  # noqa: BLE001 - the listing informs, the delete goes on
             lines.append(
                 f"could not list the definitions members wrote under the root of {asset}: {exc}"
@@ -905,7 +905,7 @@ def system_delete(
         else:
             deleter = teardown.Deleter(project, others)
             planned, kept = teardown.plan(doc, slug, others)
-            notes = _authored(project, planned)
+            notes = _authored(project, planned, slug)
             if any(a.kind == "data source" and not a.owned_by for a in planned):
                 notes.append("a data source is kept if other feature groups use it")
             if teardown.held_back(doc, slug, others):
@@ -1223,7 +1223,7 @@ def system_status(
     output.success(
         f"{facts['overall']}: {c['failed_runs']} of {c['runs']} job runs failed in {hours} h, "
         f"{c['broken_jobs']} jobs missing or unreadable, "
-        f"{c['unhealthy_services']} of {c['services']} deployments and apps unhealthy; report in {target}"
+        f"{c['unhealthy_services']} of {c['services']} deployments, apps and dashboards unhealthy; report in {target}"
     )
 
 

@@ -7,21 +7,28 @@ that its system.yaml names or whose description names it,
 data sources it created, ``Resources/<slug>``, and an ontology system's
 ``Resources/ontology/<slug>``), never a feature group it only reads, a data
 source it reused or a base environment it runs on.
+A Dashboard factory system's assets are only what its build records under
+``outputs``: nothing found by the slug or named elsewhere in its system.yaml,
+and each app, job, feature group, feature view or deployment only by the id
+recorded beside its name.
+An app, job, feature group, feature view or deployment any build records under
+``outputs`` with its id is deleted only while the one of its name has that id,
+so one created under the name since, by a member or after a teardown that
+failed part way, stays.
 ``Resources/ontology`` holds every ontology system's copy of its graph, so a
 system named ``ontology`` deletes only its own copy in it.
 An ontology system's jobs record what they create (HWORKS-3744 plan D49): its
 semantic project by id and root, and each Trino catalog and mounted feature
-group with whether the system created it; its build records the time spine
-likewise. Only what is recorded as created is deleted, the semantic project
-only while the project of that name is still the recorded one, and a mount
-only while its feature group has the recorded id. An ontology system is one
-whose build records ``system_type: ontology``, which a clone of the factory
-keeps under its own name. Of the directories the teardown of an ontology
-system, or of any system that records a semantic project, deletes, its code
-directory included, the root of each semantic project that stays registered
-stays, such as an adopted one (``created: false``) rooted in
+group with whether the system created it. Only what is recorded as created is
+deleted, the semantic project only while the project of that name is still the
+recorded one, and a mount only while its feature group has the recorded id. An
+ontology system is one whose build records ``system_type: ontology``, which a
+clone of the factory keeps under its own name. Of the directories the teardown
+of an ontology system, or of any system that records a semantic project,
+deletes, its code directory included, the root of each semantic project that
+stays registered stays, such as an adopted one (``created: false``) rooted in
 ``Resources/<slug>``, with the directories that lead to it, and a directory
-inside such a root stays whole, such as ``Resources/<slug>`` while a dbt
+inside such a root stays whole, such as ``Resources/<slug>`` while a semantic
 project is rooted at ``Resources``.
 
 Every step treats an asset that is already gone as done, and the steps run
@@ -58,6 +65,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from hopsworks.cli import system_doc
+from hopsworks_common.client.exceptions import SemanticLayerException
 from hopsworks_common.core import ontology_api
 
 
@@ -94,7 +102,8 @@ class Asset:
     An ontology system's recorded semantic project carries its id in
     `version` and its root in `record`; a recorded catalog carries the data
     source it was created from in `record`; a recorded mount carries its
-    feature group's id in `id`, `None` when the record has none.
+    feature group's id in `id`, `None` when the record has none, and so does
+    an asset of a kind in `_BY_ID` that `outputs` records.
     A directory with `keep_roots` (see `keeps_roots`) keeps the root of
     each semantic project still registered and the directories that lead to
     it, and stays whole when it lies inside such a root.
@@ -119,13 +128,20 @@ class Asset:
             return (
                 f"semantic project {self.name} (id {self.version}, root {self.record})"
             )
-        if self.owned_by and self.kind == "feature group" and self.version is None:
+        if (
+            self.owned_by
+            and self.kind == "feature group"
+            and self.version is None
+            and self.id is None
+        ):
             return f"{self.kind} {self.name} (every other version {self.owned_by} made)"
         if self.kind == "dashboard":
             return f"dashboard {self.name} (id {self.id}, with the charts only it shows and the datasets made for it)"
         shown = f"{self.kind} {self.name}" + (
             f" v{self.version}" if self.version is not None else ""
         )
+        if self.id is not None and self.kind in _BY_ID:
+            shown += f" (id {self.id})"
         return shown + (f" (if {self.owned_by} made it)" if self.owned_by else "")
 
 
@@ -138,7 +154,6 @@ ORDER = [
     "model",
     "feature view",
     "semantic project",
-    "time spine",
     "mount",
     "feature group",
     "catalog",
@@ -151,15 +166,27 @@ ORDER = [
 # What system.yaml records as the system's own, so their names need not carry the slug.
 _RECORDED = {
     "semantic project",
-    "time spine",
     "mount",
     "catalog",
     "shared environment",
     "dashboard",
 }
-# What the semantic project's generator and the factory write under its root; anything else is a member's.
-_GENERATED = {"dbt_project.yml", "models/time_spine.yml", "models/generated.yml"}
+# The kinds `outputs` may record with their id, which tells the system's own from one
+# created under its name since, and the `hops` command whose `info` shows that id.
+_BY_ID = {
+    "app": "app",
+    "job": "job",
+    "feature group": "fg",
+    "feature view": "fv",
+    "deployment": "deployment",
+}
+# What an ontology system's compile writes under its semantic project's root; anything else is a member's.
+_GENERATED = {"models/generated.yml"}
 _DRAFTED = "models/drafted/"
+# Compile writes the certified questions here as saved queries, beside any a member wrote; the first line of its own names the system.
+_SAVED = "models/saved/"
+# The system's name in that first line, as the ontology app writes it (semantic_bridge._mark).
+_SAVED_MARK = "meta={{'ontology': {{'system': {!r}}}}}"
 # The environment ontology systems share when the image does not ship the pinned app.
 _SHARED_ENV = "ontology-"
 
@@ -170,7 +197,6 @@ SHARED_KINDS = frozenset(
         "feature view",
         "data source",
         "mount",
-        "time spine",
         "catalog",
         "shared environment",
         "semantic project",
@@ -311,7 +337,7 @@ def _recorded_outputs(doc: dict):
                 name, version = _name_and_version(name, kind, where) or (name, None)
         else:
             version = _version(entry.get("version"))
-        yield kind, name, version, _version(entry.get("id"))
+        yield kind, name, version, _whole(entry.get("id"))
 
 
 def _group_outputs(doc: dict) -> tuple[dict[str, set[int]], set[str]]:
@@ -378,6 +404,8 @@ def _overlap(first: str, second: str) -> bool:
 def inventory(doc: dict, slug: str) -> list[Asset]:
     """The assets `doc` (a parsed system.yaml) says the system `slug` created, in deletion order.
 
+    A Dashboard factory system's (`_dashboard`) are only what its build recorded under `outputs`.
+
     Args:
         doc: The parsed system.yaml.
         slug: The system.
@@ -391,9 +419,24 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
     found: list[Asset] = []
 
     def add(asset: Asset) -> None:
-        if asset.name and asset not in found:
-            found.append(asset)
+        if not asset.name or asset in found:
+            return
+        # A record with an id and one without name the same asset; keeping the one
+        # without would delete whatever now has the name.
+        alike = replace(asset, id=None)
+        if asset.id is None and any(replace(a, id=None) == alike for a in found):
+            return
+        if asset.id is not None and alike in found:
+            found[found.index(alike)] = asset
+            return
+        found.append(asset)
 
+    groups: list[Asset] = []
+    if _dashboard(doc):
+        # A dashboard's build records everything it makes under `outputs`; an app, job or
+        # group named anywhere else, or found by the slug, may be one it never created.
+        _add_outputs(doc, slug, groups, add)
+        return _in_deletion_order(found, groups)
     training = doc.get("training") or {}
     # One view, or a list of them for a system with several models (a recommender).
     views = [("training.feature_view", training.get("feature_view"))] + [
@@ -415,7 +458,6 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         earlier.update((m.group(1), int(m.group(2))) for m in _MENTION.finditer(text))
     # The groups the manifest names a version of anywhere, in a record or in prose.
     versioned = {m.group(1) for text in _strings(doc) for m in _MENTION.finditer(text)}
-    groups: list[Asset] = []
     for path, node in _walk(doc):
         parent = path[-1] if path else None
         if (
@@ -505,24 +547,7 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
                 groups.append(Asset("feature group", group, owned_by=owner))
 
     if "layer" not in doc:
-        for kind, name, version, ident in _recorded_outputs(doc):
-            if kind == "feature group":
-                if not any(
-                    g.name == name and g.version in (None, version) for g in groups
-                ):
-                    groups.append(Asset("feature group", name, version))
-            elif kind == "dashboard":
-                # Deleted by its id alone, and only while it still has the recorded title.
-                if ident is not None:
-                    add(Asset("dashboard", name, id=ident))
-            elif kind == "environment":
-                # Only environments cloned for this system; a shared base keeps its own name.
-                if name.startswith(f"{slug}-"):
-                    add(Asset("environment", name))
-            elif kind in ("model", "feature view"):
-                add(Asset(kind, name, version))
-            else:
-                add(Asset(kind, name))
+        _add_outputs(doc, slug, groups, add)
     # An older ML manifest records each earlier feature view and model in `training.history`.
     # No other text adds a version: a description or an input names versions it did not make.
     history = training.get("history")
@@ -568,7 +593,44 @@ def inventory(doc: dict, slug: str) -> list[Asset]:
         ):
             if pattern not in written:
                 groups.insert(0, Asset("feature group", pattern, owned_by=slug))
+    return _in_deletion_order(found, groups)
 
+
+def _add_outputs(
+    doc: dict, slug: str, groups: list[Asset], add: Callable[[Asset], None]
+) -> None:
+    """Add what the build recorded under `outputs`: each feature group to `groups` unless one there already covers it, everything else through `add`.
+
+    A kind of `_BY_ID` keeps the id its record carries; a feature group version already in `groups` takes it.
+
+    Raises:
+        click.ClickException: As `_recorded_outputs` does.
+    """
+    for kind, name, version, ident in _recorded_outputs(doc):
+        if kind == "feature group":
+            written = Asset("feature group", name, version)
+            if ident is not None and version is not None and written in groups:
+                groups[groups.index(written)] = replace(written, id=ident)
+            elif not any(
+                g.name == name and g.version in (None, version) for g in groups
+            ):
+                groups.append(replace(written, id=ident))
+        elif kind == "dashboard":
+            # Deleted by its id alone, and only while it still has the recorded title.
+            if ident is not None:
+                add(Asset("dashboard", name, id=ident))
+        elif kind == "environment":
+            # Only environments cloned for this system; a shared base keeps its own name.
+            if name.startswith(f"{slug}-"):
+                add(Asset("environment", name))
+        elif kind in ("model", "feature view"):
+            add(Asset(kind, name, version, id=ident if kind in _BY_ID else None))
+        else:
+            add(Asset(kind, name, id=ident if kind in _BY_ID else None))
+
+
+def _in_deletion_order(found: list[Asset], groups: list[Asset]) -> list[Asset]:
+    """`found` in the order of ORDER, with `groups` in their own order at the feature groups' place."""
     rank = {kind: i for i, kind in enumerate(ORDER)}
     rest = sorted(found, key=lambda a: rank[a.kind])
     at = rank["feature group"]
@@ -596,6 +658,15 @@ def keeps_roots(doc: dict) -> bool:
         _ontology(doc)
         or "semantic_project" in doc
         or "semantic_project" in requirements
+    )
+
+
+def _dashboard(doc: dict) -> bool:
+    """Whether `doc` is a Dashboard factory system's: its build records `system_type: dashboard`, which a clone of the factory keeps."""
+    requirements = doc.get("requirements") or {}
+    return (
+        requirements.get("system_type") == "dashboard"
+        or (doc.get("factory") or {}).get("name") == "analytics-dashboard"
     )
 
 
@@ -628,15 +699,6 @@ def _ontology_records(doc: dict, slug: str) -> list[Asset]:
             )
     else:
         found.append(Asset("semantic project", f"{_stem(slug)}*", owned_by=slug))
-    spine = doc.get("time_spine") or {}
-    if spine.get("created") and spine.get("feature_group"):
-        found.append(
-            Asset(
-                "time spine",
-                str(spine["feature_group"]),
-                _version(spine.get("version")),
-            )
-        )
     recorded = doc.get("sources") or {}
     for mount in recorded.get("mounts") or []:
         if mount.get("created") and mount.get("feature_group"):
@@ -712,6 +774,9 @@ def _references(doc: dict) -> set[Asset]:
             found.add(Asset("feature view", node["feature_view"]))
         if isinstance(node.get("catalog"), str):
             found.add(Asset("catalog", node["catalog"]))
+        # A semantic project the system reads, as a dashboard records it under data.reads.
+        if isinstance(node.get("semantic_project"), str):
+            found.add(Asset("semantic project", node["semantic_project"]))
         # A data source the system reads, whether it created it or reused it.
         named_source = path[-1:] == ("connector",) or path == ("ingestion", "sources")
         if named_source and isinstance(node.get("name"), str):
@@ -725,12 +790,9 @@ def _references(doc: dict) -> set[Asset]:
             node.get("connector"), str
         ):
             found.add(Asset("data source", node["connector"]))
-    # An ontology system lists the groups it mounted and its time spine under those kinds, and every other system reads them as feature groups.
+    # An ontology system lists the groups it mounted under that kind, and every other system reads them as feature groups.
     for name, version in groups:
-        found.update(
-            Asset(kind, name, version)
-            for kind in ("feature group", "mount", "time spine")
-        )
+        found.update(Asset(kind, name, version) for kind in ("feature group", "mount"))
     env = (doc.get("env") or {}).get("name")
     if isinstance(env, str):
         found.add(Asset("shared environment", env))
@@ -804,6 +866,7 @@ def plan(
     names alone do not prove it created an asset.
     `others` maps every other registered system's slug to its system.yaml: what any of them names is never deleted, and an asset whose name does not carry `slug` is deleted only where its description names `slug`.
     While the system.yaml of another system cannot be read, nothing it could use is deleted, such as a feature group, feature view, data source or semantic project.
+    A Dashboard factory system's app, job, feature group, feature view or deployment that `outputs` records without its id is kept: nothing tells it from another of the same name.
 
     Args:
         doc: The parsed system.yaml.
@@ -820,10 +883,20 @@ def plan(
     assets: list[Asset] = []
     kept: list[str] = []
     found = inventory(doc, slug)
+    dashboard = _dashboard(doc)
     for asset in found:
         owner = _claim_owner(claimed, asset.kind, asset.name, asset.version)
         if owner:
             kept.append(f"kept {asset}: {owner} names it too")
+        elif dashboard and asset.kind in _BY_ID and asset.id is None:
+            command = f"hops {_BY_ID[asset.kind]} info {asset.name}" + (
+                f" --version {asset.version}" if asset.version is not None else ""
+            )
+            kept.append(
+                f"kept {asset}: outputs records no id for it, so it cannot be told from "
+                f"another {asset.kind} of that name; if it is this system's, record the ID "
+                f"`{command}` shows as `id` beside its name before deleting, or delete it yourself"
+            )
         elif asset.kind == "directory" and any(
             _overlap(asset.name, path) for path in inputs
         ):
@@ -856,6 +929,28 @@ def plan(
     return assets, kept
 
 
+def project_role(project: Any) -> str | None:
+    """The caller's role in `project`, such as `Data owner`, or None when Hopsworks lists none.
+
+    Args:
+        project: The project.
+
+    Returns:
+        The role.
+    """
+    from hopsworks_common.core import project_api
+
+    teams = project_api.ProjectApi()._get_project_teams() or []
+    return next(
+        (
+            t.get("teamRole")
+            for t in teams
+            if (t.get("project") or {}).get("id") == getattr(project, "id", None)
+        ),
+        None,
+    )
+
+
 def require_data_owner(project: Any) -> None:
     """Refuse before anything is deleted when the caller is not a Data owner of `project`.
 
@@ -869,17 +964,8 @@ def require_data_owner(project: Any) -> None:
         click.ClickException: when the caller's role in the project is not Data owner.
     """
     import click
-    from hopsworks_common.core import project_api
 
-    teams = project_api.ProjectApi()._get_project_teams() or []
-    role = next(
-        (
-            t.get("teamRole")
-            for t in teams
-            if (t.get("project") or {}).get("id") == getattr(project, "id", None)
-        ),
-        None,
-    )
+    role = project_role(project)
     if role != "Data owner":
         raise click.ClickException(
             f"only a Data owner of {getattr(project, 'name', 'the project')} can delete a "
@@ -1051,6 +1137,32 @@ def _dashboard_datasets(title: str) -> str:
     return f"{slug}_{hashlib.sha256(title.encode()).hexdigest()[:8]}__"
 
 
+def _current_id(kind: str, item: Any) -> int | None:
+    """The id of `item`, the `kind` found by its name, as `hops <kind> info` shows it: an app's is its job's."""
+    if kind == "app":
+        from hopsworks.cli.commands.app import _app_job_id
+
+        return _app_job_id(item)
+    return getattr(item, "id", None)
+
+
+def _recorded(asset: Asset, found: list) -> tuple[list, str | None]:
+    """The items of `found`, what now has `asset`'s name, that have the id `asset` records, and why the asset is kept when none has.
+
+    An asset without a recorded id takes every item.
+    """
+    if asset.id is None or not found:
+        return found, None
+    recorded = [item for item in found if _current_id(asset.kind, item) == asset.id]
+    if recorded:
+        return recorded, None
+    now = ", ".join(str(_current_id(asset.kind, item)) for item in found)
+    return [], (
+        f"kept {asset}: the {asset.kind} of that name is now id {now}, "
+        f"not the recorded {asset.id}"
+    )
+
+
 def _superset_datasets(api: Any) -> list[dict]:
     """Every dataset in Superset, whose list answers a page at a time."""
     found: list[dict] = []
@@ -1118,8 +1230,10 @@ class Deleter:
         return list(names), list(unproven)
 
     def _each(self, asset: Asset, items: list) -> str:
-        """Delete the items, only those whose description names `asset.owned_by` when it is set."""
-        found = [i for i in items if i is not None]
+        """Delete the items, only the one with the id `asset` records when it records one, and only those whose description names `asset.owned_by` when it is set."""
+        found, replaced = _recorded(asset, [i for i in items if i is not None])
+        if replaced:
+            return replaced
         mine = found
         if asset.owned_by:
             owner = _names(asset.owned_by)
@@ -1155,6 +1269,9 @@ class Deleter:
         job = self._job_named(asset.name)
         if job is None:
             return "gone"
+        _, replaced = _recorded(asset, [job])
+        if replaced:
+            return replaced
         monitoring = _MONITORING_JOB.match(asset.name)
         config = (
             self._monitoring_config(asset.name, *monitoring.groups())
@@ -1163,8 +1280,8 @@ class Deleter:
         )
         if config is not None:
             # The backend refuses to delete a feature monitoring job; deleting its
-            # configuration deletes the job too.
-            return self._each(asset, [config])
+            # configuration deletes the job too. The id checked above is the job's.
+            return self._each(replace(asset, id=None), [config])
         logging = _LOGGING_JOB.match(asset.name)
         if logging and asset.owned_by:
             return self._logging_job(asset, job, *logging.groups())
@@ -1412,24 +1529,15 @@ class Deleter:
             layer._delete_by_id(found.id)
         return "deleted" if mine else "gone"
 
-    def _time_spine(self, asset: Asset) -> str:
-        """Delete the time spine unless a semantic project is left in the project, since any of them may read it."""
-        left = [
-            p.name for p in self.project.get_semantic_layer_api().get_projects() or []
-        ]
-        if left:
-            return f"kept {asset}: the semantic projects {', '.join(sorted(left))} may read it"
-        return self._mount(asset)
-
     def _mount(self, asset: Asset) -> str:
-        """Delete the feature group of the name and version; a mount only while it is the group system.yaml records by id, since a member may have replaced it under the same name and version."""
+        """Delete the mounted feature group while it is the one system.yaml records by id, since a member may have replaced it under the same name and version."""
         try:
             group = self.fs.get_feature_group(asset.name, asset.version)
         except Exception as exc:
             if _missing(exc):
                 return "gone"
             raise
-        if asset.kind == "mount" and group is not None:
+        if group is not None:
             if asset.id is None:
                 return (
                     f"kept {asset}: system.yaml does not record its feature group id, "
@@ -1728,14 +1836,16 @@ def _delete_around(
     )
 
 
-def authored_definitions(project: Any, asset: Asset) -> list[str]:
+def authored_definitions(project: Any, asset: Asset, system: str) -> list[str]:
     """The files under the recorded semantic project's root that neither the factory nor compile nor a confirmed draft wrote, which members wrote themselves.
 
     Deleting the system deletes them with the root, so the delete lists them before it asks.
+    A saved query counts as compile's only when its first line names `system`; a file deleted between the listing and its read is left out.
 
     Args:
         project: The project.
         asset: A semantic project recorded by id.
+        system: The slug of the ontology system being deleted.
 
     Returns:
         Their paths under the root; empty for a pattern, a project that is gone, or one that is no longer the recorded one.
@@ -1751,11 +1861,25 @@ def authored_definitions(project: Any, asset: Asset) -> list[str]:
     files = rest._send_request(
         "GET", ["project", rest._project_id, "semantic", "projects", found.id, "files"]
     )
-    return sorted(
-        path
-        for path in (str(f.get("path")) for f in (files or {}).get("files") or [])
-        if path not in _GENERATED and not path.startswith(_DRAFTED)
-    )
+
+    mark = _SAVED_MARK.format(system)
+
+    def generated(path: str) -> bool | None:
+        """Whether compile wrote `path`; None when the file is gone."""
+        if path in _GENERATED or path.startswith(_DRAFTED):
+            return True
+        if not path.startswith(_SAVED):
+            return False
+        try:
+            content = found.read_file(path).content
+        except SemanticLayerException as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return mark in (content or "").split("\n", 1)[0]
+
+    paths = (str(f.get("path")) for f in (files or {}).get("files") or [])
+    return sorted(path for path in paths if generated(path) is False)
 
 
 # region GitHub repository

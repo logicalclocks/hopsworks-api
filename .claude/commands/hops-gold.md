@@ -104,7 +104,7 @@ Run one window of each job (`hops job run <job> --start-time <t0> --end-time <t1
 Rerun the `example_queries` and `reconcile` checks after the refresh, record every result under `verification`, and run `hops factory system status <slug>`, fixing what it flags.
 A mart with a failing check is not `built`: fix it, or ask the user, and do not start its dashboards.
 **Semantic layer.**
-For a mart with `semantic_models:`, register and test its semantic project as described in the Semantic layer section of `references/gold-marts.md`.
+For a mart with `marts/<mart>/semantic/`, register and test its semantic project as the Semantic layer section of `references/gold-marts.md` says.
 Record its `id` from `hops --json semantic show <layer>_<mart>` in the mart's `semantic_project.id`, and `created: true` there when a build of this layer created it with `hops semantic create`.
 
 ### dashboards

@@ -28,10 +28,10 @@ Every node has an `id`; a property whose value is null is absent.
 | `Database` | The feature store the system reads | `name`, `description`, `owner_id` |
 | `Schema` | A data source the tables are mounted from, or `feature_groups` | `name`, `description`, `owner_id`, `source` (JSON: the `ontology.yaml` entry that selected it) |
 | `Table` | A feature group | `name`, `description`, `description_certified`, `owner_id`, `table_type` |
-| `Column` | A feature | `name`, `description`, `description_certified`, `data_type`, `ordinal_position`, `dimension` (the served build's group-by over it, such as `order__status`) |
+| `Column` | A feature | `name`, `description`, `description_certified`, `data_type`, `ordinal_position`, `dimension` (the served build's field over it, `<dataset>.<field>` such as `sales_orders.status`) |
 | `Term` | A business term | `name`, `description`, `synonyms` (list), `name_certified`, `description_certified`, `owner_id`, `created`, `modified`, `created_by`, `modified_by` |
 | `ColumnAttribute` | A term's property, held by a column | `name`, `description`, `datatype`, `source_column`, `term_name`, `table_id`, `certified`, and the four audit properties |
-| `Metric` | A metric of the semantic project's served build | `name`, `label`, `description`, `type` (`simple`, `ratio`, `derived`, `cumulative`, `conversion`), `origin` (`generated`, `drafted` or `authored`) |
+| `Metric` | A metric of the semantic project's served build | `name` (`<table>.<field>`, such as `sales_orders.order_count`), `label`, `description`, `type` (`derived` for a metric whose expression reads other metrics, `aggregate` otherwise), `origin` (`generated`, `drafted` or `authored`) |
 | `CustomAnalysis` | A suggested question, carried as a saved query of the semantic project | `name`, `description`, `origin`, `state`, `structured_query` |
 | `Tag` | A label such as `PII` | `name`, and the four audit properties |
 | `Acronym` | A glossary acronym | `name`, `description`, `created_at`, `updated_at` |
@@ -69,11 +69,11 @@ MATCH (t:Table)-[:REPRESENTS]->(term:Term)
 WHERE toLower(term.name) = 'customer' OR 'customer' IN [s IN term.synonyms | toLower(s)]
 RETURN t.name AS table, term.description AS meaning;
 
-// The metrics of the semantic project that read a term's tables, and the group-bys over their columns
+// The metrics of the semantic project that read a term's tables, and the fields over their columns
 MATCH (:Term {name: 'Order'})<-[:REPRESENTS]-(t:Table)
 OPTIONAL MATCH (m:Metric)-[:READS]->(t)
 OPTIONAL MATCH (t)-[:CONTAINS]->(c:Column) WHERE c.dimension IS NOT NULL
-RETURN t.name AS table, collect(DISTINCT m.name) AS metrics, collect(DISTINCT c.dimension) AS group_bys;
+RETURN t.name AS table, collect(DISTINCT m.name) AS metrics, collect(DISTINCT c.dimension) AS fields;
 
 // How two tables join through declared foreign keys
 MATCH (:Table {name: 'sales_orders'})-[:CONTAINS]->(c:Column)-[:FOREIGN_KEY]-(k:Column)<-[:CONTAINS]-(t:Table {name: 'sales_customers'})

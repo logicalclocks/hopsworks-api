@@ -19,7 +19,7 @@
       <div class="sub" id="subtitle">Sales questions, answered from the semantic layer</div>
     </div>
     <button type="button" class="ghost" id="build">Build a query</button>
-    <button type="button" class="ghost" id="catalog-toggle" aria-expanded="false" aria-controls="catalog">Metrics and dimensions</button>
+    <button type="button" class="ghost" id="catalog-toggle" aria-expanded="false" aria-controls="catalog">Metrics and fields</button>
   </header>
   <div class="layout">
     <main>
@@ -37,11 +37,8 @@
       </form>
     </main>
     <aside id="catalog" class="catalog card" hidden>
-      <input id="catalog-filter" type="search" placeholder="Filter metrics and dimensions" aria-label="Filter metrics and dimensions">
-      <h2>Metrics</h2>
-      <ul id="metric-list" class="defs"></ul>
-      <h2>Dimensions</h2>
-      <ul id="dimension-list" class="defs"></ul>
+      <input id="catalog-filter" type="search" placeholder="Filter metrics and fields" aria-label="Filter metrics and fields">
+      <div id="catalog-tables"></div>
     </aside>
   </div>
 </body>
