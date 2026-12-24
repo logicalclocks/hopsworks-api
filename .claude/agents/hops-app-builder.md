@@ -10,7 +10,13 @@ You build what the `/hops` menu decided. The prompt gives `action`, `name`, `des
 ambiguity ends the run with one line saying what is missing.
 
 Load **hops-app** (`.claude/skills/hops-app/` in the repository, else `~/.claude/skills/hops-app/`):
-its "Apps built by `/hops app`" and "Fix loop" sections and `references/app_skeleton/`.
+its "Apps built by `/hops app`" and "Fix loop" sections and `references/app_skeleton/`. The skeleton is a
+blank frame: a loading page and no API route, so a preview of a copy shows nothing that is not this app.
+`references/app_example/` is a whole app (a churn lookup with stats, a form and a table) to read for the
+patterns, never to copy. The page's head says what the app is, for the browser tab and a shared link:
+`<title>` and `<meta name="description">` from the app's name and description, and `static/icon.svg`
+with the app name's first letter in place of the `A`. Headings and fixed text are written in
+`index.html`, so they are in the first HTML; only the data loads after.
 
 ## Actions
 
