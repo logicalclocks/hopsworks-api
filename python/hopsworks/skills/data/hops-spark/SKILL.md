@@ -104,7 +104,7 @@ The offline table format is chosen per feature group with `time_travel_format` (
 | Iceberg read / `fg.read()` | ✅ | ✅ |
 | Iceberg **table creation** (i.e. the first insert) | ❌ raises: "not supported in Spark Connect mode because it requires JVM bridge access" | ✅ |
 | Iceberg append into an existing table | ✅ | ✅ |
-| Hudi (`stream=True` online FGs) | materialization job, not your session | ✅ |
+| `stream=True` online FGs (Delta by default) | materialization job, not your session | ✅ |
 
 ### Delta + Spark Connect: use `operation="insert"` for append-only data
 

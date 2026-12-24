@@ -164,7 +164,7 @@ fg = fs.create_feature_group(
 
 The offline table is a lakehouse table whose format is chosen at creation with
 `time_travel_format`: `"DELTA"` (default), `"ICEBERG"` (needs `pyiceberg`),
-`"HUDI"` (what online/`stream=True` FGs use), or `None`. The layout knobs are
+`"HUDI"`, or `None`; `stream=True` online FGs take the default too. The layout knobs are
 **format-specific and not interchangeable**; the backend rejects the wrong
 combination:
 
