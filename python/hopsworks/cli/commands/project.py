@@ -116,7 +116,67 @@ def project_info(ctx: click.Context) -> None:
         ["Feature store ID", str(_feature_store_id(project) or "?")],
         ["Mode", cfg.mode()],
     ]
+    rows.extend(_storage_quota_rows())
     output.print_table(["FIELD", "VALUE"], rows)
+
+
+def _amount(value: float) -> str:
+    return f"{round(value, 2):g}"
+
+
+def _usage(used: float | None, limit: float | None, unit: str, unlimited: bool) -> str:
+    """One storage row's text from what Hopsworks returned; a missing value reads unavailable."""
+    if limit is None:
+        return "unavailable"
+    use = f"{_amount(used)} {unit} used" if used is not None else "use unavailable"
+    if unlimited:
+        return f"{use}, no quota"
+    if used is None:
+        return f"use unavailable, quota {_amount(limit)} {unit}"
+    return f"{_amount(used)} of {_amount(limit)} {unit} used"
+
+
+def _storage_quota_rows() -> list[list[str]]:
+    """Rows for the project's storage: used and quota of each HopsFS directory and of the online store.
+
+    A value Hopsworks did not return is shown as unavailable, never as a value.
+    """
+    from hopsworks_common.core import rest  # noqa: PLC0415
+
+    try:
+        quotas = rest._send_request("GET", rest._project_path("quotas"))
+    except Exception:  # noqa: BLE001 - the rest of the info still prints
+        return [["Storage quota", "unavailable"]]
+    rows = []
+    for label, prefix in (
+        ("Project files", "hdfs"),
+        ("Feature store files", "featurestore"),
+    ):
+        quota = quotas.get(f"{prefix}Quota")
+        # Hopsworks sends -1 and no usage for a directory with no quota.
+        rows.append(
+            [
+                label,
+                _usage(
+                    quotas.get(f"{prefix}Usage"),
+                    quota,
+                    "GiB",
+                    quota is not None and quota < 0,
+                ),
+            ]
+        )
+    ron_db = quotas.get("ronDb")
+    if ron_db:
+        # quotaSet false means the online database has no quota; with one set, a size of 0 means
+        # no quota on that resource.
+        unset = ron_db.get("quotaSet") is False
+        for label, used_key, size_key, unit in (
+            ("Online store memory", "inMemoryUsageMB", "inMemorySizeMB", "MiB"),
+            ("Online store disk", "diskSpaceUsageGB", "diskSpaceSizeGB", "GiB"),
+        ):
+            size = 0 if unset else ron_db.get(size_key)
+            rows.append([label, _usage(ron_db.get(used_key), size, unit, size == 0)])
+    return rows
 
 
 @project_group.command("costs")

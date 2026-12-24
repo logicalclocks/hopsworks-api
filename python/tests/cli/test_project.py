@@ -199,3 +199,127 @@ def test_in_pod_project_override_checks_the_connected_project(tmp_home, monkeypa
     assert "requested" in result.output
     assert "mounted" in result.output
     connected.get_job_api.assert_not_called()
+
+
+# GET /project/{id}/quotas as a cluster answered it (minihops, 2026-11-30), with a 10 GiB project
+# directory beside 500 GiB of online disk.
+STORAGE = {
+    "hdfsUsage": 3.25,
+    "hdfsQuota": 10.0,
+    "featurestoreUsage": 0.0,
+    "featurestoreQuota": 10.0,
+    "ronDb": {
+        "inMemorySizeMB": 1024,
+        "diskSpaceSizeGB": 500,
+        "quotaSet": True,
+        "inMemoryUsageMB": 1.0435791,
+        "diskSpaceUsageGB": 499.5,
+    },
+}
+
+
+def _run_info(storage):
+    from hopsworks_common.core import rest
+
+    def send(method, path):
+        assert (method, path) == ("GET", ["quotas"])
+        if isinstance(storage, Exception):
+            raise storage
+        return storage
+
+    fake_client = mock.Mock()
+    fake_client._project_id = 119
+    fake_client._send_request.return_value = {"featurestoreId": 67}
+    with (
+        mock.patch.object(auth, "login", return_value=mock.MagicMock(name="Project")),
+        mock.patch("hopsworks_common.client._get_instance", return_value=fake_client),
+        mock.patch.object(rest, "_send_request", side_effect=send),
+        mock.patch.object(rest, "_project_path", side_effect=lambda *p: list(p)),
+    ):
+        return CliRunner().invoke(cli, ["project", "info"])
+
+
+def _info_rows(output):
+    import re
+
+    cells = (
+        re.split(r"\s{2,}", line.strip(), maxsplit=1) for line in output.splitlines()
+    )
+    return {c[0]: c[1] for c in cells if len(c) == 2}
+
+
+def test_project_info_shows_the_storage_quotas_and_their_use(authed_config):
+    result = _run_info(STORAGE)
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Project files"] == "3.25 of 10 GiB used"
+    assert rows["Feature store files"] == "0 of 10 GiB used"
+    assert rows["Online store memory"] == "1.04 of 1024 MiB used"
+    assert rows["Online store disk"] == "499.5 of 500 GiB used"
+
+
+def test_project_info_says_no_quota_for_an_unlimited_directory(authed_config):
+    result = _run_info({"hdfsUsage": 2.0, "hdfsQuota": -1.0, "featurestoreQuota": -1.0})
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Project files"] == "2 GiB used, no quota"
+    # Hopsworks sends no usage for a directory with no quota: it is not read as 0.
+    assert rows["Feature store files"] == "use unavailable, no quota"
+    assert "Online store disk" not in rows
+
+
+def test_project_info_says_no_quota_for_an_online_size_of_zero(authed_config):
+    memory_only = dict(
+        STORAGE, ronDb=dict(STORAGE["ronDb"], diskSpaceSizeGB=0, diskSpaceUsageGB=0.0)
+    )
+    result = _run_info(memory_only)
+    assert result.exit_code == 0, result.output
+    assert _info_rows(result.output)["Online store disk"] == "0 GiB used, no quota"
+
+
+def test_project_info_says_unavailable_for_a_storage_value_hopsworks_left_out(
+    authed_config,
+):
+    result = _run_info({"featurestoreUsage": 0.0, "featurestoreQuota": 10.0})
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Project files"] == "unavailable"
+    assert rows["Feature store files"] == "0 of 10 GiB used"
+
+
+def test_project_info_says_storage_unavailable_when_the_quotas_cannot_be_read(
+    authed_config,
+):
+    result = _run_info(RuntimeError("503"))
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Storage quota"] == "unavailable"
+    assert "Project files" not in rows
+    assert rows["Project ID"]
+
+
+def test_project_info_says_unavailable_for_an_online_value_hopsworks_left_out(
+    authed_config,
+):
+    partial = dict(
+        STORAGE,
+        ronDb={"inMemorySizeMB": 1024, "diskSpaceUsageGB": 2.5, "quotaSet": True},
+    )
+    result = _run_info(partial)
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Online store memory"] == "use unavailable, quota 1024 MiB"
+    assert rows["Online store disk"] == "unavailable"
+
+
+def test_project_info_says_no_quota_for_an_online_store_without_one(authed_config):
+    # GET /project/{id}/quotas on minihops 2026-12-21: usage only, quotaSet false.
+    unset = dict(
+        STORAGE,
+        ronDb={"quotaSet": False, "inMemoryUsageMB": 1.81, "diskSpaceUsageGB": 0.01},
+    )
+    result = _run_info(unset)
+    assert result.exit_code == 0, result.output
+    rows = _info_rows(result.output)
+    assert rows["Online store memory"] == "1.81 MiB used, no quota"
+    assert rows["Online store disk"] == "0.01 GiB used, no quota"
