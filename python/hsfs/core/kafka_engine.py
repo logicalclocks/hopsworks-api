@@ -287,7 +287,9 @@ def _init_kafka_producer(
     topic_name: str | None = None,
 ) -> Producer | hopsworks_native.KafkaProducer:
     """The producer of a write to `topic_name`: hopsworks-native's where it can produce, else confluent-kafka's."""
-    config = _get_kafka_config(feature_store_id, offline_write_options)
+    config = _producer_queue_bounds(
+        _get_kafka_config(feature_store_id, offline_write_options)
+    )
     if topic_name is not None:
         producer = _native_producer(config, topic_name)
         if producer is not None:
@@ -430,6 +432,44 @@ def _kafka_get_offsets_for_times(
         consumer.close()
 
 
+# librdkafka's message.max.bytes default, used to size the queue when the config does not set it.
+_LIBRDKAFKA_MESSAGE_MAX_BYTES = 1000000
+# The producer's message.timeout.ms unless the caller sets it.
+_MESSAGE_TIMEOUT_MS = 600000
+# librdkafka reads both names as one setting, the one set last winning.
+_MESSAGE_TIMEOUT_KEYS = ("message.timeout.ms", "delivery.timeout.ms")
+
+
+def _producer_queue_bounds(config: dict[str, Any]) -> dict[str, Any]:
+    """Bound the producer's queue so that it drains well inside the message timeout under a throttle.
+
+    `message.timeout.ms` runs from `produce()`, so a row that waits in the queue longer than it is lost.
+    A queue of at most 10,000 messages and 4 MiB (or one largest accepted row plus 64 KiB) holds at most
+    about 6.2 MB on the wire, which drains in half of the 600 s timeout at 20.6 KB/s (HABLE-445).
+    Values the caller set in `kafka_producer_config` stay as they are, the timeout under either of its
+    names. A caller that sets `transactional.id` also sets a timeout within `transaction.timeout.ms`:
+    hsfs produces without transactions.
+    """
+    message_max_bytes = int(
+        config.get("message.max.bytes", _LIBRDKAFKA_MESSAGE_MAX_BYTES)
+    )
+    if not any(key in config for key in _MESSAGE_TIMEOUT_KEYS):
+        config["message.timeout.ms"] = _MESSAGE_TIMEOUT_MS
+    config.setdefault(
+        "queue.buffering.max.kbytes",
+        max(4096, -(-(message_max_bytes + 65536) // 1024)),
+    )
+    config.setdefault("queue.buffering.max.messages", 10000)
+    return config
+
+
+def _queue_stall_s(producer_config: dict[str, Any] | None) -> float | None:
+    """How long a full queue may take no row: the producer's message timeout, `None` for none (0)."""
+    keys = [key for key in (producer_config or {}) if key in _MESSAGE_TIMEOUT_KEYS]
+    timeout_ms = int(producer_config[keys[-1]]) if keys else _MESSAGE_TIMEOUT_MS
+    return timeout_ms / 1000 if timeout_ms > 0 else None
+
+
 def _kafka_produce(
     producer: Producer | hopsworks_native.KafkaProducer,
     key: str,
@@ -438,12 +478,18 @@ def _kafka_produce(
     headers: dict[str, bytes],
     acked: callable,
     debug_kafka: bool = False,
+    producer_config: dict[str, Any] | None = None,
 ) -> None:
+    """Produce one row, waiting while the queue is full.
+
+    `producer_config` is the caller's `kafka_producer_config`: its message timeout bounds that wait.
+    """
     if _is_native_producer(producer):
         # It produces to the topic it was created for, `topic_name`, and counts deliveries itself.
         with _native_delivery_errors(), native._bug_report("produce"):
             producer.produce(key, encoded_row, headers)
         return
+    waiting_since = None
     while True:
         # if BufferError is thrown, we can be sure, message hasn't been send so we retry
         try:
@@ -462,8 +508,29 @@ def _kafka_produce(
         except BufferError as e:
             if debug_kafka:
                 print(f"Caught: {e}")
+            # A full queue drains as rows are delivered. One that is empty, or that has not taken this
+            # row within the message timeout, never will: the queue is bounded to drain in half of it.
+            if len(producer) == 0:
+                raise _queue_refused(encoded_row, "the queue is empty") from e
+            if waiting_since is None:
+                waiting_since = time.monotonic()
+                stall_s = _queue_stall_s(producer_config)
+            elif stall_s is not None and time.monotonic() - waiting_since > stall_s:
+                raise _queue_refused(
+                    encoded_row, f"the queue did not drain for {stall_s:g} s"
+                ) from e
             # backoff for 1 second
             producer.poll(1)
+
+
+def _queue_refused(encoded_row: bytes | None, reason: str) -> FeatureStoreException:
+    size = len(encoded_row) if encoded_row is not None else 0
+    return FeatureStoreException(
+        f"The producer queue did not take a row of {size} bytes: {reason}."
+        " The insert is incomplete - this row was not written to the online feature store."
+        " The queue is bounded by 'queue.buffering.max.kbytes' and 'queue.buffering.max.messages'"
+        " (via the 'kafka_producer_config' write option)."
+    )
 
 
 def _encode_complex_features(
@@ -936,6 +1003,22 @@ def _get_kafka_config(
 
     if engine == "spark":
         config = storage_connector.spark_options()
+        # A 4 MiB buffer drains well inside a 600 s delivery timeout under a throttle, so a throttled
+        # task waits instead of failing its batch (HABLE-445). Write options still override both.
+        set_ = {**config, **write_options}
+        # The Java producer refuses a record larger than buffer.memory, so the buffer holds the
+        # largest request and the largest batch the options allow.
+        config["kafka.buffer.memory"] = str(
+            max(
+                4194304,
+                int(set_.get("kafka.max.request.size", 1048576)) + 65536,
+                int(set_.get("kafka.batch.size", 16384)),
+            )
+        )
+        # delivery.timeout.ms must be at least linger.ms plus request.timeout.ms: a caller who sets
+        # either keeps the Java producer's own default, which it raises to their sum when it is less.
+        if not any(k in set_ for k in ("kafka.request.timeout.ms", "kafka.linger.ms")):
+            config["kafka.delivery.timeout.ms"] = "600000"
         config.update(write_options)
     elif engine == "confluent":
         config = storage_connector.confluent_options()

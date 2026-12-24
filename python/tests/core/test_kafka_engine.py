@@ -65,7 +65,9 @@ class TestKafkaEngine:
         mocker.patch("hopsworks_common.client._get_instance")
         mock_print = mocker.patch("builtins.print")
 
-        producer = mocker.Mock()
+        producer = mocker.MagicMock()
+        producer.__len__.return_value = 1
+        producer.poll.return_value = 1
         producer.produce.side_effect = [BufferError("test_error"), None]
         # Act
         kafka_engine._kafka_produce(
@@ -83,6 +85,347 @@ class TestKafkaEngine:
         assert producer.poll.call_count == 2
         assert mock_print.call_count == 1
         assert mock_print.call_args[0][0] == "Caught: test_error"
+
+    def test_kafka_produce_buffer_error_empty_queue(self, mocker):
+        # Arrange: the queue refuses the row while nothing is queued, so it never takes it
+        producer = mocker.MagicMock()
+        producer.__len__.return_value = 0
+        producer.produce.side_effect = BufferError("Local: Queue full")
+
+        # Act, Assert
+        with pytest.raises(
+            FeatureStoreException, match="a row of 3 bytes: the queue is empty"
+        ):
+            kafka_engine._kafka_produce(
+                producer=producer,
+                topic_name="test_topic",
+                headers={},
+                key=None,
+                encoded_row=b"abc",
+                acked=None,
+            )
+        assert producer.produce.call_count == 1
+
+    @pytest.mark.parametrize("name", ["message.timeout.ms", "delivery.timeout.ms"])
+    def test_kafka_produce_buffer_error_stalled(self, mocker, name):
+        # Arrange: rows are queued and none is delivered; the caller's timeout, under either name,
+        # bounds the wait
+        producer = mocker.MagicMock()
+        producer.__len__.return_value = 5
+        producer.produce.side_effect = BufferError("Local: Queue full")
+        producer.poll.side_effect = lambda timeout: time.sleep(0.01)
+
+        # Act, Assert
+        with pytest.raises(
+            FeatureStoreException, match="the queue did not drain for 0.005 s"
+        ):
+            kafka_engine._kafka_produce(
+                producer=producer,
+                topic_name="test_topic",
+                headers={},
+                key=None,
+                encoded_row=b"abc",
+                acked=None,
+                producer_config={name: 5},
+            )
+
+    def test_kafka_produce_buffer_error_no_timeout_waits(self, mocker):
+        # Arrange: a caller's message timeout of 0 (none) never gives up on a full queue; the clock
+        # jumps a day between the two tries
+        mocker.patch.object(kafka_engine.time, "monotonic", side_effect=[0.0, 86400.0])
+        producer = mocker.MagicMock()
+        producer.__len__.return_value = 5
+        producer.produce.side_effect = [
+            BufferError("Local: Queue full"),
+            BufferError("Local: Queue full"),
+            None,
+        ]
+
+        # Act
+        kafka_engine._kafka_produce(
+            producer=producer,
+            topic_name="test_topic",
+            headers={},
+            key=None,
+            encoded_row=b"abc",
+            acked=None,
+            producer_config={"message.timeout.ms": 0},
+        )
+
+        # Assert
+        assert producer.produce.call_count == 3
+
+    @pytest.mark.parametrize(
+        ("producer_config", "expected"),
+        [
+            (None, 600),
+            ({}, 600),
+            ({"message.timeout.ms": 1000}, 1),
+            ({"delivery.timeout.ms": "2000"}, 2),
+            # librdkafka reads the two names as one setting, the one set last winning
+            ({"delivery.timeout.ms": 2000, "message.timeout.ms": 3000}, 3),
+            ({"message.timeout.ms": 3000, "delivery.timeout.ms": 2000}, 2),
+            ({"message.timeout.ms": 0}, None),
+        ],
+    )
+    def test_queue_stall_s(self, producer_config, expected):
+        assert kafka_engine._queue_stall_s(producer_config) == expected
+
+    def test_producer_queue_bounds_defaults(self):
+        # Act
+        config = kafka_engine._producer_queue_bounds({"bootstrap.servers": "b:9092"})
+
+        # Assert
+        assert config == {
+            "bootstrap.servers": "b:9092",
+            "message.timeout.ms": 600000,
+            "queue.buffering.max.kbytes": 4096,
+            "queue.buffering.max.messages": 10000,
+        }
+
+    def test_producer_queue_bounds_keep_caller_values(self):
+        # Act
+        config = kafka_engine._producer_queue_bounds(
+            {
+                "message.timeout.ms": 1000,
+                "queue.buffering.max.kbytes": 10,
+                "queue.buffering.max.messages": 5,
+            }
+        )
+
+        # Assert
+        assert config["message.timeout.ms"] == 1000
+        assert config["queue.buffering.max.kbytes"] == 10
+        assert config["queue.buffering.max.messages"] == 5
+
+    def test_producer_queue_bounds_keep_caller_delivery_timeout(self):
+        # Act: librdkafka's alias of message.timeout.ms is the caller's timeout too
+        config = kafka_engine._producer_queue_bounds({"delivery.timeout.ms": 2000})
+
+        # Assert: no second name, which would win over the caller's
+        assert config["delivery.timeout.ms"] == 2000
+        assert "message.timeout.ms" not in config
+
+    @pytest.mark.skipif(
+        not constants.HAS_CONFLUENT_KAFKA, reason="needs confluent-kafka"
+    )
+    @pytest.mark.parametrize("native", [False, True])
+    def test_init_kafka_producer_applies_queue_bounds(self, mocker, native):
+        # Arrange: the producer built by the write, native or confluent-kafka's, gets the bounds
+        mocker.patch.object(
+            kafka_engine,
+            "_get_kafka_config",
+            return_value={"bootstrap.servers": "b:9092"},
+        )
+        made = {}
+        mocker.patch.object(
+            kafka_engine,
+            "_native_producer",
+            side_effect=lambda config, topic: (
+                made.setdefault("native", config) if native else None
+            ),
+        )
+        mocker.patch.object(
+            kafka_engine,
+            "Producer",
+            side_effect=lambda config: made.setdefault("confluent", config),
+        )
+
+        # Act
+        kafka_engine._init_kafka_producer(1, {}, topic_name="t")
+
+        # Assert
+        assert made == {
+            ("native" if native else "confluent"): {
+                "bootstrap.servers": "b:9092",
+                "message.timeout.ms": 600000,
+                "queue.buffering.max.kbytes": 4096,
+                "queue.buffering.max.messages": 10000,
+            }
+        }
+
+    def test_producer_queue_bounds_fit_the_largest_row(self):
+        # Act: a raised message.max.bytes grows the queue, so its largest row fits an empty queue
+        config = kafka_engine._producer_queue_bounds({"message.max.bytes": 10485760})
+
+        # Assert: (10485760 + 65536) / 1024
+        assert config["queue.buffering.max.kbytes"] == 10304
+
+    @pytest.mark.skipif(
+        not constants.HAS_CONFLUENT_KAFKA, reason="needs confluent-kafka"
+    )
+    def test_producer_queue_bounds_real_producer(self):
+        # A real producer whose broker is a closed local port: nothing is ever delivered.
+        from confluent_kafka import Producer
+
+        # Above 4 MiB, so the queue's size comes from message.max.bytes, not the 4096 KiB floor.
+        max_bytes = 8 * 1024 * 1024
+        config = kafka_engine._producer_queue_bounds(
+            {"bootstrap.servers": "127.0.0.1:1", "message.max.bytes": max_bytes}
+        )
+        assert config["queue.buffering.max.kbytes"] > 4096
+        producer = Producer(config)
+        try:
+            # The largest row librdkafka accepts fits an empty queue: produce() raises no BufferError.
+            producer.produce("t", value=b"x" * (max_bytes - 1024))
+            # A row above message.max.bytes is refused at once with its size error, not BufferError.
+            with pytest.raises(KafkaException) as e:
+                producer.produce("t", value=b"x" * (max_bytes + 1))
+            assert e.value.args[0].code() == KafkaError.MSG_SIZE_TOO_LARGE
+        finally:
+            producer.purge()
+
+    @pytest.mark.skipif(
+        not constants.HAS_CONFLUENT_KAFKA, reason="needs confluent-kafka"
+    )
+    def test_kafka_produce_real_producer_stalled(self, mocker):
+        # A real producer with no broker: its queue fills, nothing is delivered, and the row is
+        # refused with the bound instead of the loop running forever. The bound given (2 s) is
+        # shorter than the producer's own timeout, so the queued rows are still there.
+        from confluent_kafka import Producer
+
+        producer = Producer(
+            kafka_engine._producer_queue_bounds(
+                {"bootstrap.servers": "127.0.0.1:1", "queue.buffering.max.messages": 3}
+            )
+        )
+        try:
+            for _ in range(3):
+                producer.produce("t", value=b"row")
+            start = time.monotonic()
+            with pytest.raises(FeatureStoreException, match="the queue did not drain"):
+                kafka_engine._kafka_produce(
+                    producer=producer,
+                    topic_name="t",
+                    headers={},
+                    key=None,
+                    encoded_row=b"row",
+                    acked=None,
+                    producer_config={"message.timeout.ms": 2000},
+                )
+            assert time.monotonic() - start < 30
+        finally:
+            producer.purge()
+
+    @pytest.mark.skipif(
+        not constants.HAS_CONFLUENT_KAFKA, reason="needs confluent-kafka"
+    )
+    def test_kafka_produce_real_producer_row_larger_than_empty_queue(self):
+        # A real producer whose whole queue (1 KiB) is smaller than the row, within message.max.bytes:
+        # the empty queue never takes it, and the write fails at once.
+        from confluent_kafka import Producer
+
+        producer = Producer(
+            kafka_engine._producer_queue_bounds(
+                {"bootstrap.servers": "127.0.0.1:1", "queue.buffering.max.kbytes": 1}
+            )
+        )
+        try:
+            with pytest.raises(
+                FeatureStoreException, match="a row of 4096 bytes: the queue is empty"
+            ):
+                kafka_engine._kafka_produce(
+                    producer=producer,
+                    topic_name="t",
+                    headers={},
+                    key=None,
+                    encoded_row=b"x" * 4096,
+                    acked=None,
+                )
+        finally:
+            producer.purge()
+
+    def test_get_kafka_config_consumer_has_no_producer_bounds(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        mocker.patch("hsfs.engine._get_instance")
+        mock_storage_connector_api = mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi"
+        )
+        json = backend_fixtures["storage_connector"]["get_kafka"]["response"]
+        sc = storage_connector.StorageConnector.from_response_json(json)
+        mock_storage_connector_api.return_value._get_kafka_connector.return_value = sc
+        mocker.patch("hopsworks_common.client._is_external", return_value=False)
+        mock_client = mocker.patch("hopsworks_common.client._get_instance")
+        mock_client.return_value._write_pem.return_value = ("ca", "cert", "key")
+
+        # Act
+        config = kafka_engine._get_kafka_config(1, {})
+
+        # Assert: the bounds belong to the producer only (`_init_kafka_producer`). A guard: the
+        # consumer config never had them, and this keeps a later change from adding them there.
+        assert "queue.buffering.max.kbytes" not in config
+        assert "message.timeout.ms" not in config
+
+    def test_spark_get_kafka_config_user_overrides_bounds(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mock_engine_get_instance.return_value._add_file.return_value = "f"
+        mock_storage_connector_api = mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi"
+        )
+        json = backend_fixtures["storage_connector"]["get_kafka_external"]["response"]
+        sc = storage_connector.StorageConnector.from_response_json(json)
+        mock_storage_connector_api.return_value._get_kafka_connector.return_value = sc
+        mock_engine_get_instance.return_value._get_spark_version.return_value = "3.1.0"
+        mocker.patch("hopsworks_common.client._is_external", return_value=False)
+
+        # Act
+        config = kafka_engine._get_kafka_config(
+            1,
+            write_options={
+                "kafka.buffer.memory": "1",
+                "kafka.delivery.timeout.ms": "2",
+            },
+            engine="spark",
+        )
+
+        # Assert
+        assert config["kafka.buffer.memory"] == "1"
+        assert config["kafka.delivery.timeout.ms"] == "2"
+
+    @pytest.mark.parametrize(
+        ("write_options", "buffer", "delivery"),
+        [
+            ({}, "4194304", "600000"),
+            # The Java producer refuses a record larger than buffer.memory: the buffer holds the largest
+            # request and the largest batch the options allow.
+            ({"kafka.max.request.size": "8388608"}, str(8388608 + 65536), "600000"),
+            ({"kafka.batch.size": "10485760"}, "10485760", "600000"),
+            # delivery.timeout.ms below linger.ms plus request.timeout.ms is a ConfigException, so a
+            # caller who sets either keeps the producer's own default.
+            ({"kafka.request.timeout.ms": "900000"}, "4194304", None),
+            ({"kafka.linger.ms": "5"}, "4194304", None),
+        ],
+    )
+    def test_spark_get_kafka_config_bounds_follow_options(
+        self, mocker, backend_fixtures, write_options, buffer, delivery
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mock_engine_get_instance.return_value._add_file.return_value = "f"
+        mock_storage_connector_api = mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi"
+        )
+        json = backend_fixtures["storage_connector"]["get_kafka_external"]["response"]
+        sc = storage_connector.StorageConnector.from_response_json(json)
+        mock_storage_connector_api.return_value._get_kafka_connector.return_value = sc
+        mock_engine_get_instance.return_value._get_spark_version.return_value = "3.1.0"
+        mocker.patch("hopsworks_common.client._is_external", return_value=False)
+
+        # Act
+        config = kafka_engine._get_kafka_config(
+            1, write_options=dict(write_options), engine="spark"
+        )
+
+        # Assert
+        assert config["kafka.buffer.memory"] == buffer
+        assert config.get("kafka.delivery.timeout.ms") == delivery
 
     def test_encode_complex_features(self):
         # Arrange
@@ -774,6 +1117,8 @@ class TestKafkaEngine:
             "kafka.ssl.truststore.location": "result_from_add_file",
             "kafka.ssl.truststore.password": "test_ssl_truststore_password",
             "kafka.test_option_name": "test_option_value",
+            "kafka.buffer.memory": "4194304",
+            "kafka.delivery.timeout.ms": "600000",
             "user_opt": "ABC",
         }
         assert (
@@ -816,6 +1161,8 @@ class TestKafkaEngine:
             "kafka.ssl.truststore.location": "result_from_add_file",
             "kafka.ssl.truststore.password": "test_ssl_truststore_password",
             "kafka.test_option_name": "test_option_value",
+            "kafka.buffer.memory": "4194304",
+            "kafka.delivery.timeout.ms": "600000",
             "user_opt": "ABC",
         }
         assert (
@@ -858,6 +1205,8 @@ class TestKafkaEngine:
             "kafka.ssl.truststore.location": "result_from_add_file",
             "kafka.ssl.truststore.password": "test_ssl_truststore_password",
             "kafka.test_option_name": "test_option_value",
+            "kafka.buffer.memory": "4194304",
+            "kafka.delivery.timeout.ms": "600000",
             "user_opt": "ABC",
             "internal_kafka": True,
         }
