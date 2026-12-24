@@ -30,8 +30,15 @@ _CONNECTION_STRINGS = {"connection_string"}
 # The constructor slots that hold a secret, per connector class.
 _SECRETS = {
     "AdlsConnector": ["service_credential"],
-    "CRMAndAnalyticsConnector": ["api_key", "password", "dev_token", "refresh_token"],
-    "ConfluenceConnector": ["token"],
+    "CRMAndAnalyticsConnector": [
+        "api_key",
+        "password",
+        "dev_token",
+        "refresh_token",
+        "private_app_password",
+        "client_secret",
+    ],
+    "ConfluenceConnector": ["token", "client_secret"],
     "ElasticsearchConnector": ["password", "api_key", "trust_store_password"],
     "GcsConnector": ["encryption_key"],
     "GmailConnector": ["client_secret", "refresh_token"],
@@ -55,7 +62,13 @@ _SECRETS = {
     "SapHanaConnector": ["password"],
     "SftpConnector": ["password", "private_key", "passphrase"],
     "SharePointConnector": ["client_secret"],
-    "SnowflakeConnector": ["password", "token", "private_key", "passphrase"],
+    "SnowflakeConnector": [
+        "password",
+        "token",
+        "private_key",
+        "passphrase",
+        "client_secret",
+    ],
     "SqlConnector": ["password", "wallet_password"],
     "UnityCatalogConnector": ["access_token", "client_secret"],
 }
@@ -215,6 +228,55 @@ def test_info_json_of_a_shopify_source_prints_neither_credential():
         printed = json.dumps(redact(payload), default=str)
         assert "MARKER" not in printed
         assert json.loads(printed)["shopUrl"] == "https://s.myshopify.com"
+
+
+@pytest.mark.parametrize(
+    ("crm_type", "secrets", "kept"),
+    [
+        (
+            "ZENDESK",
+            {"apiKey": "MARKER-zendesk-7f3a"},
+            {"subdomain": "acme", "authMethod": "API_TOKEN", "email": "a@acme.com"},
+        ),
+        (
+            "SERVICENOW",
+            {"password": "MARKER-sn-pw-7f3a", "clientSecret": "MARKER-sn-cs-7f3a"},
+            {
+                "instance": "dev12345",
+                "authMethod": "OAUTH_PASSWORD",
+                "username": "u",
+                "clientId": "c",
+            },
+        ),
+        ("STRIPE", {"apiKey": "MARKER-stripe-7f3a"}, {}),
+        (
+            "SLACK",
+            {"apiKey": "MARKER-slack-7f3a"},
+            {"channels": ["general", "C0123456789"]},
+        ),
+    ],
+)
+def test_info_json_of_an_auth_method_crm_source_prints_no_credential(
+    crm_type, secrets, kept
+):
+    connector = sc.StorageConnector.from_response_json(
+        {
+            "type": "featurestoreCRMConnectorDTO",
+            "storageConnectorType": "CRM",
+            "id": 11,
+            "name": "src",
+            "featurestoreId": 67,
+            "crmType": crm_type,
+            **secrets,
+            **kept,
+        }
+    )
+    payload = connector.to_dict()
+    # The control: the SDK keeps the credentials, so the check below can fail.
+    assert all(m in json.dumps(payload) for m in secrets.values())
+    printed = json.loads(json.dumps(redact(payload)))
+    assert "MARKER" not in json.dumps(printed)
+    assert {k: printed[k] for k in kept} == kept
 
 
 def test_the_credentials_set_flag_is_not_a_credential():

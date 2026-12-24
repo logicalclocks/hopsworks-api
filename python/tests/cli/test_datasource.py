@@ -386,6 +386,301 @@ def test_crm_client_credentials_are_for_shopify_only():
     assert "--client-id" in output
 
 
+_SALESFORCE = ["crm", "n", "--crm-type", "SALESFORCE"]
+_ZENDESK = ["crm", "n", "--crm-type", "ZENDESK", "--subdomain", "acme"]
+_SERVICENOW = ["crm", "n", "--crm-type", "SERVICENOW", "--instance", "dev12345"]
+_JIRA = ["crm", "n", "--crm-type", "JIRA", "--subdomain", "acme"]
+_JIRA_ACCOUNT = ["--email", "bot@acme.example", "--api-key", "t"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "sent"),
+    [
+        (
+            [
+                *_SALESFORCE,
+                *["--auth-method", "OAUTH_CLIENT_CREDENTIALS"],
+                *["--domain", "acme.my.salesforce.com"],
+                *["--client-id", "c", "--client-secret", "s"],
+            ],
+            {
+                "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                "domain": "acme.my.salesforce.com",
+                "clientId": "c",
+                "clientSecret": "s",
+            },
+        ),
+        (
+            [*_ZENDESK, "--email", "a@acme.com", "--api-key", "t"],
+            {"subdomain": "acme", "email": "a@acme.com", "apiKey": "t"},
+        ),
+        (
+            [*_ZENDESK, "--auth-method", "oauth_token", "--api-key", "t"],
+            {"subdomain": "acme", "authMethod": "OAUTH_TOKEN", "apiKey": "t"},
+        ),
+        (
+            [
+                *_ZENDESK,
+                *["--auth-method", "OAUTH_CLIENT_CREDENTIALS"],
+                *["--client-id", "hopsworks", "--client-secret", "s"],
+                *["--scopes", "tickets:read users:read"],
+            ],
+            {
+                "subdomain": "acme",
+                "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                "clientId": "hopsworks",
+                "clientSecret": "s",
+                "scopes": "tickets:read users:read",
+            },
+        ),
+        (
+            [*_SERVICENOW, "--user", "u", "--password", "p"],
+            {"instance": "dev12345", "username": "u", "password": "p"},
+        ),
+        (
+            [
+                *_SERVICENOW,
+                *["--auth-method", "OAUTH_CLIENT_CREDENTIALS"],
+                *["--client-id", "c", "--client-secret", "s"],
+            ],
+            {
+                "instance": "dev12345",
+                "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                "clientId": "c",
+                "clientSecret": "s",
+            },
+        ),
+        (
+            [
+                *_SERVICENOW,
+                *["--auth-method", "OAUTH_PASSWORD"],
+                *["--client-id", "c", "--client-secret", "s"],
+                *["--user", "u", "--password", "p"],
+            ],
+            {
+                "instance": "dev12345",
+                "authMethod": "OAUTH_PASSWORD",
+                "clientId": "c",
+                "clientSecret": "s",
+                "username": "u",
+                "password": "p",
+            },
+        ),
+        (
+            [*_SERVICENOW, "--auth-method", "API_KEY", "--api-key", "k"],
+            {"instance": "dev12345", "authMethod": "API_KEY", "apiKey": "k"},
+        ),
+        (["crm", "n", "--crm-type", "STRIPE", "--api-key", "k"], {"apiKey": "k"}),
+        (["crm", "n", "--crm-type", "SLACK", "--api-key", "k"], {"apiKey": "k"}),
+        (["crm", "n", "--crm-type", "NOTION", "--api-key", "k"], {"apiKey": "k"}),
+        (
+            [
+                *["crm", "n", "--crm-type", "SLACK", "--api-key", "k"],
+                *["--channels", " general, C0123456789,,salesTeam "],
+            ],
+            {"apiKey": "k", "channels": ["general", "C0123456789", "salesTeam"]},
+        ),
+        (
+            [*_JIRA, *_JIRA_ACCOUNT],
+            {"subdomain": "acme", "email": "bot@acme.example", "apiKey": "t"},
+        ),
+        (
+            [*_JIRA, *_JIRA_ACCOUNT, "--jql", 'project = KAN OR labels = "a b"']
+            + ["--period", "LAST_90_DAYS"],
+            {
+                "subdomain": "acme",
+                "email": "bot@acme.example",
+                "apiKey": "t",
+                "jql": 'project = KAN OR labels = "a b"',
+                "period": "LAST_90_DAYS",
+            },
+        ),
+    ],
+)
+def test_crm_auth_method_types_send_the_contract_fields(argv, sent):
+    body = _create(argv)
+
+    crm_fields = {
+        "subdomain",
+        "email",
+        "instance",
+        "authMethod",
+        "username",
+        "password",
+        "clientId",
+        "clientSecret",
+        "apiKey",
+        "channels",
+        "scopes",
+        "domain",
+        "period",
+        "jql",
+    }
+    assert body["crmType"] == argv[3]
+    assert {k: v for k, v in body.items() if k in crm_fields} == sent
+
+
+@pytest.mark.parametrize(
+    ("argv", "named"),
+    [
+        ([*_SALESFORCE, "--user", "u", "--password", "p"], "--api-key"),
+        (
+            [*_SALESFORCE, "--user", "u", "--password", "p", "--api-key", "k"]
+            + ["--client-id", "c"],
+            "--client-id",
+        ),
+        (
+            [*_SALESFORCE, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c", "--client-secret", "s"],
+            "--domain",
+        ),
+        (
+            [*_SALESFORCE, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--domain", "acme.my.salesforce.com", "--client-id", "c"]
+            + ["--client-secret", "s", "--api-key", "k"],
+            "--api-key",
+        ),
+        (["crm", "n", "--crm-type", "ZENDESK", "--api-key", "t"], "--subdomain"),
+        ([*_ZENDESK, "--email", "a@acme.com"], "--api-key"),
+        ([*_ZENDESK, "--api-key", "t"], "--email"),
+        (
+            [*_ZENDESK, "--auth-method", "OAUTH_TOKEN", "--api-key", "t"]
+            + ["--email", "a@acme.com"],
+            "--email",
+        ),
+        ([*_ZENDESK, "--auth-method", "BASIC", "--api-key", "t"], "BASIC"),
+        (
+            [*_ZENDESK, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c"],
+            "--client-secret",
+        ),
+        (
+            [*_ZENDESK, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c", "--client-secret", "s", "--api-key", "t"],
+            "--api-key",
+        ),
+        (
+            [*_ZENDESK, "--auth-method", "OAUTH_TOKEN", "--api-key", "t"]
+            + ["--scopes", "read"],
+            "--scopes",
+        ),
+        (
+            [*_SERVICENOW, "--user", "u", "--password", "p", "--scopes", "read"],
+            "--scopes",
+        ),
+        (["crm", "n", "--crm-type", "SERVICENOW", "--user", "u"], "--instance"),
+        ([*_SERVICENOW, "--user", "u"], "--password"),
+        (
+            [*_SERVICENOW, "--user", "u", "--password", "p", "--api-key", "k"],
+            "--api-key",
+        ),
+        (
+            [*_SERVICENOW, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c"],
+            "--client-secret",
+        ),
+        (
+            [*_SERVICENOW, "--auth-method", "OAUTH_CLIENT_CREDENTIALS"]
+            + ["--client-id", "c", "--client-secret", "s", "--user", "u"],
+            "--user",
+        ),
+        (
+            [*_SERVICENOW, "--auth-method", "OAUTH_PASSWORD"]
+            + ["--client-id", "c", "--client-secret", "s", "--user", "u"],
+            "--password",
+        ),
+        (
+            [*_SERVICENOW, "--auth-method", "API_KEY", "--api-key", "k"]
+            + ["--client-secret", "s"],
+            "--client-secret",
+        ),
+        ([*_SERVICENOW, "--auth-method", "API_KEY"], "--api-key"),
+        ([*_SERVICENOW, "--auth-method", "API_TOKEN", "--api-key", "k"], "API_TOKEN"),
+        (["crm", "n", "--crm-type", "STRIPE"], "--api-key"),
+        (["crm", "n", "--crm-type", "SLACK"], "--api-key"),
+        (["crm", "n", "--crm-type", "NOTION"], "--api-key"),
+        (
+            ["crm", "n", "--crm-type", "NOTION", "--api-key", "k", "--channels", "c"],
+            "--channels",
+        ),
+        (
+            ["crm", "n", "--crm-type", "SLACK", "--api-key", "k", "--period"]
+            + ["LAST_1_YEAR"],
+            "--period",
+        ),
+        (["crm", "n", "--crm-type", "JIRA", *_JIRA_ACCOUNT], "--subdomain"),
+        ([*_JIRA, "--api-key", "t"], "--email"),
+        ([*_JIRA, "--email", "bot@acme.example"], "--api-key"),
+        ([*_JIRA, *_JIRA_ACCOUNT, "--auth-method", "API_TOKEN"], "--auth-method"),
+        ([*_ZENDESK, "--email", "a@acme.com", "--api-key", "t", "--jql", "x"], "--jql"),
+    ],
+)
+def test_crm_auth_method_types_need_exactly_their_method_s_options(argv, named):
+    assert named in _refused(argv)
+
+
+@pytest.mark.parametrize(
+    ("argv", "named"),
+    [
+        (
+            ["crm", "n", "--crm-type", "HUBSPOT", "--api-key", "k"]
+            + ["--auth-method", "API_KEY"],
+            "--auth-method",
+        ),
+        (
+            [*_ZENDESK, "--email", "e", "--api-key", "t", "--instance", "i"],
+            "--instance",
+        ),
+        ([*_ZENDESK, "--email", "e", "--api-key", "t", "--user", "u"], "--user"),
+        (
+            [*_SERVICENOW, "--user", "u", "--password", "p", "--subdomain", "s"],
+            "--subdomain",
+        ),
+        ([*_SERVICENOW, "--user", "u", "--password", "p", "--email", "e"], "--email"),
+        (
+            [*_SERVICENOW, "--user", "u", "--password", "p", "--channels", "c"],
+            "--channels",
+        ),
+        (
+            ["crm", "n", "--crm-type", "STRIPE", "--api-key", "k", "--channels", "c"],
+            "--channels",
+        ),
+        (
+            ["crm", "n", "--crm-type", "STRIPE", "--api-key", "k"]
+            + ["--auth-method", "API_KEY"],
+            "--auth-method",
+        ),
+        (
+            ["crm", "n", "--crm-type", "SLACK", "--api-key", "k", "--client-id", "c"],
+            "--client-id",
+        ),
+        (
+            ["crm", "n", "--crm-type", "SHOPIFY", "--shop-url", "s"]
+            + ["--private-app-password", "p", "--instance", "i"],
+            "--instance",
+        ),
+    ],
+)
+def test_crm_types_refuse_the_options_of_other_types(argv, named):
+    output = _refused(argv)
+
+    assert f"does not take {named}" in output
+
+
+def test_crm_secret_options_read_the_crm_variables():
+    body = _create(
+        [*_SERVICENOW, "--auth-method", "OAUTH_PASSWORD", "--client-id", "c"]
+        + ["--user", "u"],
+        env={
+            "HOPSWORKS_DS_CRM_CLIENT_SECRET": "from-env-secret",
+            "HOPSWORKS_DS_CRM_PASSWORD": "from-env-password",
+        },
+    )
+
+    assert body["clientSecret"] == "from-env-secret"
+    assert body["password"] == "from-env-password"
+
+
 def test_options_that_were_not_given_are_left_out():
     body = _create(["opensearch", "os", *_MINIMAL["opensearch"]])
 
@@ -1226,6 +1521,33 @@ def test_outlook_credentials_follow_the_auth_type(argv, message):
     )
 
 
+def test_tables_lists_notion_databases_by_id_and_title():
+    from hsfs.storage_connector import CRMAndAnalyticsConnector
+
+    fs = mock.MagicMock()
+    sc = CRMAndAnalyticsConnector(
+        id=1, name="notion", featurestore_id=67, crm_type="NOTION", api_key="k"
+    )
+    fs.get_data_source.return_value.storage_connector = sc
+    databases = [
+        {"id": "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9", "title": "Roadmap"},
+        {"id": "2a3b4c5d-6e7f-4081-9293-a4b5c6d7e8f9", "title": ""},
+    ]
+    with (
+        mock.patch.object(ds.session, "get_feature_store", return_value=fs),
+        mock.patch.object(
+            sc._data_source_api, "_get_notion_databases", return_value=databases
+        ),
+    ):
+        result = CliRunner().invoke(cli, ["datasource", "tables", "notion"])
+
+    assert result.exit_code == 0, result.output
+    assert "TITLE" in result.output
+    assert "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9" in result.output
+    assert "Roadmap" in result.output
+    assert "(untitled)" in result.output
+
+
 def test_labels_lists_the_outlook_folders_by_id():
     from hsfs.storage_connector import OutlookConnector
 
@@ -1307,6 +1629,209 @@ def test_confluence_data_center_takes_a_token_from_the_environment():
 )
 def test_confluence_options_follow_the_deployment(argv, message):
     assert message in _refused(["confluence", "n", *argv, "--token", "t"])
+
+
+def test_confluence_service_account_sends_the_client_credentials():
+    body = _create(
+        [
+            "confluence",
+            "n",
+            "--deployment",
+            "CLOUD",
+            "--url",
+            "https://example.atlassian.net",
+            "--auth-method",
+            "SERVICE_ACCOUNT_OAUTH",
+            "--client-id",
+            "cid",
+        ],
+        env={"HOPSWORKS_DS_CONFLUENCE_CLIENT_SECRET": "cs"},
+    )
+    assert (body["authMethod"], body["clientId"], body["clientSecret"]) == (
+        "SERVICE_ACCOUNT_OAUTH",
+        "cid",
+        "cs",
+    )
+    assert "token" not in body and "username" not in body
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--deployment", "CLOUD", "--client-id", "c", "--client-secret", "s"],
+            "does not take --client-id, --client-secret",
+        ),
+        (
+            ["--deployment", "CLOUD", "--auth-method", "SERVICE_ACCOUNT_OAUTH"],
+            "--auth-method SERVICE_ACCOUNT_OAUTH needs --client-id, --client-secret",
+        ),
+        (
+            [
+                "--deployment",
+                "CLOUD",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "c",
+                "--client-secret",
+                "s",
+                "--username",
+                "u",
+            ],
+            "--auth-method SERVICE_ACCOUNT_OAUTH does not take --username",
+        ),
+        (
+            [
+                "--deployment",
+                "DATA_CENTER",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "c",
+                "--client-secret",
+                "s",
+            ],
+            "is for --deployment CLOUD",
+        ),
+    ],
+)
+def test_confluence_service_account_options(argv, message):
+    url = (
+        "https://wiki.example.com"
+        if "DATA_CENTER" in argv
+        else "https://example.atlassian.net"
+    )
+    assert message in _refused(["confluence", "n", "--url", url, *argv])
+
+
+@pytest.mark.parametrize(
+    ("argv", "secret"),
+    [
+        (["--deployment", "CLOUD", "--username", "me@example.com"], "token"),
+        (["--deployment", "DATA_CENTER"], "token"),
+        (
+            [
+                "--deployment",
+                "CLOUD",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "cid",
+            ],
+            "clientSecret",
+        ),
+    ],
+    ids=["cloud_api_token", "data_center", "service_account"],
+)
+def test_confluence_prompts_on_a_terminal_for_the_secret_of_its_auth_method(
+    monkeypatch, argv, secret
+):
+    monkeypatch.setattr(ds, "_interactive", lambda: True)
+    url = (
+        "https://wiki.example.com"
+        if "DATA_CENTER" in argv
+        else "https://example.atlassian.net"
+    )
+    with mock.patch.object(ds, "_create_connector") as create:
+        result = CliRunner().invoke(
+            cli,
+            ["datasource", "create", "confluence", "n", "--url", url, *argv],
+            input="typed\n",
+        )
+
+    assert result.exit_code == 0, result.output
+    body = create.call_args.args[1]
+    assert body[secret] == "typed"
+    # one prompt, for the chosen method's secret only
+    assert ({"token", "clientSecret"} - {secret}).isdisjoint(body)
+    assert "typed" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (
+            ["--deployment", "CLOUD", "--username", "me@example.com"],
+            "--deployment CLOUD needs --token",
+        ),
+        (
+            [
+                "--deployment",
+                "CLOUD",
+                "--auth-method",
+                "SERVICE_ACCOUNT_OAUTH",
+                "--client-id",
+                "cid",
+            ],
+            "--auth-method SERVICE_ACCOUNT_OAUTH needs --client-secret",
+        ),
+    ],
+)
+def test_confluence_without_a_terminal_refuses_a_missing_secret(
+    monkeypatch, argv, message
+):
+    monkeypatch.setattr(ds, "_interactive", lambda: False)
+
+    assert message in _refused(
+        ["confluence", "n", "--url", "https://example.atlassian.net", *argv]
+    )
+
+
+def test_snowflake_client_credentials_send_the_token_url_and_secret():
+    body = _create(
+        [
+            "snowflake",
+            "s",
+            *_without(_MINIMAL["snowflake"], "--password"),
+            "--token-url",
+            "https://login.example.com/token",
+            "--client-id",
+            "cid",
+            "--client-secret",
+            "cs",
+            "--role",
+            "ANALYST",
+        ]
+    )
+    assert (body["tokenUrl"], body["clientId"], body["clientSecret"]) == (
+        "https://login.example.com/token",
+        "cid",
+        "cs",
+    )
+    assert "password" not in body and "scope" not in body
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--client-id", "c", "--client-secret", "s"], "needs --scope or --role"),
+        (["--client-id", "c", "--role", "R"], "needs --client-id and --client-secret"),
+        (
+            [
+                "--client-id",
+                "c",
+                "--client-secret",
+                "s",
+                "--role",
+                "R",
+                "--password",
+                "p",
+            ],
+            "Choose one of --password, --private-key and --token-url",
+        ),
+    ],
+)
+def test_snowflake_client_credentials_options(extra, message):
+    argv = [
+        "snowflake",
+        "s",
+        *_without(_MINIMAL["snowflake"], "--password"),
+        "--token-url",
+        "https://login.example.com/token",
+        *extra,
+    ]
+    assert message in _refused(argv)
 
 
 def test_spaces_lists_the_confluence_spaces():

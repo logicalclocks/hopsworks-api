@@ -285,10 +285,14 @@ def _read_secret(
     # An empty value (``--password ""`` or an empty env var) is missing, not a secret.
     if not value and required:
         if _interactive():
-            value = click.prompt(flag.lstrip("-").replace("-", " "), hide_input=True)
+            value = _prompt_secret(flag)
         else:
             raise click.MissingParameter(ctx=ctx, param=param)
     return value
+
+
+def _prompt_secret(flag: str) -> str:
+    return click.prompt(flag.lstrip("-").replace("-", " "), hide_input=True)
 
 
 def _account_secret(ctx: click.Context, param: click.Parameter, name: str) -> str:
@@ -461,6 +465,18 @@ def connector_create_s3(
 @click.option("--schema", "db_schema", required=True, help="Schema name.")
 @click.option("--warehouse", required=True, help="Warehouse name.")
 @click.option("--role", help="Role to assume.")
+@click.option(
+    "--token-url",
+    help="Token endpoint of the identity provider, for OAuth client credentials through Snowflake External OAuth.",
+)
+@click.option("--client-id", help="OAuth client ID, with --token-url.")
+@_secret_option(
+    "snowflake", "--client-secret", "OAuth client secret, with --token-url."
+)
+@click.option(
+    "--scope",
+    help="Scope the token is requested with, with --token-url; session:role:<role> by default.",
+)
 @click.option("--description", default="", help="Free-form description.")
 @click.pass_context
 def connector_create_snowflake(
@@ -475,6 +491,10 @@ def connector_create_snowflake(
     db_schema: str,
     warehouse: str,
     role: str | None,
+    token_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+    scope: str | None,
     description: str,
 ) -> None:
     """Register a Snowflake connector.
@@ -491,13 +511,29 @@ def connector_create_snowflake(
         db_schema: Schema.
         warehouse: Warehouse.
         role: Optional role.
+        token_url: Token endpoint of the identity provider, for OAuth client credentials.
+        client_id: OAuth client ID.
+        client_secret: OAuth client secret.
+        scope: Optional token scope.
         description: Description.
     """
-    if password and private_key:
-        raise click.UsageError("Choose either --password or --private-key.")
+    if sum(bool(m) for m in (password, private_key, token_url)) > 1:
+        raise click.UsageError(
+            "Choose one of --password, --private-key and --token-url."
+        )
     if passphrase and not private_key:
         raise click.UsageError("--passphrase requires --private-key.")
-    if not password and not private_key:
+    if (client_id or client_secret or scope) and not token_url:
+        raise click.UsageError(
+            "--client-id, --client-secret and --scope need --token-url."
+        )
+    if token_url and not (client_id and client_secret):
+        raise click.UsageError("--token-url needs --client-id and --client-secret.")
+    if token_url and not (scope or role):
+        raise click.UsageError(
+            "--token-url needs --scope or --role: Snowflake takes the role from the token's scope."
+        )
+    if not password and not private_key and not token_url:
         if not _interactive():
             raise click.UsageError("Provide --password or --private-key.")
         password = click.prompt("password", hide_input=True)
@@ -516,6 +552,12 @@ def connector_create_snowflake(
         body["privateKey"] = private_key
         if passphrase:
             body["passphrase"] = passphrase
+    elif token_url:
+        body["tokenUrl"] = token_url
+        body["clientId"] = client_id
+        body["clientSecret"] = client_secret
+        if scope:
+            body["scope"] = scope
     else:
         body["password"] = password
     if role:
@@ -539,9 +581,10 @@ class _Opt:
 
     ``kind`` is ``str``, ``int``, ``flag`` (sent only when set), ``bool`` (an
     on/off pair, sent only when either is given), ``args`` (repeatable
-    ``key=value``, sent as the connector's argument list), ``file`` (a local
-    file whose text is sent, so a key never has to be pasted) or ``path`` (a
-    local file the spec's ``prepare`` handles, not sent as a field).
+    ``key=value``, sent as the connector's argument list), ``list`` (a
+    comma-separated value, sent as a list of its trimmed, non-empty items),
+    ``file`` (a local file whose text is sent, so a key never has to be pasted)
+    or ``path`` (a local file the spec's ``prepare`` handles, not sent as a field).
     A ``secret`` option also reads ``HOPSWORKS_DS_<CONNECTOR>_<OPTION>`` and
     accepts ``-`` for stdin, so the value never has to be an argument.
     """
@@ -565,6 +608,10 @@ class _Spec:
     summary: str
     opts: tuple[_Opt, ...]
     check: Callable[[dict[str, Any]], str | None] | None = None
+    # The secret options that the other options make required, such as the secret
+    # of the chosen auth method: prompted for when missing on a terminal, before
+    # ``check``, which refuses them as missing otherwise.
+    secrets: Callable[[dict[str, Any]], tuple[str, ...]] | None = None
     epilog: str = ""
     # Completes the body from the options once they are checked, e.g. by
     # uploading a file or deriving a field; returns how to undo what it did
@@ -734,10 +781,21 @@ def _check_rest(v: dict[str, Any]) -> str | None:
     )
 
 
+_PERIODS = (
+    "LAST_30_DAYS",
+    "LAST_90_DAYS",
+    "LAST_180_DAYS",
+    "LAST_1_YEAR",
+    "PREVIOUS_YEAR",
+    "THIS_AND_PREVIOUS_YEAR",
+    "LAST_2_YEARS",
+    "LAST_5_YEARS",
+    "LAST_10_YEARS",
+)
 _CRM_NEEDS = {
     "HUBSPOT": ("--api-key",),
     "PIPEDRIVE": ("--api-key",),
-    "SALESFORCE": ("--api-key", "--user", "--password"),
+    "SALESFORCE": (),
     "FRESHDESK": ("--api-key", "--domain"),
     "FACEBOOK_ADS": ("--api-key", "--account-id"),
     "GOOGLE_ANALYTICS": ("--key-path", "--property-id"),
@@ -749,30 +807,89 @@ _CRM_NEEDS = {
         "--refresh-token",
     ),
     "SHOPIFY": ("--shop-url",),
+    "ZENDESK": ("--subdomain",),
+    "SERVICENOW": ("--instance",),
+    "STRIPE": ("--api-key",),
+    "SLACK": ("--api-key",),
+    "NOTION": ("--api-key",),
+    "JIRA": ("--subdomain", "--email", "--api-key"),
 }
 # Shopify takes a private app password, or an app's client ID and secret (a token is
 # minted at each run).
 _SHOPIFY_AUTH = ("--private-app-password", "--client-id", "--client-secret")
+# What each --auth-method needs; the first is the default the backend stores when
+# none is sent, and the flags of the type's other methods are refused.
+_CRM_AUTH_NEEDS = {
+    "SALESFORCE": {
+        "PASSWORD": ("--user", "--password", "--api-key"),
+        "OAUTH_CLIENT_CREDENTIALS": ("--domain", "--client-id", "--client-secret"),
+    },
+    "ZENDESK": {
+        "API_TOKEN": ("--email", "--api-key"),
+        "OAUTH_TOKEN": ("--api-key",),
+        "OAUTH_CLIENT_CREDENTIALS": ("--client-id", "--client-secret"),
+    },
+    "SERVICENOW": {
+        "BASIC": ("--user", "--password"),
+        "OAUTH_CLIENT_CREDENTIALS": ("--client-id", "--client-secret"),
+        "OAUTH_PASSWORD": ("--client-id", "--client-secret", "--user", "--password"),
+        "API_KEY": ("--api-key",),
+    },
+}
+# What an --auth-method may also take; the type's other methods refuse it.
+_CRM_AUTH_OPTIONAL = {"ZENDESK": {"OAUTH_CLIENT_CREDENTIALS": ("--scopes",)}}
+_CRM_OPTIONAL = {
+    "SLACK": ("--channels",),
+    "JIRA": ("--jql", "--period"),
+}
 
 
-_CRM_FLAGS = frozenset(
-    f for flags in (*_CRM_NEEDS.values(), _SHOPIFY_AUTH) for f in flags
-)
+def _crm_allowed(crm: str) -> set[str]:
+    allowed = {*_CRM_NEEDS[crm], *_CRM_OPTIONAL.get(crm, ())}
+    if crm == "SHOPIFY":
+        allowed.update(_SHOPIFY_AUTH)
+    methods = _CRM_AUTH_NEEDS.get(crm, {})
+    if methods:
+        allowed.add("--auth-method")
+        allowed.update(f for flags in methods.values() for f in flags)
+        allowed.update(
+            f for flags in _CRM_AUTH_OPTIONAL.get(crm, {}).values() for f in flags
+        )
+    return allowed
+
+
+_CRM_FLAGS = frozenset(f for crm in _CRM_NEEDS for f in _crm_allowed(crm))
 
 
 def _check_crm(v: dict[str, Any]) -> str | None:
     crm = v["crm_type"]
-    allowed = set(_CRM_NEEDS[crm]) | (set(_SHOPIFY_AUTH) if crm == "SHOPIFY" else set())
     problem = _needs(v, f"--crm-type {crm}", *_CRM_NEEDS[crm]) or _refuses(
-        v, f"--crm-type {crm}", *sorted(_CRM_FLAGS - allowed)
+        v, f"--crm-type {crm}", *sorted(_CRM_FLAGS - _crm_allowed(crm))
     )
-    if problem or crm != "SHOPIFY":
+    if problem:
         return problem
-    if _given(v, "--client-id") or _given(v, "--client-secret"):
-        return _needs(v, "--client-id", "--client-id", "--client-secret") or _refuses(
-            v, "--client-id", "--private-app-password"
+    if crm == "SHOPIFY":
+        if _given(v, "--client-id") or _given(v, "--client-secret"):
+            return _needs(
+                v, "--client-id", "--client-id", "--client-secret"
+            ) or _refuses(v, "--client-id", "--private-app-password")
+        return _needs(v, f"--crm-type {crm}", "--private-app-password")
+    methods = _CRM_AUTH_NEEDS.get(crm)
+    if not methods:
+        return None
+    method = v.get("auth_method") or next(iter(methods))
+    if method not in methods:
+        return (
+            f"--crm-type {crm} does not take --auth-method {method}; "
+            f"pick one of {', '.join(methods)}."
         )
-    return _needs(v, f"--crm-type {crm}", "--private-app-password")
+    context = f"--crm-type {crm} --auth-method {method}"
+    optional = _CRM_AUTH_OPTIONAL.get(crm, {})
+    others = {f for flags in (*methods.values(), *optional.values()) for f in flags} - {
+        *methods[method],
+        *optional.get(method, ()),
+    }
+    return _needs(v, context, *methods[method]) or _refuses(v, context, *sorted(others))
 
 
 def _check_mongodb(v: dict[str, Any]) -> str | None:
@@ -837,9 +954,26 @@ def _check_outlook(v: dict[str, Any]) -> str | None:
 def _check_confluence(v: dict[str, Any]) -> str | None:
     if not (v.get(_dest("--url")) or "").lower().startswith("https://"):
         return "--url takes the https:// URL of the Confluence site or server."
+    if v.get("auth_method") == "SERVICE_ACCOUNT_OAUTH":
+        if v["deployment"] != "CLOUD":
+            return "--auth-method SERVICE_ACCOUNT_OAUTH is for --deployment CLOUD."
+        return _needs(
+            v, "--auth-method SERVICE_ACCOUNT_OAUTH", "--client-id", "--client-secret"
+        ) or _refuses(v, "--auth-method SERVICE_ACCOUNT_OAUTH", "--username", "--token")
+    refused = _refuses(v, "--auth-method API_TOKEN", "--client-id", "--client-secret")
+    if refused:
+        return refused
     if v["deployment"] == "CLOUD":
-        return _needs(v, "--deployment CLOUD", "--username")
-    return _refuses(v, "--deployment DATA_CENTER", "--username")
+        return _needs(v, "--deployment CLOUD", "--username", "--token")
+    return _needs(v, "--deployment DATA_CENTER", "--token") or _refuses(
+        v, "--deployment DATA_CENTER", "--username"
+    )
+
+
+def _confluence_secrets(v: dict[str, Any]) -> tuple[str, ...]:
+    if v.get("auth_method") == "SERVICE_ACCOUNT_OAUTH":
+        return ("--client-secret",)
+    return ("--token",)
 
 
 def _check_bigquery(v: dict[str, Any]) -> str | None:
@@ -1561,13 +1695,36 @@ _SPECS: dict[str, _Spec] = {
             _Opt(
                 "--api-key",
                 "apiKey",
-                "API key or token. Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY.",
+                "API key or token: for SALESFORCE the security token, "
+                "for ZENDESK the API token or OAuth access token, "
+                "for STRIPE the secret key, for SLACK a bot or user token, "
+                "for NOTION the internal integration secret, "
+                "for JIRA the API token of the Atlassian account --email names. "
+                "Required except for GOOGLE_ADS, GOOGLE_ANALYTICS and SHOPIFY, "
+                "for SALESFORCE and ZENDESK except with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "and for SERVICENOW only with --auth-method API_KEY.",
                 secret=True,
             ),
-            _Opt("--user", "username", "User name, for SALESFORCE."),
-            _Opt("--password", "password", "Password, for SALESFORCE.", secret=True),
+            _Opt(
+                "--user",
+                "username",
+                "User name, for SALESFORCE with --auth-method PASSWORD, "
+                "and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
+            ),
+            _Opt(
+                "--password",
+                "password",
+                "Password, for SALESFORCE with --auth-method PASSWORD, "
+                "and SERVICENOW with --auth-method BASIC or OAUTH_PASSWORD.",
+                secret=True,
+            ),
             _Opt("--account-id", "accountId", "Ad account id, for FACEBOOK_ADS."),
-            _Opt("--domain", "domain", "Account domain, for FRESHDESK."),
+            _Opt(
+                "--domain",
+                "domain",
+                "Account domain, for FRESHDESK. For SALESFORCE with --auth-method "
+                "OAUTH_CLIENT_CREDENTIALS, the org's My Domain, such as acme.my.salesforce.com.",
+            ),
             _Opt(
                 "--key-path",
                 "keyPath",
@@ -1603,13 +1760,83 @@ _SPECS: dict[str, _Spec] = {
                 "--client-id",
                 "clientId",
                 "App client ID, for SHOPIFY: each run mints a token valid 24 h from issuance. "
-                "The shop URL must then be https://<shop>.myshopify.com.",
+                "The shop URL must then be https://<shop>.myshopify.com. "
+                "Also for SALESFORCE (the connected app's consumer key) and ZENDESK "
+                "with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
             ),
             _Opt(
                 "--client-secret",
                 "clientSecret",
-                "App client secret, for SHOPIFY with --client-id.",
+                "App client secret, for SHOPIFY with --client-id, "
+                "SALESFORCE and ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS, "
+                "and SERVICENOW with --auth-method OAUTH_CLIENT_CREDENTIALS or OAUTH_PASSWORD.",
                 secret=True,
+            ),
+            _Opt(
+                "--subdomain",
+                "subdomain",
+                "Account subdomain: the <subdomain> of <subdomain>.zendesk.com for ZENDESK, "
+                "of <subdomain>.atlassian.net for JIRA.",
+            ),
+            _Opt(
+                "--email",
+                "email",
+                "Email of the agent to authenticate as, for ZENDESK with --auth-method API_TOKEN. "
+                "For JIRA, the email of the Atlassian account every run reads as.",
+            ),
+            _Opt(
+                "--instance",
+                "instance",
+                "Instance name (dev12345), host, or https:// and the host without a path, for SERVICENOW.",
+            ),
+            _Opt(
+                "--auth-method",
+                "authMethod",
+                "How the source signs in. "
+                "SALESFORCE: PASSWORD (default, with --user, --password and --api-key) "
+                "or OAUTH_CLIENT_CREDENTIALS (--domain, --client-id, --client-secret; "
+                "each run mints a token valid for the connected app's session timeout). "
+                "ZENDESK: API_TOKEN (default, with --email and --api-key), "
+                "OAUTH_TOKEN (--api-key) or OAUTH_CLIENT_CREDENTIALS "
+                "(--client-id, --client-secret, optionally --scopes; "
+                "each run mints a token valid 24 h). "
+                "SERVICENOW: BASIC (default, with --user and --password), "
+                "OAUTH_CLIENT_CREDENTIALS (--client-id, --client-secret), "
+                "OAUTH_PASSWORD (all four) or API_KEY (--api-key).",
+                choices=tuple(
+                    dict.fromkeys(
+                        m for methods in _CRM_AUTH_NEEDS.values() for m in methods
+                    )
+                ),
+            ),
+            _Opt(
+                "--scopes",
+                "scopes",
+                "Space-separated read scopes the OAuth client allows, such as tickets:read users:read, "
+                "for ZENDESK with --auth-method OAUTH_CLIENT_CREDENTIALS; read if left out.",
+            ),
+            _Opt(
+                "--channels",
+                "channels",
+                "Comma-separated channel names or IDs whose messages are read, for SLACK. "
+                "Left out, every public channel the token can read; "
+                "a bot token reads only the channels it was added to.",
+                kind="list",
+            ),
+            _Opt(
+                "--period",
+                "period",
+                "Which issues and worklogs a JIRA run loads, by when they were last updated; "
+                "LAST_1_YEAR if left out.",
+                choices=_PERIODS,
+            ),
+            _Opt(
+                "--jql",
+                "jql",
+                "JQL that selects the issues, and with them their comments and changelogs, for JIRA, "
+                "such as 'project = KAN'. Left out, every issue the account can see. "
+                "It must not contain ORDER BY.",
             ),
         ),
         check=_check_crm,
@@ -1780,6 +2007,12 @@ _SPECS: dict[str, _Spec] = {
                 required=True,
             ),
             _Opt(
+                "--auth-method",
+                "authMethod",
+                "API_TOKEN (default), or SERVICE_ACCOUNT_OAUTH for an Atlassian service account's OAuth 2.0 credential on Cloud.",
+                choices=("API_TOKEN", "SERVICE_ACCOUNT_OAUTH"),
+            ),
+            _Opt(
                 "--username",
                 "username",
                 "Email address of the Cloud account the API token belongs to; Cloud only.",
@@ -1788,11 +2021,22 @@ _SPECS: dict[str, _Spec] = {
                 "--token",
                 "token",
                 "API token (Cloud) or personal access token (Data Center).",
-                required=True,
+                secret=True,
+            ),
+            _Opt(
+                "--client-id",
+                "clientId",
+                "Client ID of the service account's OAuth 2.0 credential; SERVICE_ACCOUNT_OAUTH only.",
+            ),
+            _Opt(
+                "--client-secret",
+                "clientSecret",
+                "Client secret of the service account's OAuth 2.0 credential; SERVICE_ACCOUNT_OAUTH only.",
                 secret=True,
             ),
         ),
         check=_check_confluence,
+        secrets=_confluence_secrets,
     ),
     "bigquery": _Spec(
         "featurestoreBigqueryConnectorDTO",
@@ -2025,6 +2269,10 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
         test: bool = False,
         **values: Any,
     ) -> None:
+        if spec.secrets and _interactive():
+            for flag in spec.secrets(values):
+                if not _given(values, flag):
+                    values[_dest(flag)] = _prompt_secret(flag)
         problem = spec.check(values) if spec.check else None
         if problem:
             # A refused credential that arrived from the environment is invisible
@@ -2054,6 +2302,8 @@ def _build_create_command(name: str, spec: _Spec) -> click.Command:
                 continue
             if opt.kind == "args":
                 value = _parse_arguments(opt.flag, value)
+            elif opt.kind == "list":
+                value = [item.strip() for item in value.split(",") if item.strip()]
             elif opt.kind == "file":
                 value = _file_text(value)
             _set_path(body, opt.json, value)
@@ -2797,7 +3047,21 @@ def connector_tables(ctx: click.Context, name: str, database: str | None) -> Non
         name: Connector name.
         database: Database name.
     """
+    from hsfs.storage_connector import CRMAndAnalyticsConnector
+
     ds = _data_source(ctx, name)
+    connector = ds.storage_connector
+    if isinstance(connector, CRMAndAnalyticsConnector) and connector._is_notion():
+        try:
+            databases = connector.notion_databases()
+        except Exception as exc:  # noqa: BLE001
+            raise click.ClickException(f"Could not list tables: {exc}") from exc
+        # The id is the table to ingest; the title only helps tell them apart.
+        output.print_table(
+            ["TABLE", "TITLE"],
+            [[d["id"], d["title"] or "(untitled)"] for d in databases],
+        )
+        return
     try:
         tables = ds.get_tables(database=database)
     except Exception as exc:  # noqa: BLE001

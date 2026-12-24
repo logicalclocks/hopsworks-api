@@ -1118,6 +1118,27 @@ class TestKafkaEngine:
         # Assert
         fg.get_online_ingestion.assert_called_once_with(42)
 
+    def test_strict_wait_for_online_ingestion_raises_on_a_pruned_ingestion(
+        self, mocker
+    ):
+        # Arrange
+        fg = mocker.Mock()
+        fg.name = "test"
+        fg.get_online_ingestion.return_value = None
+
+        # Act
+        with pytest.raises(
+            FeatureStoreException, match="Online ingestion 42 .* was pruned"
+        ):
+            kafka_engine._wait_for_online_ingestion(
+                fg,
+                {"onlineIngestionId": b"42"},
+                {
+                    "wait_for_online_ingestion": True,
+                    "online_ingestion_options": {"strict": True},
+                },
+            )
+
     def test_wait_for_online_ingestion_not_requested(self, mocker):
         # Arrange
         fg = mocker.Mock()

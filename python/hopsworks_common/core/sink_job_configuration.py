@@ -48,6 +48,30 @@ class WriteMode(Enum):
     MERGE = "MERGE"
 
 
+class IngestionStorage(Enum):
+    OFFLINE = "OFFLINE"
+    ONLINE_AND_OFFLINE = "ONLINE_AND_OFFLINE"
+    ONLINE = "ONLINE"
+
+
+def _ingestion_storage(
+    storage: IngestionStorage | str | None,
+) -> IngestionStorage | None:
+    if storage is None or isinstance(storage, IngestionStorage):
+        return storage
+    if isinstance(storage, str):
+        try:
+            return IngestionStorage(storage.upper())
+        except ValueError as exc:
+            valid_values = ", ".join(value.value for value in IngestionStorage)
+            raise ValueError(
+                f"Invalid storage '{storage}'. Valid values: {valid_values}."
+            ) from exc
+    raise TypeError(
+        f"storage must be an IngestionStorage or str, got {type(storage).__name__}."
+    )
+
+
 @public("hopsworks.core.FeatureColumnMapping")
 class FeatureColumnMapping:
     def __init__(self, source_column: str, feature_name: str):
@@ -349,6 +373,7 @@ class SinkJobConfiguration:
         table_parallelism: int | None = 1,
         file_columns: Sequence[str | dict] | None = None,
         files_directory: str | None = None,
+        storage: IngestionStorage | str | None = None,
     ):
         self._name = name
         self._environment_name = environment_name
@@ -386,11 +411,14 @@ class SinkJobConfiguration:
         self._table_parallelism = table_parallelism
         self._file_columns = list(file_columns) if file_columns else None
         self._files_directory = files_directory
+        self.storage = storage
 
     def to_dict(self):
         if self._targets:
             return self._to_multi_table_dict()
         result = self._single_table_dict()
+        if self._storage is not None:
+            result["storage"] = self._storage.value
         file_columns = _file_columns_to_dict(self._file_columns, self._files_directory)
         if file_columns is not None:
             result["fileColumns"] = file_columns
@@ -447,6 +475,12 @@ class SinkJobConfiguration:
         # Job-level scalar fields (write mode, batch sizes, workers, endpoint) are
         # the defaults the backend applies to any target that does not override
         # them; feature group, loading config and column mappings are per-target.
+        targets = [target.to_dict() for target in self._targets]
+        if self._storage is not None:
+            # The backend reads storage per target only, so the job's storage is
+            # written into every target that has none of its own.
+            for target in targets:
+                target.setdefault("storage", self._storage.value)
         return {
             **self._batch_size_fields(),
             "type": self.DTO_TYPE,
@@ -461,7 +495,7 @@ class SinkJobConfiguration:
             "featurestoreId": self._featurestore_id,
             "storageConnectorId": self._storage_connector_id,
             "tableParallelism": self._table_parallelism,
-            "targets": [target.to_dict() for target in self._targets],
+            "targets": targets,
             "endpointConfig": (
                 self._endpoint_config.to_dict()
                 if hasattr(self._endpoint_config, "to_dict")
@@ -608,6 +642,7 @@ class SinkJobConfiguration:
             ),
             file_columns=file_columns,
             files_directory=files_directory,
+            storage=json_decamelized.get("storage"),
         )
         # Only what the response holds was chosen: the rest are the defaults filled in above.
         # A dict from `to_dict()` holds every setting, so it names them all.
@@ -802,6 +837,24 @@ class SinkJobConfiguration:
 
     @public
     @property
+    def storage(self) -> IngestionStorage | None:
+        """Where the ingestion writes the rows of the feature group: `OFFLINE`, `ONLINE_AND_OFFLINE` or `ONLINE`.
+
+        Unset, the rows go where the feature group stores them: offline for an offline feature group, online and offline for an online-enabled one.
+        `ONLINE` writes online storage only and leaves the offline table empty.
+        `OFFLINE` needs an offline feature group, and `ONLINE_AND_OFFLINE` and `ONLINE` an online-enabled one: saving the job with any other combination fails with error 130109.
+        In a job with `targets`, it is the storage of every target that sets none of its own.
+        A job that writes online storage does not run in a custom Python environment built before Hopsworks 5.4, whose ingestion image predates online targets: the run fails with error 130108 until the environment is built again.
+        """
+        return self._storage
+
+    @storage.setter
+    def storage(self, storage: IngestionStorage | str | None) -> None:
+        self._storage = _ingestion_storage(storage)
+        self._note("storage", storage)
+
+    @public
+    @property
     def schedule_config(self) -> JobSchedule | None:
         return self._schedule_config
 
@@ -831,6 +884,7 @@ class TableIngestionTarget:
         column_mappings: Per-target source column -> feature name mappings.
         transform_script_path: Per-target transformation script path.
         write_mode: Per-target write mode (`APPEND` / `MERGE`).
+        storage: Per-target storage the rows are written to (`OFFLINE` / `ONLINE_AND_OFFLINE` / `ONLINE`); see `SinkJobConfiguration.storage`.
         batch_size: Per-target write batch size.
         sql_source_fetch_chunk_size: Per-target source fetch chunk size for SQL sources.
         sql_table_num_partitions: Per-target number of read partitions for SQL sources.
@@ -855,6 +909,7 @@ class TableIngestionTarget:
         column_mappings: Sequence[FeatureColumnMapping | dict] | None = None,
         transform_script_path: str | None = None,
         write_mode: WriteMode | str | None = None,
+        storage: IngestionStorage | str | None = None,
         batch_size: int | None = None,
         sql_source_fetch_chunk_size: int | None = None,
         sql_table_num_partitions: int | None = None,
@@ -889,6 +944,7 @@ class TableIngestionTarget:
             self._write_mode = WriteMode(write_mode.upper()).value
         else:
             self._write_mode = None
+        self._storage = _ingestion_storage(storage)
         self._batch_size = batch_size
         self._sql_source_fetch_chunk_size = sql_source_fetch_chunk_size
         self._sql_table_num_partitions = sql_table_num_partitions
@@ -924,6 +980,7 @@ class TableIngestionTarget:
         for key, value in (
             ("transformScriptPath", self._transform_script_path),
             ("writeMode", self._write_mode),
+            ("storage", self._storage.value if self._storage else None),
             ("batchSize", self._batch_size),
             ("sqlSourceFetchChunkSize", self._sql_source_fetch_chunk_size),
             ("sqlTableNumPartitions", self._sql_table_num_partitions),
@@ -970,6 +1027,7 @@ class TableIngestionTarget:
             or None,
             transform_script_path=json_decamelized.get("transform_script_path"),
             write_mode=json_decamelized.get("write_mode"),
+            storage=json_decamelized.get("storage"),
             batch_size=json_decamelized.get("batch_size"),
             sql_source_fetch_chunk_size=json_decamelized.get(
                 "sql_source_fetch_chunk_size"

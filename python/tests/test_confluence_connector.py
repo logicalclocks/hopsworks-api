@@ -69,6 +69,29 @@ def test_an_update_sends_the_token_only_when_set_locally():
     assert "ATATT" not in repr(sc)
 
 
+def test_a_service_account_sends_its_client_secret_only_when_set_locally():
+    sc = storage_connector.StorageConnector.from_response_json(
+        {
+            **READ_RESPONSE,
+            "username": None,
+            "authMethod": "SERVICE_ACCOUNT_OAUTH",
+            "clientId": "sa-client",
+        }
+    )
+    assert (sc.auth_method, sc.client_id) == ("SERVICE_ACCOUNT_OAUTH", "sa-client")
+    payload = sc.to_dict()
+    assert (payload["authMethod"], payload["clientId"]) == (
+        "SERVICE_ACCOUNT_OAUTH",
+        "sa-client",
+    )
+    assert "clientSecret" not in payload and "token" not in payload
+    sc.set_credentials("sa-secret")
+    payload = sc.to_dict()
+    assert payload["clientSecret"] == "sa-secret"
+    assert "token" not in payload
+    assert "sa-secret" not in repr(sc)
+
+
 def test_get_spaces_follows_the_cursor(mocker):
     get = mocker.patch(
         f"{API}._get_confluence_spaces",
