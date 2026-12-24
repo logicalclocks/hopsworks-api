@@ -865,9 +865,10 @@ class Engine:
                 # Drop only the rows whose TTL has passed by any clock Hopsworks may have now: the driver's clock can be
                 # skewed, and OnlineFS, which keeps time with the cluster, drops a row whose TTL has passed.
                 server_now, uncertainty = client._server_time()
-                ttl_threshold = lit(int(server_now - uncertainty) - feature_group.ttl)
+                ttl_threshold = lit(server_now - uncertainty - feature_group.ttl)
+                # A double keeps the fraction of the second, which decides for an event time in the cutoff's second.
                 dataframe = dataframe.filter(
-                    col(event_time).cast("long") > ttl_threshold
+                    col(event_time).cast("double") > ttl_threshold
                 )
         else:
             # Keep only the last record per primary key.
