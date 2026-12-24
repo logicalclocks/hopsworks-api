@@ -14,7 +14,7 @@
 #   limitations under the License.
 #
 
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -86,13 +86,13 @@ class TestFeatureMonitoringConfigEngine:
         )
 
         # Act
-        time_before = datetime.now()
+        time_before = datetime.now(timezone.utc)
         config = config_engine._build_default_scheduled_statistics_config(
             name=DEFAULT_NAME,
             feature_names=["monitored_feature"],
             valid_feature_names=["monitored_feature"],
         )
-        time_after = datetime.now()
+        time_after = datetime.now(timezone.utc)
 
         # Assert
         assert config._feature_store_id == default_config._feature_store_id
@@ -154,12 +154,12 @@ class TestFeatureMonitoringConfigEngine:
         )
 
         # Act
-        time_before = datetime.now()
+        time_before = datetime.now(timezone.utc)
         config = config_engine._build_default_feature_monitoring_config(
             name=DEFAULT_NAME,
             valid_feature_names=["monitored_feature"],
         )
-        time_after = datetime.now()
+        time_after = datetime.now(timezone.utc)
 
         # Assert
         assert config._feature_store_id == default_config._feature_store_id

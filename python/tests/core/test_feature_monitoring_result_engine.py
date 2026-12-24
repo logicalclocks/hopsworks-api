@@ -14,7 +14,7 @@
 #   limitations under the License.
 #
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import dateutil
 import pytest
@@ -37,8 +37,6 @@ DEFAULT_DIFFERENCE = 6.5
 FEATURE_MONITORING_RESULT_CREATE_API = (
     "hsfs.core.feature_monitoring_result_api.FeatureMonitoringResultApi._create"
 )
-GET_JOB_API = "hsfs.core.job_api.JobApi.get"
-LAST_EXECUTION_API = "hsfs.core.job_api.JobApi.last_execution"
 HSFS_CLIENT_GET_INSTANCE = "hopsworks_common.client._get_instance"
 
 
@@ -125,8 +123,6 @@ class TestFeatureMonitoringResultEngine:
     def test_save_with_exception(self, mocker):
         # Arrange
         mocker.patch(HSFS_CLIENT_GET_INSTANCE)
-        mocker.patch(LAST_EXECUTION_API)
-        mocker.patch(GET_JOB_API)
         result_engine_save_mock = mocker.patch(
             "hsfs.core.feature_monitoring_result_engine.FeatureMonitoringResultEngine._save",
         )
@@ -137,14 +133,14 @@ class TestFeatureMonitoringResultEngine:
 
         # Act
         before_time = util._convert_event_time_to_timestamp(
-            datetime.now() - timedelta(seconds=1)
+            datetime.now(timezone.utc) - timedelta(seconds=1)
         )
         result_engine._save_with_exception(
             feature_monitoring_config_id=DEFAULT_CONFIG_ID,
             job_name=DEFAULT_JOB_NAME,
         )
         after_time = util._convert_event_time_to_timestamp(
-            datetime.now() + timedelta(seconds=1)
+            datetime.now(timezone.utc) + timedelta(seconds=1)
         )
 
         # Assert
@@ -156,11 +152,53 @@ class TestFeatureMonitoringResultEngine:
 
     # Build result
 
+    def test_build_feature_monitoring_result_names_its_own_execution(
+        self, mocker, monkeypatch
+    ):
+        # Arrange
+        mocker.patch(HSFS_CLIENT_GET_INSTANCE)
+        monkeypatch.setenv("HOPSWORKS_JOB_EXECUTION_ID", "14364")
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+
+        # Act
+        result = result_engine._build_feature_monitoring_result(
+            feature_monitoring_config_id=DEFAULT_CONFIG_ID,
+            feature_statistics_results=None,
+        )
+
+        # Assert
+        assert result._execution_id == 14364
+
+    @pytest.mark.parametrize("value", [None, "", "not-a-number"])
+    def test_build_feature_monitoring_result_outside_a_job(
+        self, mocker, monkeypatch, value
+    ):
+        # Arrange
+        mocker.patch(HSFS_CLIENT_GET_INSTANCE)
+        if value is None:
+            monkeypatch.delenv("HOPSWORKS_JOB_EXECUTION_ID", raising=False)
+        else:
+            monkeypatch.setenv("HOPSWORKS_JOB_EXECUTION_ID", value)
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+
+        # Act
+        result = result_engine._build_feature_monitoring_result(
+            feature_monitoring_config_id=DEFAULT_CONFIG_ID,
+            feature_statistics_results=None,
+        )
+
+        # Assert
+        assert result._execution_id == 0
+
     def test_build_feature_monitoring_result_no_statistics(self, mocker):
         # Arrange
         mocker.patch(HSFS_CLIENT_GET_INSTANCE)
-        mocker.patch(LAST_EXECUTION_API)
-        mocker.patch(GET_JOB_API)
         result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
             feature_store_id=DEFAULT_FEATURE_STORE_ID,
             feature_group_id=DEFAULT_FEATURE_GROUP_ID,
@@ -168,15 +206,14 @@ class TestFeatureMonitoringResultEngine:
 
         # Act
         before_time = util._convert_event_time_to_timestamp(
-            datetime.now() - timedelta(seconds=1)
+            datetime.now(timezone.utc) - timedelta(seconds=1)
         )
         result = result_engine._build_feature_monitoring_result(
             feature_monitoring_config_id=DEFAULT_CONFIG_ID,
             feature_statistics_results=None,
-            job_name=DEFAULT_JOB_NAME,
         )
         after_time = util._convert_event_time_to_timestamp(
-            datetime.now() + timedelta(seconds=1)
+            datetime.now(timezone.utc) + timedelta(seconds=1)
         )
 
         # Assert
