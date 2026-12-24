@@ -22,6 +22,7 @@ Authentication is handled automatically via the Hopsworks Superset login endpoin
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -38,6 +39,28 @@ if TYPE_CHECKING:
 SUPERSET_SERVICE_NAME = "app.superset.service"
 SUPERSET_PORT = 8088
 SUPERSET_BASE_PATH = "/hopsworks-api/superset"
+
+_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+# <catalog>.<schema>.<table> whose schema is unquoted and starts with a digit: Trino reads
+# `.17eb...` as a number, and Superset answers the dataset POST with a bare 500 "Fatal error".
+_DIGIT_SCHEMA = re.compile(
+    r'(?<![\w."])((?:"[^"]+"|[A-Za-z_]\w*))\.(\d\w*)\.("[^"]+"|[A-Za-z_]\w*)'
+)
+
+
+def _check_schema_quotes(sql: str | None) -> None:
+    """Refuse SQL that names a digit-leading schema without double quotes, naming the quoted form."""
+    if not sql:
+        return
+    found = _DIGIT_SCHEMA.findall(_STRING_LITERAL.sub("''", sql))
+    if found:
+        fixes = ", ".join(
+            dict.fromkeys(f'{c}."{s}".{t} for {c}.{s}.{t}' for c, s, t in found)
+        )
+        raise ValueError(
+            "A schema name that starts with a digit goes in double quotes in the SQL: "
+            f"write {fixes}."
+        )
 
 
 @public("hopsworks.core.superset_api.SupersetApi")
@@ -239,6 +262,7 @@ class SupersetApi:
         Returns:
             The created dataset as a dict (Superset API response).
         """
+        _check_schema_quotes(sql)
         payload: dict[str, Any] = {
             "database": database_id,
             "table_name": table_name,
@@ -289,6 +313,7 @@ class SupersetApi:
         Returns:
             The updated dataset as a dict.
         """
+        _check_schema_quotes(kwargs.get("sql"))
         return self._request("PUT", f"/api/v1/dataset/{dataset_id}", json_data=kwargs)
 
     @public
