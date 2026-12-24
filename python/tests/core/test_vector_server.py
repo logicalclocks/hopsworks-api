@@ -55,6 +55,7 @@ class TestVectorServer:
         # request-parameter list with None and raise TypeError, which reached
         # clients as TRANSFORMATION_FAILED on every prediction.
         server = VectorServer.__new__(VectorServer)
+        server._ronsql_statements = []
         server._feature_view_logging_enabled = True
         server._fetch_inference_helpers_for_transformations = False
         server._root_feature_group = SimpleNamespace(event_time="event_time")
@@ -174,6 +175,60 @@ class TestVectorServer:
         server._setup_rest_client_and_engine(entity, reset_rest_client=True)
 
         singleton.assert_called_once_with(transport=None, optional_config=None)
+
+    # `default_client` is the only argument that carries the request for a client:
+    # init_rest_client defaults to False, so naming "rest" used to fall through to the
+    # sql branch and serve every read over SQL with no error and no warning.
+    def test_default_client_rest_initialises_the_rest_client(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=False, init_sql_client=None, default_client="rest"
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_REST_CLIENT
+        assert server._init_rest_client is True
+        # brought along so a read the REST client refuses has a client
+        # to fall back to
+        assert server._init_sql_client is True
+
+    def test_default_client_rest_respects_an_explicitly_declined_sql_client(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=False, init_sql_client=False, default_client="rest"
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_REST_CLIENT
+        assert server._init_rest_client is True
+        assert server._init_sql_client is False
+
+    def test_default_client_defaults_to_sql(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=False, init_sql_client=None, default_client=None
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_SQL_CLIENT
+        assert server._init_sql_client is True
+
+    def test_default_client_sql_is_unchanged(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=True, init_sql_client=True, default_client="sql"
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_SQL_CLIENT
+
+    def test_no_client_at_all_still_raises(self):
+        server = VectorServer(1, [])
+
+        with pytest.raises(ValueError, match="At least one of the clients"):
+            server._set_default_client(
+                init_rest_client=False, init_sql_client=False, default_client=None
+            )
 
     @pytest.mark.parametrize(
         "timestamp_value, expected",
@@ -399,6 +454,20 @@ class TestRequestParametersAreRequestLocal:
         assert merged == {"a": 0, "b": False, "c": "", "factor": 1}
 
 
+class TestValueHandlersOfCollectFeatures:
+    def test_a_collect_feature_has_no_decoder_to_apply(self):
+        # complex, like a stored array, but folded by the client
+        server = VectorServer.__new__(VectorServer)
+        server._feature_to_handle_if_sql = {"events_collect", "tags"}
+        server._return_feature_value_handlers = {"tags": lambda value: value.upper()}
+
+        row = server._apply_return_value_handlers(
+            {"events_collect": [], "tags": "a"}, client="sql"
+        )
+
+        assert row == {"events_collect": [], "tags": "A"}
+
+
 class TestReadDeadline:
     """A caller's deadline reaches the dispatcher, which is where the wait was."""
 
@@ -408,6 +477,7 @@ class TestReadDeadline:
         client = OnlineStoreSqlClient.__new__(OnlineStoreSqlClient)
         client._async_task_thread = mocker.Mock()
         client._async_task_thread._submit.return_value = {}
+        client._scan_prepared_statements = {}
         client._prepared_statements = {}
         client._parametrised_prepared_statements = {
             OnlineStoreSqlClient.SINGLE_VECTOR_KEY: {},
@@ -457,6 +527,7 @@ class TestNativeAsyncLookup:
             return_value=mocker.MagicMock(),
         )
         server._fetch_inference_helpers_for_transformations = False
+        server._ronsql_statements = []
         return server, sql
 
     def test_the_batch_driver_awaits_the_sql_client(self, mocker):
@@ -708,6 +779,7 @@ class TestRestProjectionEquivalence:
             )
         )
         server._on_demand_feature_names = []
+        server._ronsql_statements = []
         mocker.patch.object(
             server, "_which_client_and_ensure_initialised", return_value="rest"
         )
@@ -1013,6 +1085,7 @@ class TestSqlClientLifecycle:
         mocker.patch.object(server, "_init_transformation")
         mocker.patch.object(server, "_set_return_feature_value_handlers")
         mocker.patch.object(server, "_setup_rest_client_and_engine")
+        mocker.patch.object(server, "_get_ronsql_statements", return_value=[])
         server._init_serving(
             entity,
             training_dataset_version=1,
@@ -1192,3 +1265,72 @@ class TestSqlClientLifecycle:
 
         # The collection may also finalize clients that earlier tests left behind.
         assert [call for call in close.call_args_list if call.args[0] is client] == []
+
+
+class TestBatchLoggingMetaData:
+    """Logging metadata must stay aligned with the entries it describes.
+
+    `_get_feature_vectors` appends one serving-key entry per row and one
+    request-parameter entry per row; the feature logger zips them.
+    """
+
+    def _server(self, mocker, entries, captured):
+        """A VectorServer stubbed down to the batch assembly path under test."""
+        server = VectorServer.__new__(VectorServer)
+        server._feature_view_logging_enabled = True
+        server._inference_helper_col_name = []
+        server._fetch_inference_helpers_for_transformations = False
+        server._root_feature_group = SimpleNamespace(event_time="event_time")
+
+        mocker.patch.object(
+            server, "_which_client_and_ensure_initialised", return_value="sql"
+        )
+        mocker.patch.object(server, "_raise_transformation_warnings", return_value=None)
+        # Every entry validates to itself, so none is skipped.
+        mocker.patch.object(
+            server, "_validate_entry", side_effect=lambda entry, **k: entry
+        )
+        # sql_client is a read-only property, so patch it on the class.
+        mocker.patch.object(
+            VectorServer,
+            "sql_client",
+            new_callable=PropertyMock,
+            return_value=SimpleNamespace(
+                _get_batch_feature_vectors=lambda *a, **k: ([{} for _ in entries], None)
+            ),
+        )
+
+        mocker.patch.object(
+            server, "_prepare_row", side_effect=lambda result_dict, **_: result_dict
+        )
+        mocker.patch.object(
+            server,
+            "_assemble_rows",
+            side_effect=lambda rows, *a, **k: [[1]] * len(rows),
+        )
+
+        def capture(vectors, **kwargs):
+            captured["meta"] = kwargs.get("logging_meta_data")
+            return vectors
+
+        mocker.patch.object(
+            server, "_handle_feature_vector_return_type", side_effect=capture
+        )
+        return server
+
+    def test_dict_request_parameters_are_broadcast_per_row(self, mocker):
+        entries = [{"user_id": 1}, {"user_id": 2}]
+        captured = {}
+        server = self._server(mocker, entries, captured)
+
+        server._get_feature_vectors(
+            entries=entries,
+            passed_features=[],
+            vector_db_features=[],
+            request_parameters={"now": 5},
+            logging_data=True,
+        )
+
+        meta = captured["meta"]
+        assert meta.request_parameters == [{"now": 5}, {"now": 5}]
+        assert len(meta.request_parameters) == len(meta.serving_keys) == len(entries)

@@ -17,6 +17,7 @@ import concurrent.futures
 import json
 import threading
 import time
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 import requests
@@ -742,3 +743,25 @@ class TestTheDeadlineHoldsAgainstASteadyServer:
         assert time.monotonic() - started < 0.3, (
             "the body kept the call past its deadline"
         )
+
+
+class TestDatetimeEncoding:
+    """The REST server parses a timestamp key from a UTC string."""
+
+    def test_datetimes_are_sent_as_utc_strings(self):
+        east = timezone(timedelta(hours=2))
+        payload = {
+            "aware": datetime(2026, 9, 8, 14, 0, 0, 5000, tzinfo=east),
+            "naive": datetime(2026, 9, 8, 14, 0),
+            "day": date(2026, 9, 8),
+        }
+
+        encoded = json.dumps(
+            payload, cls=online_store_rest_client_api.NpDatetimeEncoder
+        )
+
+        assert json.loads(encoded) == {
+            "aware": "2026-09-08 12:00:00.005000",
+            "naive": "2026-09-08 14:00:00",
+            "day": "2026-09-08",
+        }

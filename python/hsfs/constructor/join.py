@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import humps
 from hopsworks_apigen import public
 from hsfs import util
 from hsfs.constructor import query
@@ -64,7 +63,7 @@ class Join:
 
     @classmethod
     def from_response_json(cls, json_dict: dict[str, Any]) -> Join:
-        json_decamelized = humps.decamelize(json_dict)
+        json_decamelized = query._decamelize_queries(json_dict)
 
         return cls(
             query=query.Query.from_response_json(json_decamelized["query"]),

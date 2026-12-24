@@ -19,14 +19,16 @@ import asyncio
 import contextlib
 import json
 import logging
-import re
 import weakref
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core import variable_api
 from hopsworks_common.util import AsyncTask, AsyncTaskThread
 from hsfs import util
 from hsfs.core import (
+    entity_key,
     feature_view_api,
     storage_connector_api,
     training_dataset_api,
@@ -93,6 +95,41 @@ def _opened(opening):
     return opening.result()
 
 
+def _utc_naive(value: Any) -> Any:
+    """A serving-key value as the driver returns it: the online store keeps timestamps in UTC without an offset.
+
+    The driver binds an aware datetime without converting it, and it never equals the naive one a row carries.
+    """
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+async def _gather_or_cancel(*coroutines, timeout: float | None = None) -> list[Any]:
+    """`asyncio.gather` that leaves nothing running when one of the reads fails or the timeout passes.
+
+    The task thread retries a read that lost its connection, and the siblings of the failed attempt would hold the pool's connections against it.
+    """
+    tasks = [asyncio.ensure_future(coroutine) for coroutine in coroutines]
+    gathered = asyncio.gather(*tasks)
+    try:
+        return await asyncio.wait_for(gathered, timeout=timeout)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        # `gathered` as well: asyncio logs the error of a future that nobody asked for.
+        await asyncio.gather(*tasks, gathered, return_exceptions=True)
+        raise
+
+
+def _scan_specs(scan_executions: dict[int, tuple]) -> dict[int, tuple]:
+    """What `_execute_batch_reads` needs of each per-entry scan: its statement and its binds."""
+    return {
+        index: (statement, unique_binds)
+        for index, (statement, unique_binds, _) in scan_executions.items()
+    }
+
+
 def _running_loop():
     try:
         return asyncio.get_running_loop()
@@ -101,6 +138,19 @@ def _running_loop():
 
 
 class OnlineStoreSqlClient:
+    # Alias of the ROW_NUMBER column the backend adds to a collect (most recent N rows per
+    # entity) prepared statement. It is dropped when folding the N rows into list features.
+    COLLECT_RANK_ALIAS = "hopsworks_collect_rank"
+    # collect batch scans (review X9): extra pool connections so per-entry scans run
+    # concurrently (a collect-only view would otherwise serialize on a one-connection
+    # pool), and the per-wave task bound that caps in-flight cursors for large batches
+    _COLLECT_SCAN_POOL_SIZE = 8
+    _COLLECT_SCAN_CHUNK = 64
+    # Bind-parameter name of an aggregation statement's trailing window bound.
+    WINDOW_BOUND_PARAM = "hw_window_bound"
+    # Bind-parameter name of a collect statement's rank cap (<= collect N; scans narrow it).
+    RANK_CAP_PARAM = "hw_rank_cap"
+
     BATCH_HELPER_KEY = "batch_helper_column"
     SINGLE_HELPER_KEY = "single_helper_column"
     BATCH_VECTOR_KEY = "batch_feature_vectors"
@@ -131,6 +181,26 @@ class OnlineStoreSqlClient:
 
         self._prefix_by_serving_index = None
         self._pkname_by_serving_index = None
+        # prepared_statement_index -> collect N (None when the statement is a regular point read)
+        self._collect_n_by_serving_index: dict[int, int] = {}
+        self._collect_name_by_serving_index: dict[int, str] = {}
+        # prepared_statement_index -> aggregation window seconds, for statements whose
+        # trailing ? is the window's lower bound (bound at read time from client UTC)
+        self._aggregate_window_by_serving_index: dict[int, int] = {}
+        # prepared_statement_index -> collect N, for statements whose trailing ? caps
+        # the rank filter (folds bind N; scans narrow to min(limit, N))
+        self._rank_cap_by_serving_index: dict[int, int] = {}
+        # statement label -> prepared_statement_index -> direct single-entity scan
+        # statement (ORDER BY order_col DESC LIMIT ?), preferred over the windowed
+        # collect statement by _get_scan_rows and the single-vector fold. Keyed per
+        # label because each label's scan projects that label's columns (a logging
+        # variant's scan carries helper columns the plain vector must not return).
+        # Empty for backends predating the field.
+        self._scan_prepared_statements: dict[str, dict[int, Any]] = {}
+        # prepared_statement_index -> collect_ascending, to order direct-scan output
+        self._collect_ascending_by_serving_index: dict[int, bool] = {}
+        # prepared_statement_index -> prefixed aggregate output names (empty-set defaults)
+        self._aggregate_names_by_serving_index: dict[int, list[str]] = {}
         self._serving_key_by_serving_index: dict[str, ServingKey] = {}
         self._serving_keys: set[ServingKey] = set(serving_keys or [])
 
@@ -271,6 +341,13 @@ class OnlineStoreSqlClient:
             _logger.debug(
                 "Fetch and reset prepared statements and external as user may be re-initialising with different parameters"
             )
+        # derived bind/statement state is rebuilt below; a re-initialization must
+        # not inherit entries from the previous statement set (a stale window or
+        # rank-cap index would mis-bind the new statements)
+        self._aggregate_window_by_serving_index = {}
+        self._rank_cap_by_serving_index = {}
+        self._parametrised_prepared_statements = {}
+        self._scan_prepared_statements = {}
         self._fetch_prepared_statements(
             entity,
             inference_helper_columns,
@@ -291,7 +368,9 @@ class OnlineStoreSqlClient:
                 _logger.debug(f"Parametrize prepared statements for key {key}")
             self._parametrised_prepared_statements[key] = (
                 self._parametrize_prepared_statements(
-                    self.prepared_statements[key], batch=key.startswith("batch")
+                    self.prepared_statements[key],
+                    batch=key.startswith("batch"),
+                    label=key,
                 )
             )
 
@@ -308,6 +387,36 @@ class OnlineStoreSqlClient:
             statement.prepared_statement_index: statement.prefix
             for statement in prepared_statements
         }
+        self._collect_n_by_serving_index = {
+            statement.prepared_statement_index: statement.collect_n
+            for statement in prepared_statements
+            if statement.collect_n is not None
+        }
+        # v2 C1: the feature-view feature name (prefix applied, like every other column
+        # alias in the statement) that the collect rows fold into as a list of structs.
+        self._collect_name_by_serving_index = {
+            statement.prepared_statement_index: (statement.prefix or "")
+            + statement.collect_feature_name
+            for statement in prepared_statements
+            if statement.collect_n is not None
+            and statement.collect_feature_name is not None
+        }
+        self._collect_ascending_by_serving_index = {
+            statement.prepared_statement_index: bool(
+                getattr(statement, "collect_ascending", False)
+            )
+            for statement in prepared_statements
+            if statement.collect_n is not None
+        }
+        # aggregate output names, for synthesizing the empty-set defaults an entity
+        # missed by the batch GROUP BY would have received from the single statement
+        self._aggregate_names_by_serving_index = {
+            statement.prepared_statement_index: list(
+                getattr(statement, "aggregate_feature_names", None) or []
+            )
+            for statement in prepared_statements
+            if getattr(statement, "aggregate_feature_names", None)
+        }
         self._feature_name_order_by_psp = {
             statement.prepared_statement_index: {
                 param.name: param.index
@@ -317,6 +426,9 @@ class OnlineStoreSqlClient:
         }
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug("Build serving keys by PreparedStatementParameter.index")
+        # rebuild from scratch: the additive loop below would otherwise duplicate
+        # every serving key on re-initialization
+        self._serving_key_by_serving_index = {}
         for sk in self._serving_keys:
             self.serving_key_by_serving_index[sk.join_index] = (
                 self.serving_key_by_serving_index.get(sk.join_index, []) + [sk]
@@ -338,24 +450,83 @@ class OnlineStoreSqlClient:
                     ),
                 )
 
+    @staticmethod
+    def _statement_text(query: str) -> str:
+        # sql.text() reads a colon in a filter literal as a bind parameter unless it is escaped
+        return str(query).replace("\n", " ").replace(":", "\\:")
+
     def _parametrize_prepared_statements(
         self,
         prepared_statements: list[ServingPreparedStatement],
         batch: bool,
+        label: str = SINGLE_VECTOR_KEY,
     ) -> dict[int, sql.text]:
         prepared_statements_dict = {}
         for prepared_statement in prepared_statements:
             if prepared_statement.feature_group_id in self._skip_fg_ids:
                 continue
-            query_online = str(prepared_statement.query_online).replace("\n", " ")
+            serving_keys = self.serving_key_by_serving_index.get(
+                prepared_statement.prepared_statement_index
+            )
+            if serving_keys and not {
+                param.name for param in prepared_statement.prepared_statement_parameters
+            } <= {sk.feature_name for sk in serving_keys}:
+                # A feature group that contributes labels only keeps just the serving keys that other joins take from it, and they do not address a row of its own.
+                continue
+            query_online = self._statement_text(prepared_statement.query_online)
 
             if not batch:
                 for param in prepared_statement.prepared_statement_parameters:
                     query_online = self._parametrize_query(param.name, query_online)
-                query_online = sql.text(query_online)
             else:
                 query_online = self._parametrize_query("batch_ids", query_online)
-                query_online = sql.text(query_online)
+            if getattr(
+                prepared_statement, "aggregate_window", None
+            ) is not None and self._has_unquoted_placeholder(query_online):
+                # pushdown aggregation (FSTORE-2059): the trailing ? is the window's
+                # lower bound, bound at read time as now - window from the client's
+                # UTC clock — the same reference the RonSQL path substitutes, so the
+                # two serving paths share one clock. A backend predating the
+                # parameter inlines NOW(6) and leaves no marker here.
+                query_online = self._parametrize_query(
+                    self.WINDOW_BOUND_PARAM, query_online
+                )
+                self._aggregate_window_by_serving_index[
+                    prepared_statement.prepared_statement_index
+                ] = prepared_statement.aggregate_window
+            if getattr(
+                prepared_statement, "collect_n", None
+            ) is not None and self._has_unquoted_placeholder(query_online):
+                # collect (most recent N rows per entity): the trailing ? caps the
+                # rank filter. Vector folds bind the full collect N; scan_vectors
+                # narrows it to min(limit, N) so MySQL stops returning rows the
+                # caller would discard. A backend predating the parameter inlines
+                # the N literal and leaves no marker here.
+                query_online = self._parametrize_query(
+                    self.RANK_CAP_PARAM, query_online
+                )
+                self._rank_cap_by_serving_index[
+                    prepared_statement.prepared_statement_index
+                ] = prepared_statement.collect_n
+            scan_query = getattr(prepared_statement, "query_online_scan", None)
+            if not batch and scan_query:
+                # direct single-entity scan (backward ordered-index read stopping at
+                # the cap): same pk markers, then the trailing LIMIT ? binds through
+                # the same rank-cap parameter. Serves scan_vectors and the
+                # single-vector collect fold.
+                scan_query = self._statement_text(scan_query)
+                for param in prepared_statement.prepared_statement_parameters:
+                    scan_query = self._parametrize_query(param.name, scan_query)
+                scan_query = self._parametrize_query(self.RANK_CAP_PARAM, scan_query)
+                self._scan_prepared_statements.setdefault(label, {})[
+                    prepared_statement.prepared_statement_index
+                ] = sql.text(scan_query)
+                self._rank_cap_by_serving_index.setdefault(
+                    prepared_statement.prepared_statement_index,
+                    prepared_statement.collect_n,
+                )
+            query_online = sql.text(query_online)
+            if batch:
                 query_online = query_online.bindparams(
                     batch_ids=bindparam("batch_ids", expanding=True)
                 )
@@ -387,11 +558,10 @@ class OnlineStoreSqlClient:
 
         if not self._async_task_thread:
             # Create the async event thread if it is not already running and start it.
-            statements = len(self._prepared_statements[self.SINGLE_VECTOR_KEY])
             self._async_task_thread = AsyncTaskThread(
                 connection_pool_initializer=self._get_connection_pool,
                 connection_test=self._test_connection,
-                connection_pool_params=(statements,),
+                connection_pool_params=self._connection_pool_params(),
                 # One in-flight read per pooled connection: queueing more only
                 # moves the wait from the loop to the pool. It is the pool's own
                 # size, not the number of prepared statements, because a caller
@@ -399,10 +569,25 @@ class OnlineStoreSqlClient:
                 # coincide only when the pool is left at its default, and a view
                 # over one feature group would otherwise read one at a time no
                 # matter what the connection options said.
-                max_concurrent_tasks=self._connection_pool_size(statements),
+                max_concurrent_tasks=self._connection_pool_size(
+                    self._connection_pool_params()[-1]
+                ),
                 is_connection_error=_is_connection_error,
             )
             self._async_task_thread.start()
+
+    def _connection_pool_params(self) -> tuple[int, ...]:
+        """The pool's default minimum size and, when it differs, its default maximum.
+
+        The minimum is one connection per statement (the single-vector fan-out).
+        Collect statements add per-entry batch scans, so the maximum is raised to let
+        those run concurrently instead of serializing on a one-connection pool (review
+        X9). User minsize/maxsize options win.
+        """
+        statements = len(self._prepared_statements[self.SINGLE_VECTOR_KEY])
+        if self._collect_n_by_serving_index:
+            return statements, max(statements, self._COLLECT_SCAN_POOL_SIZE)
+        return (statements,)
 
     def _connection_pool_size(self, default_size: int) -> int:
         """How many connections the pool will hold, which is how many reads can run."""
@@ -441,6 +626,9 @@ class OnlineStoreSqlClient:
         return self._single_vector_result(
             entry,
             self.parametrised_prepared_statements[key],
+            # collect statements execute the label's direct scan when the backend
+            # provides one, bounding the read at N instead of ranking all history
+            scan_statements=self._scan_prepared_statements.get(key),
             timeout=timeout,
         )
 
@@ -464,6 +652,7 @@ class OnlineStoreSqlClient:
         return await self._single_vector_result_async(
             entry,
             self.parametrised_prepared_statements[key],
+            scan_statements=self._scan_prepared_statements.get(key),
         )
 
     def _get_batch_feature_vectors(
@@ -491,13 +680,22 @@ class OnlineStoreSqlClient:
         """
         if logging_data:
             key = self.BATCH_LOGGING_VECTOR_KEY
+            scan_label = self.SINGLE_LOGGING_VECTOR_KEY
         elif feature_vector_with_inference_helpers:
             key = self.BATCH_VECTOR_WITH_INFERENCE_HELPERS_KEY
+            scan_label = self.SINGLE_VECTOR_WITH_INFERENCE_HELPERS_KEY
         else:
             key = self.BATCH_VECTOR_KEY
+            scan_label = self.SINGLE_VECTOR_KEY
         return self._batch_vector_results(
             entries,
             self.parametrised_prepared_statements[key],
+            # collect statements run one direct scan per entry (bounded by the
+            # connection pool) instead of the windowed IN plan, which reads and
+            # ranks the WHOLE history of every entity in the list. The scan
+            # statement is single-entity, so it lives under the matching
+            # single-vector label (statement indexes align across labels).
+            scan_statements=self._scan_prepared_statements.get(scan_label),
             timeout=timeout,
         )
 
@@ -514,13 +712,17 @@ class OnlineStoreSqlClient:
         """
         if logging_data:
             key = self.BATCH_LOGGING_VECTOR_KEY
+            scan_label = self.SINGLE_LOGGING_VECTOR_KEY
         elif feature_vector_with_inference_helpers:
             key = self.BATCH_VECTOR_WITH_INFERENCE_HELPERS_KEY
+            scan_label = self.SINGLE_VECTOR_WITH_INFERENCE_HELPERS_KEY
         else:
             key = self.BATCH_VECTOR_KEY
+            scan_label = self.SINGLE_VECTOR_KEY
         return await self._batch_vector_results_async(
             entries,
             self.parametrised_prepared_statements[key],
+            scan_statements=self._scan_prepared_statements.get(scan_label),
         )
 
     def _get_inference_helper_vector(self, entry: dict[str, Any]) -> dict[str, Any]:
@@ -551,10 +753,90 @@ class OnlineStoreSqlClient:
             entries, self.parametrised_prepared_statements[self.BATCH_HELPER_KEY]
         )
 
+    def _get_scan_rows(
+        self, entry: dict[str, Any], limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Return the most-recent rows of the collect feature group(s) for one entity.
+
+        This is the row-level (un-folded) view of the collect operation used by
+        `FeatureView.scan_vectors`: the online query already orders by the collect order
+        column and caps at the feature view's collect N, so this returns up to N rows per
+        collect feature group, newest-first, with the internal rank column dropped.
+        Only the collect statements execute (the point-read and aggregate statements
+        contribute nothing to scan output), and `limit` narrows the statement's rank
+        cap to min(limit, N) so MySQL stops returning rows the caller would discard
+        (statements from a backend predating the rank-cap parameter return N rows and
+        are sliced here instead).
+
+        Parameters:
+            entry: Entity-key values (e.g. {"user_id": 123}).
+            limit: Optional cap on the number of rows returned (<= the FV collect N).
+
+        Returns:
+            A list of row dicts (feature name -> value), newest-first.
+        """
+        collect_statements = {
+            index: statement
+            for index, statement in self.parametrised_prepared_statements[
+                self.SINGLE_VECTOR_KEY
+            ].items()
+            if self._collect_n_by_serving_index.get(index) is not None
+        }
+        if not collect_statements:
+            raise FeatureStoreException(
+                "This feature view has no collected feature group, so only the REST "
+                "client can serve scan_vectors: pass force_rest_client=True."
+            )
+        for index in collect_statements:
+            for sk in self.serving_key_by_serving_index.get(index, []):
+                if self._entry_serving_key_value(entry, sk) is None:
+                    raise FeatureStoreException(
+                        f"Missing entity key '{sk.required_serving_key}' in entry for the collect scan."
+                    )
+        if len(collect_statements) > 1:
+            # a flat row list over several collect sources is ambiguous, and a
+            # global limit would silently drop later sources
+            raise FeatureStoreException(
+                "scan_vectors is ambiguous for a feature view with multiple "
+                "collect feature groups; read each feature group's rows "
+                "directly, or use get_feature_vector for the folded features."
+            )
+        # prefer the direct scan statements (backward ordered-index read stopping
+        # at the cap) over the windowed plan, which ranks the whole entity history
+        scan_statements = self._scan_prepared_statements.get(self.SINGLE_VECTOR_KEY, {})
+        direct = {
+            index: scan_statements[index]
+            for index in collect_statements
+            if index in scan_statements
+        }
+        rows = self._single_vector_result(
+            entry,
+            direct or collect_statements,
+            raw_rows=True,
+            scan_limit=limit,
+        )
+        if direct:
+            # the direct statement returns newest-first; the windowed one already
+            # carries the feature view's output order
+            for index in direct:
+                if self._collect_ascending_by_serving_index.get(index):
+                    rows = list(reversed(rows))
+        return rows[:limit] if limit is not None else rows
+
     def _single_statements(
-        self, entry: dict[str, Any], prepared_statement_objects: dict[int, sql.text]
+        self,
+        entry: dict[str, Any],
+        prepared_statement_objects: dict[int, sql.text],
+        scan_limit: int | None = None,
+        scan_statements: dict[int, sql.text] | None = None,
     ):
-        """Bind the entry to the prepared statements this lookup needs."""
+        """Bind the entry to the prepared statements this lookup needs.
+
+        `scan_limit` narrows the collect statements' rank-cap bind to min(scan_limit, N).
+        `scan_statements` substitutes the direct single-entity scan for the matching
+        statement indexes: the backward ordered-index read stops at the rank cap
+        instead of ranking the entity's whole history, and the rows fold identically.
+        """
         if all(isinstance(val, list) for val in entry.values()):
             raise ValueError(
                 "Entry is expected to be single value per primary key. "
@@ -567,14 +849,24 @@ class OnlineStoreSqlClient:
         serving_vector = {}
         bind_entries = {}
         prepared_statement_execution = {}
+        # one UTC reference for every aggregation window in this read, shared with
+        # what the RonSQL path would substitute (naive UTC, microseconds preserved — X2-R14)
+        window_reference = (
+            datetime.now(timezone.utc).replace(tzinfo=None)
+            if self._aggregate_window_by_serving_index
+            else None
+        )
         for prepared_statement_index in prepared_statement_objects:
+            if prepared_statement_index not in self.serving_key_by_serving_index:
+                # a feature group that contributes labels only, as in the batch
+                continue
             pk_entry = {}
             next_statement = False
             for sk in self.serving_key_by_serving_index[prepared_statement_index]:
                 if sk.required_serving_key not in entry:
                     # Check if there is any entry matched with feature name.
                     if sk.feature_name in entry:
-                        pk_entry[sk.feature_name] = entry[sk.feature_name]
+                        pk_entry[sk.feature_name] = _utc_naive(entry[sk.feature_name])
                     else:
                         # User did not provide the necessary serving keys, we expect they have
                         # provided the necessary features as passed_features.
@@ -582,42 +874,173 @@ class OnlineStoreSqlClient:
                         next_statement = True
                         break
                 else:
-                    pk_entry[sk.feature_name] = entry[sk.required_serving_key]
+                    pk_entry[sk.feature_name] = _utc_naive(
+                        entry[sk.required_serving_key]
+                    )
             if next_statement:
                 continue
-            bind_entries[prepared_statement_index] = pk_entry
-            prepared_statement_execution[prepared_statement_index] = (
-                prepared_statement_objects[prepared_statement_index]
+            serving_vector.update(self._history_keys(prepared_statement_index, entry))
+            window = self._aggregate_window_by_serving_index.get(
+                prepared_statement_index
             )
+            if window is not None:
+                pk_entry[self.WINDOW_BOUND_PARAM] = window_reference - timedelta(
+                    seconds=window
+                )
+            rank_cap = self._rank_cap_by_serving_index.get(prepared_statement_index)
+            if rank_cap is not None:
+                pk_entry[self.RANK_CAP_PARAM] = (
+                    rank_cap if scan_limit is None else min(scan_limit, rank_cap)
+                )
+            bind_entries[prepared_statement_index] = pk_entry
+            statement = prepared_statement_objects[prepared_statement_index]
+            if scan_statements is not None and prepared_statement_index in (
+                scan_statements
+            ):
+                # collect fold: the direct scan stops at the rank cap instead of
+                # ranking the whole history; the windowed statement stays the
+                # old-backend fallback (no scan statement -> no substitution)
+                statement = scan_statements[prepared_statement_index]
+            prepared_statement_execution[prepared_statement_index] = statement
 
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
-                f"Executing prepared statements for serving vector with entries: {bind_entries}"
+                f"Executing prepared statements {sorted(prepared_statement_execution)} "
+                f"binding {[sorted(binds) for binds in bind_entries.values()]}"
             )
         return serving_vector, bind_entries, prepared_statement_execution
 
-    @staticmethod
-    def _stitch_single_result(serving_vector, results_dict):
-        """Fold the rows the statements returned into one serving vector."""
+    def _stitch_single_result(
+        self, serving_vector, results_dict, raw_rows=False, scan_statements=None
+    ):
+        """Fold the rows the statements returned into one serving vector.
+
+        The direct scans in `scan_statements` return newest-first, so an ascending collect is reversed before folding (the windowed statement carries its output order server-side).
+        """
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(f"Retrieved feature vectors: {results_dict}")
+            _logger.debug(
+                "Retrieved rows per statement: %s",
+                {key: len(rows) for key, rows in results_dict.items()},
+            )
             _logger.debug("Constructing serving vector from results")
+        if raw_rows:
+            # Return the un-folded rows of the collect statement(s) for this entity,
+            # newest-first, with the internal rank column dropped. Used by scan_vectors.
+            scan_rows: list[dict[str, Any]] = []
+            for key in results_dict:
+                if self._collect_n_by_serving_index.get(key) is None:
+                    continue
+                # the names of the collected structs' fields, as the REST client returns them
+                prefix = self.prefix_by_serving_index.get(key) or ""
+                for row in results_dict[key]:
+                    scan_rows.append(
+                        {
+                            col.removeprefix(prefix): val
+                            for col, val in dict(row).items()
+                            if col != self.COLLECT_RANK_ALIAS
+                        }
+                    )
+            return scan_rows
+
         for key in results_dict:
+            collect_n = self._collect_n_by_serving_index.get(key)
+            if collect_n is not None:
+                # collect feature group: fold the up-to-N rows into list-typed
+                # features. Statement columns carry the join prefix (the feature
+                # view's names), so entity keys match by prefixed name and struct
+                # fields strip the prefix back to the source names (review X3).
+                prefix = self.prefix_by_serving_index.get(key) or ""
+                pk_names = {
+                    prefix + sk.feature_name
+                    for sk in self.serving_key_by_serving_index.get(key, [])
+                }
+                rows = results_dict[key]
+                if (
+                    scan_statements is not None
+                    and key in scan_statements
+                    and self._collect_ascending_by_serving_index.get(key)
+                ):
+                    # the direct scan returns newest-first; an ascending collect
+                    # folds oldest-first (offline parity), which the windowed
+                    # statement orders server-side
+                    rows = list(reversed(rows))
+                serving_vector.update(
+                    self._fold_collect_rows(
+                        rows,
+                        pk_names,
+                        self._collect_name_by_serving_index.get(key),
+                        prefix=prefix,
+                    )
+                )
+                continue
             for row in results_dict[key]:
-                if _logger.isEnabledFor(logging.DEBUG):
-                    _logger.debug(f"Processing row: {row} for prepared statement {key}")
+                # row values are feature data: never logged, even at DEBUG
                 serving_vector.update(dict(row))
         return serving_vector
+
+    def _fold_collect_rows(
+        self,
+        rows: list[Any],
+        pk_names: set[str],
+        collect_feature_name: str | None,
+        prefix: str = "",
+    ) -> dict[str, Any]:
+        """Fold the up-to-N rows of a collect feature group into one feature dict.
+
+        Entity-key columns stay scalar (the entity id, identical across rows) under their
+        feature-view (prefixed) names; the remaining columns of each row become one struct
+        (dict) whose FIELD names are the source column names — the statement's join prefix
+        is stripped, because the persisted array<struct<...>> schema uses the raw source
+        names (review X3). The structs form a list ordered most-recent-first as returned
+        by the query, assigned to the single array<struct<...>> feature named
+        `collect_feature_name` (v2 Design Contract C1). The hopsworks_collect_rank helper
+        column is dropped.
+
+        When `collect_feature_name` is None (statement from a backend predating the
+        collapsed schema), each column folds into its own list instead, with nulls
+        preserved so the lists stay row-aligned.
+        """
+        folded: dict[str, Any] = {}
+        structs: list[dict[str, Any]] = []
+        for row in rows:
+            struct_row: dict[str, Any] = {}
+            for col, val in dict(row).items():
+                if col == self.COLLECT_RANK_ALIAS:
+                    continue
+                if col in pk_names:
+                    folded[col] = val
+                    continue
+                field = col[len(prefix) :] if prefix and col.startswith(prefix) else col
+                if collect_feature_name is None:
+                    folded.setdefault(field, []).append(val)
+                else:
+                    struct_row[field] = val
+            if collect_feature_name is not None:
+                structs.append(struct_row)
+        if collect_feature_name is not None:
+            folded[collect_feature_name] = structs
+        return folded
 
     def _single_vector_result(
         self,
         entry: dict[str, Any],
         prepared_statement_objects: dict[int, sql.text],
         timeout: float | None = None,
-    ) -> dict[str, Any]:
-        """Retrieve single vector with parallel queries using aiomysql engine."""
+        raw_rows: bool = False,
+        scan_limit: int | None = None,
+        scan_statements: dict[int, sql.text] | None = None,
+    ) -> dict[str, Any] | list[dict[str, Any]]:
+        """Retrieve single vector with parallel queries using aiomysql engine.
+
+        When `raw_rows` is True, return the collect feature group's rows as a list of dicts
+        (the un-folded scan result) instead of the assembled single feature vector.
+        `scan_limit` and `scan_statements` are described on [`_single_statements`][].
+        """
         serving_vector, bind_entries, prepared = self._single_statements(
-            entry, prepared_statement_objects
+            entry,
+            prepared_statement_objects,
+            scan_limit=scan_limit,
+            scan_statements=scan_statements,
         )
         results_dict = self._async_task_thread._submit(
             AsyncTask(
@@ -630,10 +1053,18 @@ class OnlineStoreSqlClient:
             ),
             timeout=timeout,
         )
-        return self._stitch_single_result(serving_vector, results_dict)
+        return self._stitch_single_result(
+            serving_vector,
+            results_dict,
+            raw_rows=raw_rows,
+            scan_statements=scan_statements,
+        )
 
     async def _single_vector_result_async(
-        self, entry: dict[str, Any], prepared_statement_objects: dict[int, sql.text]
+        self,
+        entry: dict[str, Any],
+        prepared_statement_objects: dict[int, sql.text],
+        scan_statements: dict[int, sql.text] | None = None,
     ) -> dict[str, Any]:
         """The same single vector, awaited on the caller's own event loop.
 
@@ -642,20 +1073,48 @@ class OnlineStoreSqlClient:
         time.
         """
         serving_vector, bind_entries, prepared = self._single_statements(
-            entry, prepared_statement_objects
+            entry, prepared_statement_objects, scan_statements=scan_statements
         )
         pool = await self._loop_connection_pool()
         results_dict = await self._execute_prep_statements(
             prepared, bind_entries, connection_pool=pool
         )
-        return self._stitch_single_result(serving_vector, results_dict)
+        return self._stitch_single_result(
+            serving_vector, results_dict, scan_statements=scan_statements
+        )
+
+    def _history_keys(self, index: int, entry: dict[str, Any]) -> dict[str, Any]:
+        """The entity keys of a prefixed history under the names the feature view can select them by.
+
+        An aggregate returns its outputs only, and a collect without rows returns nothing.
+        """
+        prefix = self.prefix_by_serving_index.get(index)
+        if not prefix or (
+            self._collect_n_by_serving_index.get(index) is None
+            and index not in self._aggregate_names_by_serving_index
+        ):
+            return {}
+        return {
+            prefix + sk.feature_name: self._entry_serving_key_value(entry, sk)
+            for sk in self.serving_key_by_serving_index[index]
+        }
 
     def _batch_statements(
         self,
         entries: list[dict[str, Any]],
         prepared_statement_objects: dict[int, sql.text],
+        scan_statements: dict[int, sql.text] | None = None,
     ):
-        """Bind the entries to the prepared statements this batch needs."""
+        """Bind the entries to the prepared statements this batch needs.
+
+        Collect statements with a direct scan statement in `scan_statements` run one
+        backward-index scan per entry (concurrency bounded by the connection pool)
+        instead of the windowed IN plan: the window reads and ranks the WHOLE history
+        of every entity in the list, so its cost scales with total history and one
+        hot key dominates the batch, while per-entry scans stop at N rows each.
+        The windowed IN statement stays the fallback for backends predating
+        `queryOnlineScan`.
+        """
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
                 f"Starting batch vector retrieval for {len(entries)} entries via aiomysql engine."
@@ -666,15 +1125,62 @@ class OnlineStoreSqlClient:
         batch_results = [{} for _ in range(len(entries))]
         entry_values = {}
         prepared_stmts_to_execute = {}
+        scan_executions = {}
+        # one UTC reference for every aggregation window in this read, shared with
+        # what the RonSQL path would substitute (naive UTC, microseconds preserved — X2-R14)
+        window_reference = (
+            datetime.now(timezone.utc).replace(tzinfo=None)
+            if self._aggregate_window_by_serving_index
+            else None
+        )
         # construct the list of entry values for binding to query
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(
-                f"Parametrize prepared statements with entry values: {entries}"
-            )
+            _logger.debug(f"Parametrize prepared statements for {len(entries)} entries")
         for prepared_statement_index in prepared_statement_objects:
             # prepared_statement_index include fg with label only
             # But _serving_key_by_serving_index include the index when the join_index is 0 (left side)
             if prepared_statement_index not in self._serving_key_by_serving_index:
+                continue
+            if (
+                scan_statements is not None
+                and self._collect_n_by_serving_index.get(prepared_statement_index)
+                is not None
+                and prepared_statement_index in scan_statements
+            ):
+                # per-entry direct scans: bind each entry's serving keys plus the rank
+                # cap, deduplicating identical entries so repeated keys share one scan
+                serving_keys = self.serving_key_by_serving_index[
+                    prepared_statement_index
+                ]
+                rank_cap = self._rank_cap_by_serving_index.get(
+                    prepared_statement_index
+                ) or self._collect_n_by_serving_index.get(prepared_statement_index)
+                unique_binds: list[dict[str, Any]] = []
+                entry_to_unique: list[int] = []
+                seen_binds: dict[Any, int] = {}
+                for entry in entries:
+                    binds = {
+                        sk.feature_name: self._entry_serving_key_value(entry, sk)
+                        for sk in serving_keys
+                    }
+                    binds[self.RANK_CAP_PARAM] = rank_cap
+                    try:
+                        bind_key = tuple(sorted(binds.items()))
+                        position = seen_binds.get(bind_key)
+                        if position is None:
+                            position = len(unique_binds)
+                            seen_binds[bind_key] = position
+                            unique_binds.append(binds)
+                    except TypeError:
+                        # unhashable key value: run it unshared
+                        position = len(unique_binds)
+                        unique_binds.append(binds)
+                    entry_to_unique.append(position)
+                scan_executions[prepared_statement_index] = (
+                    scan_statements[prepared_statement_index],
+                    unique_binds,
+                    entry_to_unique,
+                )
                 continue
 
             prepared_stmts_to_execute[prepared_statement_index] = (
@@ -684,7 +1190,7 @@ class OnlineStoreSqlClient:
                 map(
                     lambda e, prepared_statement_index=prepared_statement_index: tuple(
                         [
-                            sk._value_in(e)
+                            self._entry_serving_key_value(e, sk)
                             for sk in self.serving_key_by_serving_index[
                                 prepared_statement_index
                             ]
@@ -695,23 +1201,50 @@ class OnlineStoreSqlClient:
             )
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug(
-                    f"Prepared statement {prepared_statement_index} with entries: {entry_values_tuples}"
+                    f"Prepared statement {prepared_statement_index} with "
+                    f"{len(entry_values_tuples)} entry tuples"
                 )
             entry_values[prepared_statement_index] = {"batch_ids": entry_values_tuples}
+            window = self._aggregate_window_by_serving_index.get(
+                prepared_statement_index
+            )
+            if window is not None:
+                entry_values[prepared_statement_index][self.WINDOW_BOUND_PARAM] = (
+                    window_reference - timedelta(seconds=window)
+                )
+            rank_cap = self._rank_cap_by_serving_index.get(prepared_statement_index)
+            if rank_cap is not None:
+                # batch folds always need the full collect N per entity
+                entry_values[prepared_statement_index][self.RANK_CAP_PARAM] = rank_cap
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
-                f"Executing prepared statements for batch vector with entries: {entry_values}"
+                "Executing batch prepared statements %s and %d per-entry scan sets",
+                sorted(entry_values),
+                len(scan_executions),
             )
-        return batch_results, entry_values, prepared_stmts_to_execute
+        return (
+            batch_results,
+            entry_values,
+            prepared_stmts_to_execute,
+            scan_executions,
+        )
 
     def _stitch_batch_results(
-        self, entries, batch_results, prepared_stmts_to_execute, parallel_results
+        self,
+        entries,
+        batch_results,
+        prepared_statement_objects,
+        prepared_stmts_to_execute,
+        parallel_results,
+        scan_executions,
+        scan_results,
     ):
-        """Assemble the rows the statements returned into one vector per entry."""
+        """Assemble the rows the statements and the per-entry scans returned into one vector per entry."""
         serving_keys_all_fg = []
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
-                f"Retrieved feature vectors: {parallel_results}, stitching them."
+                "Retrieved rows per statement: %s; stitching.",
+                {key: len(rows) for key, rows in parallel_results.items()},
             )
         # construct the results
         for prepared_statement_index in prepared_stmts_to_execute:
@@ -728,66 +1261,238 @@ class OnlineStoreSqlClient:
                     f"Use prefix from prepare statement because prefix from serving key is collision adjusted {prefix_features}."
                 )
                 _logger.debug("iterate over results by index of the prepared statement")
-            for row in parallel_results[prepared_statement_index]:
-                if _logger.isEnabledFor(logging.DEBUG):
-                    _logger.debug(f"Processing row: {row}")
-                row_dict = dict(row)
-                # can primary key be complex feature? No, not supported.
-                result_dict = row_dict
-                if _logger.isEnabledFor(logging.DEBUG):
-                    _logger.debug(
-                        f"Add result to statement results: {self._get_result_key(prefix_features, row_dict)} : {result_dict}"
+            key_types = [entity_key._serving_key_type(sk) for sk in serving_keys]
+            collect_n = self._collect_n_by_serving_index.get(prepared_statement_index)
+            if collect_n is not None:
+                # collect feature group: group the up-to-N rows per entity, then fold each
+                # group into list-typed features keyed by the entity's serving key.
+                grouped: dict[Any, list[dict[str, Any]]] = {}
+                for row in parallel_results[prepared_statement_index]:
+                    row_dict = dict(row)
+                    grouped.setdefault(
+                        self._stitch_key(
+                            self._get_result_key(prefix_features, row_dict), key_types
+                        ),
+                        [],
+                    ).append(row_dict)
+                pk_names = set(prefix_features)
+                for result_key, group_rows in grouped.items():
+                    statement_results[result_key] = self._fold_collect_rows(
+                        group_rows,
+                        pk_names,
+                        self._collect_name_by_serving_index.get(
+                            prepared_statement_index
+                        ),
+                        prefix=self.prefix_by_serving_index.get(
+                            prepared_statement_index
+                        )
+                        or "",
                     )
-                statement_results[self._get_result_key(prefix_features, row_dict)] = (
-                    result_dict
-                )
+            else:
+                # rows and stitch keys carry feature data and entity keys:
+                # never logged, even at DEBUG
+                for row in parallel_results[prepared_statement_index]:
+                    row_dict = dict(row)
+                    # can primary key be complex feature? No, not supported.
+                    statement_results[
+                        self._stitch_key(
+                            self._get_result_key(prefix_features, row_dict), key_types
+                        )
+                    ] = row_dict
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug(
-                    f"Add partial results to batch results: {statement_results}"
+                    "Stitching %d result rows from statement %d into %d entries",
+                    len(statement_results),
+                    prepared_statement_index,
+                    len(entries),
                 )
             for i, entry in enumerate(entries):
-                if _logger.isEnabledFor(logging.DEBUG):
-                    _logger.debug(
-                        "Processing entry %s : %s",
-                        entry,
-                        statement_results.get(
-                            self._get_result_key_serving_key(serving_keys, entry), {}
-                        ),
-                    )
                 batch_results[i].update(
                     statement_results.get(
-                        self._get_result_key_serving_key(serving_keys, entry), {}
+                        self._stitch_key(
+                            self._get_result_key_serving_key(serving_keys, entry),
+                            key_types,
+                        ),
+                        {},
                     )
                 )
+        for prepared_statement_index, (
+            _,
+            _unique_binds,
+            entry_to_unique,
+        ) in scan_executions.items():
+            # per-entry direct scans: results align with entries through the dedup
+            # mapping, so folding needs no result-key stitching. Duplicate entries
+            # fold one shared unique result.
+            serving_keys = self.serving_key_by_serving_index[prepared_statement_index]
+            serving_keys_all_fg += serving_keys
+            unique_rows = scan_results.get(prepared_statement_index, [])
+            prefix = self.prefix_by_serving_index.get(prepared_statement_index) or ""
+            pk_names = {prefix + sk.feature_name for sk in serving_keys}
+            collect_name = self._collect_name_by_serving_index.get(
+                prepared_statement_index
+            )
+            ascending = self._collect_ascending_by_serving_index.get(
+                prepared_statement_index
+            )
+            folded_by_unique: dict[int, dict[str, Any]] = {}
+            for i, unique_position in enumerate(entry_to_unique):
+                rows = (
+                    unique_rows[unique_position]
+                    if unique_position < len(unique_rows)
+                    else []
+                )
+                if not rows:
+                    # the empty-semantics pass below folds this entity to an
+                    # empty collected array, like the single-vector fold
+                    continue
+                folded = folded_by_unique.get(unique_position)
+                if folded is None:
+                    # the scan returns newest-first; an ascending collect folds
+                    # oldest-first (offline parity)
+                    ordered = list(reversed(rows)) if ascending else list(rows)
+                    folded = self._fold_collect_rows(
+                        ordered, pk_names, collect_name, prefix=prefix
+                    )
+                    folded_by_unique[unique_position] = folded
+                batch_results[i].update(folded)
+        # pin the empty semantics to the single-read contract (review X5): an entity
+        # with no matching history reads as an EMPTY collected array (the windowed IN
+        # plan and the per-entry scans both surface nothing for it), and an entity the
+        # batch aggregate's GROUP BY misses reads as the SQL aggregate over an empty
+        # set (COUNT 0, every other function NULL) exactly like the single statement,
+        # which has no GROUP BY and always returns one row.
+        for index, collect_name in self._collect_name_by_serving_index.items():
+            if (
+                index not in prepared_statement_objects
+                or index not in self._serving_key_by_serving_index
+            ):
+                continue
+            for entry, entry_result in zip(entries, batch_results, strict=True):
+                if self._has_serving_keys(index, entry):
+                    entry_result.setdefault(collect_name, [])
+                    entry_result.update(self._history_keys(index, entry))
+        for index, output_names in self._aggregate_names_by_serving_index.items():
+            if (
+                index not in prepared_statement_objects
+                or index not in self._serving_key_by_serving_index
+            ):
+                continue
+            prefix = self.prefix_by_serving_index.get(index) or ""
+            for entry, entry_result in zip(entries, batch_results, strict=True):
+                if not self._has_serving_keys(index, entry):
+                    continue
+                entry_result.update(self._history_keys(index, entry))
+                for name in output_names:
+                    default = (
+                        0
+                        if name == prefix + "count" or name.endswith("_count")
+                        else None
+                    )
+                    entry_result.setdefault(name, default)
         return batch_results, serving_keys_all_fg
+
+    async def _execute_per_entry_scans(
+        self,
+        statement,
+        binds_list: list[dict[str, Any]],
+        connection_pool: aiomysql.utils._ConnectionContextManager,
+    ):
+        """Run one direct collect scan per entry, bounded by the connection pool.
+
+        Each scan is the single-entity `ORDER BY order_col DESC LIMIT ?` statement,
+        so the per-batch cost scales with `len(entries) * N` instead of the total
+        history of the selected entities. Scans run in bounded waves of
+        `_COLLECT_SCAN_CHUNK` tasks (the query timeout applies per wave), capping
+        in-flight cursors and task objects for large batches (review X9).
+        """
+        timeout = (
+            self.connection_options.get("query_timeout", 120)
+            if self.connection_options
+            else 120
+        )
+        results: list[Any] = []
+        for start in range(0, len(binds_list), self._COLLECT_SCAN_CHUNK):
+            wave = binds_list[start : start + self._COLLECT_SCAN_CHUNK]
+            results.extend(
+                await _gather_or_cancel(
+                    *(
+                        self._query_async_sql(statement, binds, connection_pool)
+                        for binds in wave
+                    ),
+                    timeout=timeout,
+                )
+            )
+        return results
+
+    async def _execute_batch_reads(
+        self,
+        prepared_statements: dict[int, str],
+        entries: dict[int, dict[str, Any]],
+        scan_specs: dict[int, tuple[Any, list[dict[str, Any]]]],
+        connection_pool: aiomysql.utils._ConnectionContextManager,
+    ):
+        """Run the batch IN statements and every per-entry collect scan in ONE wave.
+
+        Point-read/aggregate statements and collect scans share the bounded pool
+        concurrently instead of completing in sequential waves (review X9).
+        """
+
+        async def _no_statements():
+            return {}
+
+        statement_results, *scan_results = await _gather_or_cancel(
+            self._execute_prep_statements(prepared_statements, entries, connection_pool)
+            if prepared_statements
+            else _no_statements(),
+            *[
+                self._execute_per_entry_scans(statement, binds_list, connection_pool)
+                for statement, binds_list in scan_specs.values()
+            ],
+        )
+        return statement_results, dict(
+            zip(scan_specs.keys(), scan_results, strict=False)
+        )
 
     def _batch_vector_results(
         self,
         entries: list[dict[str, Any]],
         prepared_statement_objects: dict[int, sql.text],
         timeout: float | None = None,
+        scan_statements: dict[int, sql.text] | None = None,
     ):
         """Execute prepared statements in parallel using aiomysql engine."""
-        batch_results, entry_values, prepared = self._batch_statements(
-            entries, prepared_statement_objects
+        batch_results, entry_values, prepared, scan_executions = self._batch_statements(
+            entries, prepared_statement_objects, scan_statements=scan_statements
         )
-        parallel_results = self._async_task_thread._submit(
-            AsyncTask(
-                task_function=self._execute_prep_statements,
-                task_args=(prepared, entry_values),
-                requires_connection_pool=True,
-                retry_on_connection_error=True,
-            ),
-            timeout=timeout,
+        parallel_results, scan_results = (
+            self._async_task_thread._submit(
+                AsyncTask(
+                    task_function=self._execute_batch_reads,
+                    task_args=(prepared, entry_values, _scan_specs(scan_executions)),
+                    requires_connection_pool=True,
+                    retry_on_connection_error=True,
+                ),
+                timeout=timeout,
+            )
+            if prepared or scan_executions
+            else ({}, {})
         )
         return self._stitch_batch_results(
-            entries, batch_results, prepared, parallel_results
+            entries,
+            batch_results,
+            prepared_statement_objects,
+            prepared,
+            parallel_results,
+            scan_executions,
+            scan_results,
         )
 
     async def _batch_vector_results_async(
         self,
         entries: list[dict[str, Any]],
         prepared_statement_objects: dict[int, sql.text],
+        scan_statements: dict[int, sql.text] | None = None,
     ):
         """The same batch, awaited on the caller's own event loop.
 
@@ -797,15 +1502,25 @@ class OnlineStoreSqlClient:
         not need that bridge: it awaits the statements itself, against a pool of its own,
         and several lookups are then genuinely in flight at once.
         """
-        batch_results, entry_values, prepared = self._batch_statements(
-            entries, prepared_statement_objects
+        batch_results, entry_values, prepared, scan_executions = self._batch_statements(
+            entries, prepared_statement_objects, scan_statements=scan_statements
         )
-        pool = await self._loop_connection_pool()
-        parallel_results = await self._execute_prep_statements(
-            prepared, entry_values, connection_pool=pool
-        )
+        parallel_results, scan_results = {}, {}
+        if prepared or scan_executions:
+            parallel_results, scan_results = await self._execute_batch_reads(
+                prepared,
+                entry_values,
+                _scan_specs(scan_executions),
+                connection_pool=await self._loop_connection_pool(),
+            )
         return self._stitch_batch_results(
-            entries, batch_results, prepared, parallel_results
+            entries,
+            batch_results,
+            prepared_statement_objects,
+            prepared,
+            parallel_results,
+            scan_executions,
+            scan_results,
         )
 
     async def _loop_connection_pool(self):
@@ -845,9 +1560,7 @@ class OnlineStoreSqlClient:
         return pool
 
     async def _open_loop_connection_pool(self, loop):
-        pool = await self._get_connection_pool(
-            len(self._prepared_statements[self.SINGLE_VECTOR_KEY])
-        )
+        pool = await self._get_connection_pool(*self._connection_pool_params())
         lifetime = self._pool_lifetime(loop, pool, asyncio.current_task())
         # Iterated once so that it is suspended, registered with the loop, and finalized
         # by `loop.shutdown_asyncgens()`; kept in this task's result so that nothing
@@ -933,54 +1646,110 @@ class OnlineStoreSqlClient:
         )
 
     @staticmethod
-    def _parametrize_query(name: str, query_online: str) -> str:
-        # Now we have ordered pk_names, iterate over it and replace `?` with `:feature_name` one by one.
-        # Regex `"^(.*?)\?"` will identify 1st occurrence of `?` in the sql string and replace it with provided
-        # feature name, e.g. `:feature_name`:. As we iteratively update `query_online` we are always aiming to
-        # replace 1st occurrence of `?`. This approach can only work if primary key names are sorted properly.
-        # Regex `"^(.*?)\?"`:
-        # `^` - asserts position at start of a line
-        # `.*?` - matches any character (except for line terminators). `*?` Quantifier —
-        # Matches between zero and unlimited times, expanding until needed, i.e 1st occurrence of `\?`
-        # character.
+    def _first_unquoted_placeholder(query_online: str) -> int:
+        """Index of the first `?` bind marker outside any SQL quoting, or -1.
+
+        Tracks single-quoted string literals (with `''` escapes) and
+        backtick-quoted identifiers, so a `?` inside a filter literal (for
+        example `LIKE 'vip?%'`) is never treated as a marker.
+        """
+        quote = None
+        i = 0
+        while i < len(query_online):
+            char = query_online[i]
+            if quote is None:
+                if char == "?":
+                    return i
+                if char in ("'", "`"):
+                    quote = char
+            elif quote == char:
+                if char == "'" and query_online[i + 1 : i + 2] == "'":
+                    # '' inside a string literal is an escaped quote
+                    i += 1
+                else:
+                    quote = None
+            i += 1
+        return -1
+
+    @classmethod
+    def _has_unquoted_placeholder(cls, query_online: str) -> bool:
+        return cls._first_unquoted_placeholder(query_online) != -1
+
+    @classmethod
+    def _parametrize_query(cls, name: str, query_online: str) -> str:
+        """Replace the next `?` bind marker with `:name`.
+
+        Iterating in parameter order consumes markers left to right, so this only
+        works if the parameter names are sorted by their statement position. The
+        scan is quote-aware: a `?` inside a string literal or a backtick-quoted
+        identifier is never replaced (a filter literal containing `?` would
+        otherwise be corrupted and the real marker left unbound).
+        """
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(f"Parametrizing name {name} in query {query_online}")
-        return re.sub(
-            r"^(.*?)\?",
-            r"\1:" + name,
-            query_online,
-        )
+        index = cls._first_unquoted_placeholder(query_online)
+        if index == -1:
+            return query_online
+        return query_online[:index] + ":" + name + query_online[index + 1 :]
 
     @staticmethod
     def _get_result_key(
         primary_keys: list[str], result_dict: dict[str, str]
     ) -> tuple[str]:
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(
-                f"Get result key {primary_keys} from result dict {result_dict}"
-            )
+            _logger.debug(f"Get result key for primary keys {primary_keys}")
         result_key = []
         for pk in primary_keys:
             result_key.append(result_dict.get(pk))
         return tuple(result_key)
 
     @staticmethod
+    def _stitch_key(values: tuple, key_types: list[str | None]) -> tuple:
+        """A key in the one spelling that an entry and the row it selected share.
+
+        MySQL matches "7" to a BIGINT of 7 and returns the 7.
+        """
+        key = []
+        for value, key_type in zip(values, key_types, strict=True):
+            if value is not None:
+                with contextlib.suppress(FeatureStoreException):
+                    value = entity_key._entity_key(value, key_type)
+            key.append(value)
+        return tuple(key)
+
+    def _has_serving_keys(self, index: int, entry: dict[str, Any]) -> bool:
+        return all(
+            self._entry_serving_key_value(entry, sk) is not None
+            for sk in self.serving_key_by_serving_index[index]
+        )
+
+    @staticmethod
+    def _entry_serving_key_value(entry: dict[str, Any], sk: ServingKey) -> Any:
+        """The entry's value for one serving key.
+
+        Falls back from the required serving key to the feature name only when
+        the required key is ABSENT: falsy values (0, False, "") are valid
+        entity keys and must not trigger the fallback.
+        """
+        if sk.required_serving_key in entry:
+            return _utc_naive(entry[sk.required_serving_key])
+        return _utc_naive(entry.get(sk.feature_name))
+
+    @classmethod
     def _get_result_key_serving_key(
-        serving_keys: list[ServingKey], result_dict: dict[str, dict[str, Any]]
+        cls, serving_keys: list[ServingKey], result_dict: dict[str, dict[str, Any]]
     ) -> tuple[str]:
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(
-                f"Get result key serving key {serving_keys} from result dict {result_dict}"
-            )
+            _logger.debug("Get result key for serving keys")
         result_key = []
         for sk in serving_keys:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug(
                     f"Get result key for serving key {sk.required_serving_key} or {sk.feature_name}"
                 )
-            result_key.append(sk._value_in(result_dict))
+            result_key.append(cls._entry_serving_key_value(result_dict, sk))
         if _logger.isEnabledFor(logging.DEBUG):
-            _logger.debug(f"Result key: {result_key}")
+            _logger.debug("Built result key of length %d", len(result_key))
         return tuple(result_key)
 
     @staticmethod
@@ -1013,13 +1782,16 @@ class OnlineStoreSqlClient:
             ]
         return prepared_statements_list
 
-    async def _get_connection_pool(self, default_min_size: int) -> None:
+    async def _get_connection_pool(
+        self, default_min_size: int, default_max_size: int | None = None
+    ) -> None:
         return await util_sql._create_async_engine(
             self._online_connector,
             self._external,
             default_min_size,
             options=self._connection_options,
             hostname=self._hostname,
+            default_max_size=default_max_size,
         )
 
     async def _test_connection(
@@ -1042,10 +1814,11 @@ class OnlineStoreSqlClient:
         """Query prepared statement together with bind params using aiomysql connection pool."""
         # create connection pool
         async with connection_pool.acquire() as conn:
-            # Execute the prepared statement
+            # Execute the prepared statement. Bind VALUES are entity keys and
+            # passed features: log parameter names only, never values.
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug(
-                    f"Executing prepared statement: {stmt} with bind params: {bind_params}"
+                    "Executing prepared statement binding %s", sorted(bind_params)
                 )
             cursor = await conn.execute(stmt, bind_params)
             # Fetch the result
@@ -1053,7 +1826,7 @@ class OnlineStoreSqlClient:
                 _logger.debug("Waiting for resultset.")
             resultset = await cursor.fetchall()
             if _logger.isEnabledFor(logging.DEBUG):
-                _logger.debug(f"Retrieved resultset: {resultset}. Closing cursor.")
+                _logger.debug("Retrieved %d rows. Closing cursor.", len(resultset))
             await cursor.close()
 
         return resultset

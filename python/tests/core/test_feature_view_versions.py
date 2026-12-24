@@ -331,6 +331,8 @@ class TestLoggedVersion:
         server = view._vector_server
         _init(view, server, version)
         server._serving_initialized = True
+        server._ronsql_statements = []
+        server._ronsql_batch_statements = []
         server._feature_view_logging_enabled = True
         server._root_feature_group = SimpleNamespace(event_time=None)
         mocker.patch.object(

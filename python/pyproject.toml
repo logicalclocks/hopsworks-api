@@ -124,6 +124,7 @@ dev-no-opt = [
     "pandas>=2.2.0",
     "typeguard==4.2.1",
     "delta-spark==4.3.1",
+    "duckdb==1.5.4",
     "setuptools; python_version >= '3.12'",
     # The Confluence sync job converts page bodies with it; the python-feature-pipeline image pins the same version.
     # Not a dependency of any hopsworks extra, and imported only inside the job's functions.

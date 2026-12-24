@@ -15,10 +15,9 @@
 #
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
-from hsfs import util
 from hsfs.client import exceptions, online_store_rest_client
 from hsfs.core.constants import HAS_NUMPY
 from requests import Response
@@ -29,15 +28,22 @@ if HAS_NUMPY:
 
 _logger = logging.getLogger(__name__)
 
-if HAS_NUMPY:
-    # Custom JSON encoder to handle numpy/datetime types in case
-    # they need to be sent as passed features to the RonDB Rest Server
 
-    class NpDatetimeEncoder(json.JSONEncoder):
-        def default(self, obj):
+class NpDatetimeEncoder(json.JSONEncoder):
+    """Encodes the datetime and numpy values a serving key or passed feature can hold.
+
+    The RonDB REST server parses a timestamp from a string and takes it as UTC.
+    """
+
+    def default(self, obj):
+        if isinstance(obj, datetime):
+            if obj.tzinfo is not None:
+                obj = obj.astimezone(timezone.utc).replace(tzinfo=None)
+            return obj.isoformat(sep=" ")
+        if isinstance(obj, date):
+            return obj.isoformat()
+        if HAS_NUMPY:
             dtypes = (np.datetime64, np.complexfloating)
-            if isinstance(obj, (datetime, date)):
-                return util.dateconvert_event_time_to_timestamp(obj)
             if isinstance(obj, dtypes):
                 return str(obj)
             if isinstance(obj, np.integer):
@@ -48,15 +54,57 @@ if HAS_NUMPY:
                 if any(np.issubdtype(obj.dtype, i) for i in dtypes):
                     return obj.astype(str).tolist()
                 return obj.tolist()
-            return super().default(obj)
-else:
-    NpDatetimeEncoder = json.JSONEncoder
+        return super().default(obj)
 
 
 class OnlineStoreRestClientApi:
     SINGLE_VECTOR_ENDPOINT = "feature_store"
     BATCH_VECTOR_ENDPOINT = "batch_feature_store"
+    SCAN_VECTORS_ENDPOINT = "feature_store_scan"
+    RONSQL_ENDPOINT = "ronsql"
     PING_ENDPOINT = "ping"
+
+    def _execute_ronsql(self, query: str, database: str) -> list[dict[str, Any]]:
+        """Execute a RonSQL statement against the RonDB Rest Server /ronsql endpoint.
+
+        RonSQL statements are read-only SELECTs (optionally with CTEs and joins) executed
+        as pushdown queries on the RonDB data nodes.
+
+        Parameters:
+            query: The complete RonSQL statement, with all literal values already substituted
+                (RonSQL has no parameter binding).
+            database: The single online database the statement is resolved and authorized against.
+
+        Returns:
+            The result set as a list of row dictionaries keyed by output column name.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the response status code is not 200.
+                RonSQL errors (parse errors, unsupported constructs, missing indexes) surface
+                with a plain-text error body.
+        """
+        payload = {
+            "query": query,
+            "database": database,
+            "explainMode": "REMOVE",
+            "outputFormat": "JSON",
+        }
+        if _logger.isEnabledFor(logging.DEBUG):
+            # Entity keys and filter values are inlined in the statement and can be
+            # sensitive, so log only operation metadata, never the interpolated SQL.
+            _logger.debug(
+                "Sending RonSQL request: database=%s, statement_length=%d",
+                database,
+                len(query),
+            )
+        response = online_store_rest_client._get_instance()._send_request(
+            method="POST",
+            path_params=[self.RONSQL_ENDPOINT],
+            headers={"Content-Type": "application/json"},
+            data=json.dumps(payload),
+        )
+        body = self._handle_rdrs_feature_store_response(response)
+        return body.get("data", [])
 
     def _get_single_raw_feature_vector(
         self, payload: dict[str, Any], timeout: float | None = None
@@ -159,6 +207,27 @@ class OnlineStoreRestClientApi:
                 headers={"Content-Type": "application/json"},
                 data=json.dumps(payload, cls=NpDatetimeEncoder),
                 timeout=timeout,
+            ),
+        )
+
+    def _scan_raw_feature_vectors(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Get the feature vectors of the root feature group rows that a scan selects.
+
+        Parameters:
+            payload: The feature view's name, version and feature store, and the `index` range and `limit` of the scan.
+
+        Returns:
+            The response of the batch read, with one vector per row in scan order.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the response status code is not 200.
+        """
+        return self._handle_rdrs_feature_store_response(
+            online_store_rest_client._get_instance()._send_request(
+                method="POST",
+                path_params=[self.SCAN_VECTORS_ENDPOINT],
+                headers={"Content-Type": "application/json"},
+                data=json.dumps(payload, cls=NpDatetimeEncoder),
             ),
         )
 
