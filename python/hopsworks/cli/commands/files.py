@@ -119,7 +119,7 @@ def dataset_upload(
     import os
 
     upload_path = remote_path
-    if os.path.basename(remote_path) == os.path.basename(local_path):
+    if os.path.basename(remote_path) == os.path.basename(os.path.abspath(local_path)):
         upload_path = os.path.dirname(remote_path) or "."
 
     project = session.get_project(ctx)

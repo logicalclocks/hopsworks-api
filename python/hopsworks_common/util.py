@@ -42,7 +42,7 @@ from hopsworks_common.client.exceptions import (
     JobException,
     ModelRegistryException,
 )
-from hopsworks_common.constants import MODEL, PREDICTOR, Default
+from hopsworks_common.constants import MODEL, MODEL_REGISTRY, PREDICTOR, Default
 from hopsworks_common.core.constants import HAS_PANDAS
 from hopsworks_common.git_file_status import GitFileStatus
 from six import string_types
@@ -677,6 +677,46 @@ def _convert_to_project_rel_path(path, current_proj_name):
     if path.startswith(abs_project_prefix):
         return path.replace(abs_project_prefix, "")
     return path
+
+
+def _hopsfs_path(path: str, project_name: str) -> str | None:
+    """Where HopsFS holds the local file or folder `path`, relative to the project; None when no HopsFS mount serves it.
+
+    The mount table decides, not the text of the path: a sandbox can hold a local folder under `/Projects/<project>/`
+    beside the mount, and a folder of the mount can be bound to another place. Without a mount table (macOS) a path
+    under `/Projects/<project>/` counts as HopsFS.
+
+    Parameters:
+        path: The local path, absolute or relative to the working directory; it need not exist.
+        project_name: The project's name.
+    """
+    path = os.path.realpath(path)
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            table = f.read().rstrip("\n").split("\n")
+    except OSError:
+        prefix = f"/Projects/{project_name}/"
+        return path[len(prefix) :] if path.startswith(prefix) else None
+    root, point, kind = "/", "", ""
+    for line in table:
+        mount, _, system = line.partition(" - ")
+        # Spaces and the like stand as octal escapes.
+        at, on = (
+            re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), part)
+            for part in mount.split(" ")[3:5]
+        )
+        # The deepest mount point serves the path, and of two at one place the later.
+        if len(on) >= len(point) and (path + "/").startswith(on.rstrip("/") + "/"):
+            root, point, kind = at, on, system.split(" ")[0]
+    if kind != "fuse.hopsfs":
+        return None
+    inside = os.path.normpath(f"{root}/{path[len(point) :]}").strip("/")
+    if point == MODEL_REGISTRY.HOPSFS_MOUNT_PREFIX_BASE:
+        # The cluster-wide mount holds every project under its name.
+        project, _, inside = inside.partition("/")
+        if project != project_name:
+            return None
+    return inside
 
 
 @also_available_as("hopsworks.util._validate_job_conf")

@@ -1064,6 +1064,58 @@ class TestUtil:
                 asyncio.run(util_sql._create_async_engine(online_connector, True, 1))
 
 
+class TestHopsfsPath:
+    TABLE = (
+        "20 1 8:1 / / rw - ext4 /dev/vda rw\n"
+        "21 20 0:50 / /Projects/demo ro - tmpfs tmpfs ro\n"
+        "22 21 8:2 / /Projects/demo/Users/ann/churn rw - ext4 /dev/vdb rw\n"
+        "23 21 0:40 /Resources /Projects/demo/Resources rw - fuse.hopsfs hopsfs rw\n"
+        "24 20 0:40 / /run/hopsfs/demo rw shared:1 - fuse.hopsfs hopsfs rw\n"
+        "25 20 0:41 / /mnt/hopsfs rw - fuse.hopsfs hopsfs rw\n"
+        "26 20 0:42 / /hopsfs/with\\040space rw - fuse.hopsfs hopsfs rw\n"
+        "27 20 0:43 / /home/ann/host rw - fuse.sshfs host: rw\n"
+        # Two mounts at one place: the later covers the first.
+        "28 20 8:3 / /srv/a rw - ext4 /dev/vdc rw\n"
+        "29 28 0:44 / /srv/a rw - fuse.hopsfs hopsfs rw\n"
+        "30 20 0:45 / /srv/b rw - fuse.hopsfs hopsfs rw\n"
+        "31 30 8:4 / /srv/b rw - ext4 /dev/vdd rw\n"
+    )
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("/Projects/demo/Resources/jobs/run.py", "Resources/jobs/run.py"),
+            ("/Projects/demo/Resources", "Resources"),
+            ("/run/hopsfs/demo/Resources/run.py", "Resources/run.py"),
+            ("/mnt/hopsfs/demo/Resources/run.py", "Resources/run.py"),
+            ("/mnt/hopsfs/other/Resources/run.py", None),
+            ("/hopsfs/with space/run.py", "run.py"),
+            # The sandbox's own disk, and a folder that is no mount.
+            ("/Projects/demo/Users/ann/churn/run.py", None),
+            ("/Projects/demo/Resourcesque/run.py", None),
+            ("/home/ann/host/Resources/run.py", None),
+            ("/srv/a/Resources/run.py", "Resources/run.py"),
+            ("/srv/b/Resources/run.py", None),
+        ],
+    )
+    def test_the_mount_that_serves_the_path_decides(self, mocker, path, expected):
+        mocker.patch("os.path.realpath", side_effect=lambda p: p)
+        mocker.patch(
+            "hopsworks_common.util.open",
+            mocker.mock_open(read_data=self.TABLE),
+            create=True,
+        )
+
+        assert util._hopsfs_path(path, "demo") == expected
+
+    def test_without_a_mount_table_the_projects_path_counts(self, mocker):
+        mocker.patch("os.path.realpath", side_effect=lambda p: p)
+        mocker.patch("hopsworks_common.util.open", side_effect=OSError, create=True)
+
+        assert util._hopsfs_path("/Projects/demo/Resources/a", "demo") == "Resources/a"
+        assert util._hopsfs_path("/tmp/a", "demo") is None
+
+
 class TestValidateJobConf:
     def test_agent_job_configuration_needs_no_app_path(self):
         # An agent task's instructions are its `prompt`; there is no script to
