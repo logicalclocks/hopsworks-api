@@ -19,10 +19,11 @@ from __future__ import annotations
 import importlib
 import re
 import sys
+import time
 from typing import Literal
 
 from hopsworks_apigen import also_available_as
-from hopsworks_common.client import external, hopsworks
+from hopsworks_common.client import base, external, hopsworks
 from hopsworks_common.constants import HOSTS
 
 
@@ -68,6 +69,16 @@ def _get_instance() -> hopsworks.Client | external.Client:
     if not _client:
         raise Exception("Couldn't find client. Try reconnecting to Hopsworks.")
     return _client
+
+
+def _server_time() -> tuple[float, float]:
+    """Hopsworks' clock now, as a POSIX timestamp, and how many seconds that estimate can be off.
+
+    See `Client._server_time`; without a client, this machine's clock with the uncertainty used before any response.
+    """
+    if not _client:
+        return time.time(), base.Client.UNMEASURED_CLOCK_UNCERTAINTY_SECONDS
+    return _client._server_time()
 
 
 @also_available_as("hopsworks.client._stop")

@@ -20,7 +20,6 @@ import json
 import keyword
 import logging
 import time
-import warnings
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Literal
@@ -255,7 +254,7 @@ def _wait_for_online_ingestion(
     """Block until OnlineFS has ingested the records written with `headers`, if `options` asks to wait.
 
     Returns at once for records that carry no online ingestion id, such as those of an offline-only write.
-    Warns and returns when the ingestion no longer exists, as the backend prunes the oldest ingestions of a feature group.
+    Warns and returns when the ingestion no longer exists, as the backend prunes the oldest ingestions of a feature group; with the `strict` online ingestion option it raises FeatureStoreException instead, as for any wait that cannot confirm the rows.
     """
     if not options.get("wait_for_online_ingestion", False):
         return
@@ -263,21 +262,21 @@ def _wait_for_online_ingestion(
     if online_ingestion_id is None:
         return
     online_ingestion_id = int(online_ingestion_id)
+    wait_options = options.get("online_ingestion_options") or {}
+    strict = online_ingestion._strict(wait_options)
     # Not get_latest_online_ingestion: the backend picks the latest by id, and NDB hands out
     # auto-increment ids in per-mysqld blocks, so with several mysqlds the latest by id can be
     # an older ingestion that has already completed.
     online_ingestion_instance = feature_group.get_online_ingestion(online_ingestion_id)
     if online_ingestion_instance is None:
-        warnings.warn(
+        online_ingestion._warn_or_raise(
             f"Online ingestion {online_ingestion_id} of feature group '{feature_group.name}' "
             "was pruned by the backend before the write could wait for it, so the write returns "
             "without knowing whether its rows have reached the online feature store.",
-            stacklevel=1,
+            strict,
         )
         return
-    online_ingestion_instance.wait_for_completion(
-        options=options.get("online_ingestion_options", {})
-    )
+    online_ingestion_instance.wait_for_completion(options=wait_options)
 
 
 @_uses_confluent_kafka

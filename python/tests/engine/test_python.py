@@ -17,6 +17,7 @@ import decimal
 import json
 import logging
 import os
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import hopsworks_common
@@ -10587,6 +10588,47 @@ class TestPython:
             assert (
                 result["val"][0] if use_polars else result["val"].iloc[0]
             ) == "fresh"
+
+        @pytest.mark.parametrize(
+            "use_polars",
+            [
+                False,
+                pytest.param(
+                    True,
+                    marks=pytest.mark.skipif(
+                        not HAS_POLARS, reason="polars not installed"
+                    ),
+                ),
+            ],
+        )
+        def test_ttl_sends_a_row_that_may_still_be_alive_by_hopsworks_clock(
+            self, mocker, use_polars
+        ):
+            # Arrange: Hopsworks' clock is known to within 300 s, the TTL is an hour; one row expired 100 s ago and
+            # may still be alive by Hopsworks' clock, one expired 400 s ago and is gone by any of its clocks
+            now = time.time()
+            mocker.patch(
+                "hopsworks_common.client._server_time", return_value=(now, 300.0)
+            )
+            fg = self._make_fg(
+                primary_key=["id"], event_time="ts", ttl=3600, ttl_enabled=True
+            )
+            pdf_ts, pld_ts = self._make_ts_utc(
+                [
+                    datetime.fromtimestamp(now - 3600 - 100, tz=timezone.utc),
+                    datetime.fromtimestamp(now - 3600 - 400, tz=timezone.utc),
+                ]
+            )
+            if use_polars:
+                df = pl.DataFrame({"id": [1, 2], "ts": pld_ts})
+            else:
+                df = pd.DataFrame({"id": [1, 2], "ts": pdf_ts})
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+
+            # Assert: OnlineFS, on the cluster's clock, decides the first
+            assert flags == [True, False]
 
         @pytest.mark.parametrize(
             "use_polars",

@@ -22,7 +22,7 @@ from pathlib import WindowsPath
 import pytest
 from hopsworks_common.client.exceptions import FeatureStoreException, RestAPIError
 from hopsworks_common.tag import Tag
-from hsfs import engine, storage_connector
+from hsfs import engine, feature_store, storage_connector
 from hsfs.core import storage_connector_api
 from hsfs.engine import python, spark
 from hsfs.storage_connector import BigQueryConnector
@@ -4371,6 +4371,37 @@ class TestStorageConnectorList:
 
 
 class TestCRMAndAnalyticsConnector:
+    @pytest.mark.parametrize("crm_type", [storage_connector.CRMSource.NOTION, "NOTION"])
+    def test_notion_tables_are_the_shared_databases_by_id(self, mocker, crm_type):
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=1, name="notion", featurestore_id=67, crm_type=crm_type, api_key="k"
+        )
+        databases = [
+            {"id": "1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9", "title": "Roadmap"},
+            {"id": "2a3b4c5d-6e7f-4081-9293-a4b5c6d7e8f9", "title": ""},
+        ]
+        listed = mocker.patch.object(
+            sc._data_source_api, "_get_notion_databases", return_value=databases
+        )
+        resources = mocker.patch.object(sc._data_source_api, "_get_crm_resources")
+
+        tables = sc.get_tables()
+
+        assert [t.table for t in tables] == [d["id"] for d in databases]
+        assert sc.notion_databases() == databases
+        listed.assert_called_with(sc)
+        resources.assert_not_called()
+
+    def test_only_a_notion_data_source_lists_notion_databases(self, mocker):
+        sc = storage_connector.CRMAndAnalyticsConnector(
+            id=1, name="stripe", featurestore_id=67, crm_type="STRIPE", api_key="k"
+        )
+        listed = mocker.patch.object(sc._data_source_api, "_get_notion_databases")
+
+        with pytest.raises(ValueError, match="Only a Notion data source"):
+            sc.notion_databases()
+        listed.assert_not_called()
+
     @pytest.mark.parametrize(
         "source,expected",
         [
@@ -4382,6 +4413,11 @@ class TestCRMAndAnalyticsConnector:
             (storage_connector.CRMSource.GOOGLE_ADS, "GOOGLE_ADS"),
             (storage_connector.CRMSource.GOOGLE_ANALYTICS, "GOOGLE_ANALYTICS"),
             (storage_connector.CRMSource.SHOPIFY, "SHOPIFY"),
+            (storage_connector.CRMSource.ZENDESK, "ZENDESK"),
+            (storage_connector.CRMSource.SERVICENOW, "SERVICENOW"),
+            (storage_connector.CRMSource.STRIPE, "STRIPE"),
+            (storage_connector.CRMSource.SLACK, "SLACK"),
+            (storage_connector.CRMSource.NOTION, "NOTION"),
         ],
     )
     @pytest.mark.parametrize("input_form", ["enum", "lowercase", "uppercase"])
@@ -4472,6 +4508,163 @@ class TestCRMShopifyConnector:
             "secret",
         )
         assert payload["privateAppPassword"] is None
+
+
+class TestCRMAuthMethodConnectors:
+    """Zendesk, ServiceNow, Stripe and Slack fields, under the JSON names the backend's CRM DTO takes."""
+
+    @staticmethod
+    def _fields(sc):
+        return {
+            "subdomain": sc.subdomain,
+            "authMethod": sc.auth_method,
+            "email": sc.email,
+            "instance": sc.instance,
+            "username": sc.username,
+            "password": sc.password,
+            "clientId": sc.client_id,
+            "clientSecret": sc.client_secret,
+            "apiKey": sc.api_key,
+            "channels": sc.channels,
+            "scopes": sc.scopes,
+        }
+
+    @pytest.mark.parametrize(
+        "crm_type,fields",
+        [
+            (
+                "ZENDESK",
+                {
+                    "subdomain": "acme",
+                    "authMethod": "API_TOKEN",
+                    "email": "agent@acme.com",
+                    "apiKey": "token",
+                },
+            ),
+            (
+                "ZENDESK",
+                {"subdomain": "acme", "authMethod": "OAUTH_TOKEN", "apiKey": "oauth"},
+            ),
+            (
+                "ZENDESK",
+                {
+                    "subdomain": "acme",
+                    "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                    "clientId": "hopsworks",
+                    "clientSecret": "s",
+                    "scopes": "tickets:read users:read",
+                },
+            ),
+            (
+                "SERVICENOW",
+                {
+                    "instance": "dev12345",
+                    "authMethod": "BASIC",
+                    "username": "u",
+                    "password": "p",
+                },
+            ),
+            (
+                "SERVICENOW",
+                {
+                    "instance": "dev12345.service-now.com",
+                    "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                    "clientId": "c",
+                    "clientSecret": "s",
+                },
+            ),
+            (
+                "SERVICENOW",
+                {
+                    "instance": "https://dev12345.service-now.com",
+                    "authMethod": "OAUTH_PASSWORD",
+                    "username": "u",
+                    "password": "p",
+                    "clientId": "c",
+                    "clientSecret": "s",
+                },
+            ),
+            (
+                "SERVICENOW",
+                {"instance": "dev12345", "authMethod": "API_KEY", "apiKey": "k"},
+            ),
+            ("STRIPE", {"apiKey": "rk_test"}),
+            # A camelCase channel name shows the list is not decamelized like keys.
+            ("SLACK", {"apiKey": "xoxb", "channels": ["salesTeam", "C0123456789"]}),
+            ("SLACK", {"apiKey": "xoxb", "channels": []}),
+        ],
+    )
+    def test_round_trip(self, crm_type, fields):
+        sc = storage_connector.StorageConnector.from_response_json(
+            {
+                "type": "featurestoreCRMConnectorDTO",
+                "storageConnectorType": "CRM",
+                "id": 11,
+                "name": "crm",
+                "featurestoreId": 67,
+                "crmType": crm_type,
+                **fields,
+            }
+        )
+
+        assert isinstance(sc, storage_connector.CRMAndAnalyticsConnector)
+        read = self._fields(sc)
+        assert {k: v for k, v in read.items() if v is not None} == fields
+        payload = sc.to_dict()
+        assert payload["crmType"] == crm_type
+        assert {k: payload[k] for k in read} == read
+
+    def test_create_data_source_sends_the_contract_fields(
+        self, mocker, backend_fixtures
+    ):
+        client = _client(
+            mocker,
+            response={
+                "type": "featurestoreCRMConnectorDTO",
+                "storageConnectorType": "CRM",
+                "id": 11,
+                "name": "snow",
+                "featurestoreId": 67,
+                "crmType": "SERVICENOW",
+                "instance": "dev12345",
+                "authMethod": "OAUTH_CLIENT_CREDENTIALS",
+                "clientId": "c",
+            },
+        )
+        fs = feature_store.FeatureStore.from_response_json(
+            backend_fixtures["feature_store"]["get"]["response"]
+        )
+        connector = storage_connector.CRMAndAnalyticsConnector(
+            id=None,
+            name="snow",
+            featurestore_id=None,
+            crm_type=storage_connector.CRMSource.SERVICENOW,
+            instance="dev12345",
+            auth_method="OAUTH_CLIENT_CREDENTIALS",
+            client_id="c",
+            client_secret="s",
+        )
+
+        data_source = fs.create_data_source(connector)
+
+        client._send_request.assert_called_once()
+        assert client._send_request.call_args.args[0] == "POST"
+        body = json.loads(client._send_request.call_args.kwargs["data"])
+        assert body["featurestoreId"] == fs.id
+        assert body["crmType"] == "SERVICENOW"
+        assert (
+            body["instance"],
+            body["authMethod"],
+            body["clientId"],
+            body["clientSecret"],
+        ) == ("dev12345", "OAUTH_CLIENT_CREDENTIALS", "c", "s")
+        assert body["username"] is None and body["password"] is None
+        saved = data_source.storage_connector
+        assert (saved.instance, saved.auth_method, saved.client_id) == (
+            "dev12345",
+            "OAUTH_CLIENT_CREDENTIALS",
+            "c",
+        )
 
 
 class TestSftpConnector:
