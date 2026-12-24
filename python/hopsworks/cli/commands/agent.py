@@ -35,11 +35,14 @@ def agent_list(ctx: click.Context) -> None:
     Args:
         ctx: Click context.
     """
-    ms = _get_model_serving(ctx)
     try:
-        deployments = ms.get_deployments()
+        deployments = _get_model_serving(ctx).get_deployments()
+    except click.ClickException:
+        raise
     except Exception as exc:  # noqa: BLE001
-        raise click.ClickException(f"Could not list agents: {exc}") from exc
+        if not session.no_models_dataset(exc):
+            raise click.ClickException(f"Could not list agents: {exc}") from exc
+        deployments = []
 
     rows = []
     for d in deployments or []:
