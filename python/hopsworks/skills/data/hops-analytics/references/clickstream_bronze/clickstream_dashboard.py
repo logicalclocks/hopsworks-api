@@ -9,9 +9,10 @@ the most viewed products (tables).
 
 The program behind the clickstream layer's Superset dashboard, which /hops-bronze runs once the
 semantic project is registered. It follows hops-superset's dashboard program, and every chart
-reads a metric of the semantic project, so the dashboard shows the numbers the metrics define.
-Each chart reads the caller's semantic connection in Superset; where Superset has none, it reads
-a dataset over the metric query's SQL on the Trino connection instead.
+reads metrics of one table of the semantic project, so the dashboard shows the numbers the
+metrics define. Each chart reads the caller's dataset of its table on the semantic connection in
+Superset; where Superset has none, it reads a dataset on the Trino connection over the SQL the
+chart's MetricFlow SQL statement compiles to.
 
     python clickstream_dashboard.py            # create, or update in place; prints its id, title, URL and empty charts as JSON
     python clickstream_dashboard.py --delete   # remove what this program created
@@ -34,15 +35,22 @@ from urllib.parse import parse_qs, urlparse
 
 # The code of SEMANTIC_LAYER_DASHBOARDS_DISABLED: Superset has no semantic connections in this project.
 NO_SEMANTIC_CONNECTION = 600014
-TIME = "metric_time__day"
 
-# One entry per chart: its metrics, and for a bar or a table the group-bys, named as in queries.
+# One entry per chart: the table of the semantic project it reads, its metrics, for a line the
+# date or timestamp field it runs over, by day, and for a bar or a table the fields it groups by.
 CHARTS = [
-    {"name": "sessions", "title": "Sessions", "kind": "number", "metrics": ["sessions"]},
+    {
+        "name": "sessions",
+        "title": "Sessions",
+        "kind": "number",
+        "table": "sessions",
+        "metrics": ["sessions"],
+    },
     {
         "name": "conversion",
         "title": "Conversion rate",
         "kind": "number",
+        "table": "sessions",
         "metrics": ["conversion_rate"],
         "format": ".2%",
     },
@@ -50,6 +58,7 @@ CHARTS = [
         "name": "revenue",
         "title": "Revenue (EUR)",
         "kind": "number",
+        "table": "order_lines",
         "metrics": ["revenue"],
         "format": ",.0f",
     },
@@ -57,6 +66,7 @@ CHARTS = [
         "name": "aov",
         "title": "Average order value (EUR)",
         "kind": "number",
+        "table": "order_lines",
         "metrics": ["average_order_value"],
         "format": ",.2f",
     },
@@ -64,20 +74,25 @@ CHARTS = [
         "name": "traffic_daily",
         "title": "Sessions, sessions with a purchase and orders, per day",
         "kind": "line",
+        "table": "traffic_and_sales",
         "metrics": ["sessions", "purchase_sessions", "orders"],
+        "time": "occurred_at",
         "width": 6,
     },
     {
         "name": "revenue_daily",
         "title": "Revenue per day (EUR)",
         "kind": "line",
+        "table": "order_lines",
         "metrics": ["revenue"],
+        "time": "order_ts",
         "width": 6,
     },
     {
         "name": "funnel_device",
         "title": "Sessions reaching each step, by device",
         "kind": "bar",
+        "table": "sessions",
         "metrics": [
             "sessions",
             "product_view_sessions",
@@ -85,15 +100,16 @@ CHARTS = [
             "checkout_sessions",
             "purchase_sessions",
         ],
-        "by": ["session__device"],
+        "by": ["device"],
         "width": 6,
     },
     {
         "name": "conversion_referrer",
         "title": "Conversion rate by referrer",
         "kind": "bar",
+        "table": "sessions",
         "metrics": ["conversion_rate"],
-        "by": ["session__referrer"],
+        "by": ["referrer"],
         "format": ".1%",
         "width": 6,
     },
@@ -101,32 +117,36 @@ CHARTS = [
         "name": "revenue_category",
         "title": "Revenue by category (EUR)",
         "kind": "bar",
+        "table": "order_lines",
         "metrics": ["revenue"],
-        "by": ["order_line__category"],
+        "by": ["category"],
         "width": 6,
     },
     {
         "name": "revenue_country",
         "title": "Revenue by customer country (EUR)",
         "kind": "bar",
+        "table": "order_lines",
         "metrics": ["revenue"],
-        "by": ["order_line__customer_country"],
+        "by": ["customer_country"],
         "width": 6,
     },
     {
         "name": "top_products",
         "title": "Top products by revenue",
         "kind": "table",
+        "table": "order_lines",
         "metrics": ["revenue", "units_sold", "orders"],
-        "by": ["order_line__brand", "order_line__product_name"],
+        "by": ["brand", "product_name"],
         "width": 6,
     },
     {
         "name": "viewed_products",
         "title": "Most viewed products",
         "kind": "table",
-        "metrics": ["product_views", "add_to_carts", "view_to_cart_rate"],
-        "by": ["activity__brand", "activity__product_name"],
+        "table": "product_activity",
+        "metrics": ["product_view_count", "add_to_cart_count", "view_to_cart_rate"],
+        "by": ["brand", "product_name"],
         "formats": {"view_to_cart_rate": ".1%"},
         "width": 6,
     },
@@ -134,16 +154,29 @@ CHARTS = [
 
 
 def group_by(chart: dict) -> list[str]:
-    """What a chart's metric query groups by."""
-    return [TIME] if chart["kind"] == "line" else list(chart.get("by") or [])
+    """The fields a chart's query groups by."""
+    return [chart["time"]] if chart["kind"] == "line" else list(chart.get("by") or [])
+
+
+def statement(chart: dict) -> str:
+    """A chart's query in MetricFlow SQL: its metrics by its group-bys, a line's by day under the field's own name."""
+    columns = [
+        f"DATE_TRUNC('day', {name}) AS {name}" if chart["kind"] == "line" else name
+        for name in group_by(chart)
+    ]
+    columns += [f"AGG({metric}) AS {metric}" for metric in chart["metrics"]]
+    sql = f"SELECT {', '.join(columns)} FROM {chart['table']}"
+    if group_by(chart):
+        sql += " GROUP BY " + ", ".join(str(i + 1) for i in range(len(group_by(chart))))
+    return sql
 
 
 def params(chart: dict, semantic: bool) -> dict:
-    """A chart's form data, over the semantic project's metrics table or over a dataset of its own metric query.
+    """A chart's form data, over the semantic connection's dataset of its table or over a dataset of its own statement.
 
-    On the metrics table a metric is a saved metric of its name, which the semantic layer computes
-    at the chart's group-bys. A dataset of a metric query already holds one row per group, so a
-    chart reads each value as it is, with MAX.
+    On the semantic connection's dataset a metric is a saved metric of its name, which the semantic
+    layer computes at the chart's group-bys. A dataset of a chart's statement already holds one row
+    per group, so a chart reads each value as it is, with MAX.
     """
 
     def metric(name: str):
@@ -170,7 +203,7 @@ def params(chart: dict, semantic: bool) -> dict:
     if kind == "line":
         return {
             "viz_type": "echarts_timeseries_line",
-            "x_axis": TIME,
+            "x_axis": chart["time"],
             "time_grain_sqla": "P1D",
             "metrics": metrics,
             "groupby": [],
@@ -226,8 +259,8 @@ def query_context(chart: dict, dataset_id: int, semantic: bool) -> dict:
         query["columns"] = [
             {
                 "columnType": "BASE_AXIS",
-                "sqlExpression": TIME,
-                "label": TIME,
+                "sqlExpression": chart["time"],
+                "label": chart["time"],
                 "isColumnReference": True,
                 "expressionType": "SQL",
                 "timeGrain": "P1D",
@@ -283,14 +316,15 @@ def find_trino_db_id(api) -> int:
     raise RuntimeError("No Trino database connection found in Superset")
 
 
-def semantic_dataset(semantic_project, metric: str) -> int | None:
-    """The caller's dataset of the semantic project's metrics table, None when Superset has no semantic connection.
+def semantic_dataset(semantic_project, table: str, metric: str) -> int | None:
+    """The caller's dataset of a table of the semantic project, None when Superset has no semantic connection.
 
-    Hopsworks creates it, or refreshes its columns, when it makes an Explore link: each metric
-    becomes a saved metric of the dataset and the time columns are marked temporal.
+    Hopsworks creates it, or refreshes its columns, when it makes an Explore link of one of the
+    table's metrics: each metric becomes a saved metric of the dataset and the time columns are
+    marked temporal.
     """
     try:
-        link = semantic_project.explore_url(metric)
+        link = semantic_project.explore_url(f"{table}.{metric}")
     except Exception as err:
         if getattr(err, "error_code", None) == NO_SEMANTIC_CONNECTION:
             return None
@@ -301,7 +335,7 @@ def semantic_dataset(semantic_project, metric: str) -> int | None:
 
 
 def metric_dataset_name(title: str, chart: dict) -> str:
-    """The dataset of a chart's metric query, named after the dashboard, so two programs never share one."""
+    """The dataset of a chart's statement, named after the dashboard, so two programs never share one."""
     slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")
     digest = hashlib.sha256(title.encode()).hexdigest()[:8]
     return f"{slug}_{digest}__{chart['name']}"
@@ -310,8 +344,8 @@ def metric_dataset_name(title: str, chart: dict) -> str:
 def ensure_metric_dataset(
     api, database_id: int, schema: str, semantic_project, title: str, chart: dict
 ) -> int:
-    """Write the SQL the semantic layer compiles now into the chart's dataset, creating it if needed."""
-    sql = semantic_project.sql(chart["metrics"], group_by=group_by(chart) or None)
+    """Write the SQL the chart's statement compiles to now into the chart's dataset, creating it if needed."""
+    sql = semantic_project.sql(statement(chart))
     name = metric_dataset_name(title, chart)
     for ds in list_all(api, "dataset"):
         if ds.get("table_name") == name and ds.get("schema") == schema:
@@ -423,9 +457,18 @@ def position_json(title: str, chart_ids: list[int]) -> str:
 def build(api, project, semantic_project, title: str) -> tuple[int, list[str]]:
     """Create or update the datasets, charts and dashboard; return the dashboard id and the charts with no data."""
     # Looked up before the old charts go, so a failure leaves the dashboard as it was.
-    on_table = semantic_dataset(semantic_project, CHARTS[0]["metrics"][0])
+    first = {}
+    for chart in CHARTS:
+        first.setdefault(chart["table"], chart["metrics"][0])
+    on_table = {}
+    for table, metric in first.items():
+        found = semantic_dataset(semantic_project, table, metric)
+        if found is None:
+            on_table = None
+            break
+        on_table[table] = found
     if on_table is not None:
-        datasets = {chart["name"]: on_table for chart in CHARTS}
+        datasets = {chart["name"]: on_table[chart["table"]] for chart in CHARTS}
     else:
         schema = f"{project.name.lower()}_featurestore"
         database_id = find_trino_db_id(api)
@@ -470,7 +513,7 @@ def build(api, project, semantic_project, title: str) -> tuple[int, list[str]]:
 
 
 def delete(api, project, title: str) -> dict[str, list]:
-    """Remove this program's dashboard and charts, and its metric query datasets no other chart uses."""
+    """Remove this program's dashboard and charts, and the datasets of its charts' statements no other chart uses."""
     removed: dict[str, list] = {"dashboards": [], "charts": [], "datasets": []}
     dashboard_id = find_dashboard(api, title)
     charts = owned_charts(api, dashboard_id, title)
@@ -480,7 +523,7 @@ def delete(api, project, title: str) -> dict[str, list]:
     for chart_id in charts:
         api.delete_chart(chart_id)
         removed["charts"].append(chart_id)
-    # The semantic connection's dataset of the metrics table is the member's, shared by their dashboards: it stays.
+    # The semantic connection's datasets of the tables are the member's, shared by their dashboards: they stay.
     schema = f"{project.name.lower()}_featurestore"
     ours = {metric_dataset_name(title, chart) for chart in CHARTS}
     in_use = {c.get("datasource_id") for c in list_all(api, "chart")}

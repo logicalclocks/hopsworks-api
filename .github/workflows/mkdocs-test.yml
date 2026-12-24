@@ -14,11 +14,32 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The docs link the API reference of this repo. A change to both repos has a
+      # PR in each, from branches of one name and owner: this PR is checked against
+      # the docs with that open docs PR merged into its base.
+      - name: Find the docs PR this PR goes with
+        id: docs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_OWNER: ${{ github.event.pull_request.head.repo.owner.login }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          number=$(gh api --method GET repos/logicalclocks/logicalclocks.github.io/pulls \
+            -f state=open -f head="$HEAD_OWNER:$HEAD_REF" -f base="$BASE_REF" \
+            --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            echo "::warning::Checked against logicalclocks/logicalclocks.github.io#$number, which is not merged: merge it together with this PR."
+            echo "ref=refs/pull/$number/merge" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout the docs repo
         uses: actions/checkout@v7
         with:
           repository: logicalclocks/logicalclocks.github.io
-          ref: ${{ github.base_ref }}
+          ref: ${{ steps.docs.outputs.ref }}
           fetch-depth: 0
           path: logicalclocks.github.io
 

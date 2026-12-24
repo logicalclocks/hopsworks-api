@@ -1,13 +1,10 @@
-"""``hops semantic``: Semantic Layer projects, builds, tags, discovery, metric queries, tests and Superset dashboards.
+"""``hops semantic``: Semantic Layer projects, builds, tags, discovery, MetricFlow SQL queries, tests and Superset dashboards.
 
-Wraps ``project.get_semantic_layer_api()``. The query verbs follow MetricFlow's
-``mf`` CLI: metrics and group-bys are comma-separated, ``--where`` repeats,
-``--order-by`` (alias ``--order``) sorts descending on a leading ``-``,
-``query --explain`` prints the SQL instead of running it, and ``--saved-query``
-runs a saved query instead of ``--metrics``.
-``init`` scaffolds a dbt project over feature groups, optionally in a new private GitHub repository cloned through Hopsworks git.
-``time-spine create`` writes the time spine feature group that cumulative metrics and offsets join to.
-``export list|run`` shows and runs the exports that write saved queries into feature groups, and ``connect`` prints what a dbt Semantic Layer client needs.
+Wraps ``project.get_semantic_layer_api()``.
+``query`` and ``sql`` take one MetricFlow SQL statement, or ``--saved-query`` to name a saved query.
+``catalog``, ``metrics``, ``saved-queries``, ``search`` and ``objects`` read what the current build serves.
+``init`` scaffolds ``knowledge:`` YAML over feature groups, optionally in a new private GitHub repository cloned through Hopsworks git.
+``export list|run`` shows and runs the exports that write saved queries into feature groups, and ``connect`` prints what an Arrow Flight SQL client needs.
 ``transfer-ownership`` hands a semantic project, and so the identity its export jobs run as, to another Data Owner.
 ``history`` lists the queries run on a semantic project over every API.
 """
@@ -40,19 +37,17 @@ from hopsworks_common.client.exceptions import (
     SemanticBuildException,
     SemanticLayerException,
 )
-from hopsworks_common.core.semantic_layer_api import _SPINE_GRAINS
-from hopsworks_common.semantic_layer import _GRAINS
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from hopsworks_common.semantic_layer import SemanticBuild, SemanticProject
 
 
 @click.group("semantic")
 def semantic_group() -> None:
-    """Semantic Layer: metrics over feature groups, compiled from YAML and queried."""
+    """Semantic Layer: datasets and metrics over feature groups, compiled from YAML and queried with MetricFlow SQL."""
 
 
 def _api(ctx: click.Context) -> Any:
@@ -76,15 +71,6 @@ def _split(
     return [item for item in items if item] or None
 
 
-def _split_given(
-    _ctx: click.Context, _param: click.Parameter, values: tuple[str, ...]
-) -> list[str] | None:
-    """As ``_split``, but an option given only empty, as ``--group-by ""``, is an empty list rather than ``None``."""
-    if not values:
-        return None
-    return _split(_ctx, _param, values) or []
-
-
 def _build_label(build: SemanticBuild | None) -> str:
     return f"{build.id} {build.status}" if build else "-"
 
@@ -104,8 +90,10 @@ def _parse_tags(
     return tags or None
 
 
-# The gateway caches each caller's session for up to a minute; a little longer covers the request.
-_SERVING_WAIT_SECONDS = 90
+# How long past the gateway's session cache, a minute when the gateway does not say, a test waits
+# for the gateway to serve the build it compiled.
+_SESSION_SECONDS = 60
+_SERVING_MARGIN_SECONDS = 30
 _SERVING_POLL_SECONDS = 5
 # Where init clones a repository, and writes a scaffold unless --path names another directory.
 _SEMANTIC_DIR = "Resources/semantic"
@@ -130,12 +118,11 @@ def list_cmd(ctx: click.Context) -> None:
         output.print_json([sp.to_dict() for sp in projects])
         return
     output.print_table(
-        ["NAME", "ID", "FORMAT", "MODE", "CURRENT BUILD", "LATEST BUILD", "ROOT PATH"],
+        ["NAME", "ID", "MODE", "CURRENT BUILD", "LATEST BUILD", "ROOT PATH"],
         [
             [
                 sp.name,
                 sp.id,
-                sp.format,
                 sp.deployment_mode,
                 sp.current_build_id or "-",
                 _build_label(sp.latest_build),
@@ -160,16 +147,13 @@ def list_cmd(ctx: click.Context) -> None:
     "--path",
     "root_path",
     required=True,
-    help="Directory of the definitions (a dbt project's root), relative to the "
-    "project, under /hopsfs/, or /Projects/<project>/...",
+    help="Directory of the definitions, relative to the project, under /hopsfs/, "
+    "or /Projects/<project>/...",
 )
 @click.option(
-    "--format",
-    "fmt",
-    type=click.Choice(["AUTO", "DBT", "NATIVE", "MANIFEST_JSON"], case_sensitive=False),
-    default="AUTO",
-    show_default=True,
-    help="Format of the definitions; AUTO detects it from the files.",
+    "--git-repository-id",
+    type=int,
+    help="Hopsworks git repository that holds --path; detected from the path by default.",
 )
 @click.option(
     "--mode",
@@ -193,24 +177,26 @@ def create_cmd(
     ctx: click.Context,
     name: str,
     root_path: str,
-    fmt: str,
+    git_repository_id: int | None,
     mode: str,
     tags: dict[str, Any] | None,
 ) -> None:
     """Register a directory of semantic definitions and start its first compile.
 
+    A compile reads the `knowledge:` YAML files, the saved-query `.sql` files and the pages under the directory.
+
     Args:
         ctx: Click context.
         name: Semantic project name.
         root_path: Directory of the definitions.
-        fmt: Format of the definitions.
+        git_repository_id: Hopsworks git repository holding the directory.
         mode: Deployment mode.
         tags: Tags to attach in the same request.
     """
     sp = _api(ctx).create_project(
         name,
         root_path,
-        format=fmt.upper(),
+        git_repository_id=git_repository_id,
         deployment_mode=mode.upper(),
         **({"tags": tags} if tags else {}),
     )
@@ -286,7 +272,6 @@ def show_cmd(ctx: click.Context, name: str) -> None:
             ["id", sp.id],
             ["root path", sp.root_path],
             ["git repository", sp.git_repository_id or "-"],
-            ["format", sp.format],
             ["mode", sp.deployment_mode],
             ["owner", sp.owner or "-"],
             ["current build", sp.current_build_id or "-"],
@@ -302,12 +287,6 @@ def show_cmd(ctx: click.Context, name: str) -> None:
 @click.argument("name")
 @click.option("--path", "root_path", help="New directory of the definitions.")
 @click.option(
-    "--format",
-    "fmt",
-    type=click.Choice(["AUTO", "DBT", "NATIVE", "MANIFEST_JSON"], case_sensitive=False),
-    help="New format of the definitions.",
-)
-@click.option(
     "--mode",
     type=click.Choice(["FOLLOW", "PINNED"], case_sensitive=False),
     help="New deployment mode.",
@@ -317,38 +296,34 @@ def update_cmd(
     ctx: click.Context,
     name: str,
     root_path: str | None,
-    fmt: str | None,
     mode: str | None,
 ) -> None:
-    """Change a semantic project's root path, format or deployment mode.
+    """Change a semantic project's root path or deployment mode.
 
-    A new root path or format compiles the definitions again in the background.
+    A new root path compiles the definitions again in the background.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
         root_path: New directory of the definitions.
-        fmt: New format.
         mode: New deployment mode.
     """
-    if root_path is None and fmt is None and mode is None:
-        raise click.UsageError("Give at least one of --path, --format and --mode.")
+    if root_path is None and mode is None:
+        raise click.UsageError("Give at least one of --path and --mode.")
     sp = _semantic_project(ctx, name).update(
         root_path=root_path,
-        format=fmt.upper() if fmt else None,
         deployment_mode=mode.upper() if mode else None,
     )
     if output.JSON_MODE:
         output.print_json(sp.to_dict())
         return
     output.success(
-        "Updated semantic project %s: %s, %s, %s.",
+        "Updated semantic project %s: %s, %s.",
         sp.name,
         sp.root_path,
-        sp.format,
         sp.deployment_mode,
     )
-    if root_path is not None or fmt is not None:
+    if root_path is not None:
         output.info(
             "It compiles again; follow it with `hops semantic builds %s`.", sp.name
         )
@@ -392,7 +367,7 @@ def transfer_ownership_cmd(
     epilog="""\b
 Examples:
   hops semantic init sales --from-fg orders --from-fg customers:2
-      writes Resources/semantic/sales/{dbt_project.yml,models/semantic.yml} and registers it
+      writes Resources/semantic/sales/models/sales.yml and registers it
   hops semantic init sales --from-fg orders --repo new
       the same in a new private GitHub repository, cloned through Hopsworks git
   hops semantic init sales --repo https://github.com/acme/metrics.git
@@ -405,7 +380,7 @@ Examples:
     "from_fg",
     multiple=True,
     metavar="FG[:VERSION]",
-    help="Scaffold a semantic model for this feature group, at its latest version "
+    help="Scaffold a dataset for this feature group, at its latest version "
     "unless one is given; repeatable.",
 )
 @click.option(
@@ -419,13 +394,6 @@ Examples:
     help="'new' for a new private GitHub repository (needs the GitHub CLI logged "
     "in, or a GitHub token saved in your Hopsworks account), or the URL of an "
     "existing repository to clone and register.",
-)
-@click.option(
-    "--format",
-    "fmt",
-    type=click.Choice(["AUTO", "DBT", "NATIVE", "MANIFEST_JSON"], case_sensitive=False),
-    help="Format of the definitions; default DBT for a scaffold, AUTO for an "
-    "existing repository.",
 )
 @click.option(
     "--mode",
@@ -469,19 +437,16 @@ def init_cmd(
     from_fg: tuple[str, ...],
     root_path: str | None,
     repo: str | None,
-    fmt: str | None,
     mode: str,
     tags: dict[str, Any] | None,
     yes: bool,
     save_login: bool | None,
     account: str | None,
 ) -> None:
-    """Scaffold a dbt project over feature groups, register it as a semantic project, and compile it.
+    """Scaffold semantic definitions over feature groups, register them as a semantic project, and compile it.
 
-    Each --from-fg feature group becomes a semantic model: its primary key the primary
-    entity, its event time the time dimension (day grain), its string features
-    categorical dimensions, and a row count and a sum per numeric feature its measures.
-    One simple metric per measure is written commented out: uncomment the ones to serve.
+    Each --from-fg feature group becomes a dataset in models/<name>.yml: it reads the feature group with ref() at its version, takes its primary key, and counts its rows in a row_count calculation.
+    A SUM calculation per numeric feature is written commented out: uncomment the ones to serve.
     With --repo new the project lives in a new private GitHub repository, hops-semantic-<name>
     or the next free name, cloned through Hopsworks git into Resources/semantic/, so a pull
     recompiles it and each build records its commit. The repository is created with the GitHub
@@ -495,11 +460,10 @@ def init_cmd(
 
     Args:
         ctx: Click context.
-        name: Semantic project name, also the dbt project's name.
+        name: Semantic project name, also the name of its definition file.
         from_fg: Feature groups to scaffold, each name[:version].
         root_path: HopsFS directory of the scaffold.
         repo: 'new', or the URL of an existing repository.
-        fmt: Format of the definitions.
         mode: Deployment mode.
         tags: Tags to attach to the semantic project.
         yes: Skip the confirmations of --repo new.
@@ -536,7 +500,6 @@ def init_cmd(
             f"Semantic projects here must carry the tags {', '.join(missing)}; pass each with "
             "--tag NAME=VALUE."
         )
-    fmt = (fmt or ("AUTO" if existing else "DBT")).upper()
     url = repo if existing else None
     git_repository_id = None
     externals = []
@@ -554,14 +517,14 @@ def init_cmd(
             label = fg_cmd._fg_type_label(fg)
             if label == "spine":
                 refused.append(
-                    f"{fg.name} version {fg.version}: a spine group holds no rows for a semantic model to read"
+                    f"{fg.name} version {fg.version}: a spine group holds no rows for a dataset to read"
                 )
             elif label == "external":
                 source = fg_cmd._source_to_dict(fg)
                 if source["query"] or not source["table"]:
                     refused.append(
                         f"{fg.name} version {fg.version}: an external feature group over a SQL query or a path "
-                        "has no table for a semantic model to read"
+                        "has no table for a dataset to read"
                     )
                 else:
                     externals.append(f"{fg.name} version {fg.version}")
@@ -583,7 +546,6 @@ def init_cmd(
             name,
             path,
             git_repository_id=git_repository_id,
-            format=fmt,
             deployment_mode=mode.upper(),
             **({"tags": tags} if tags else {}),
         )
@@ -595,10 +557,10 @@ def init_cmd(
         raise click.ClickException(
             f"Registering {name} failed: {exc}. The definitions are in {path}; once the cause is "
             f"fixed, register them with `hops semantic create {name} --path {shlex.quote(path)}"
-            f" --format {fmt}{tag_args}`."
+            f"{tag_args}`."
         ) from exc
     build = None
-    # A scaffold without feature groups has no semantic model yet, which no compile accepts.
+    # A scaffold without feature groups has no dataset to serve yet.
     if existing or from_fg:
         try:
             build = sp.compile(wait=True)
@@ -636,10 +598,11 @@ def init_cmd(
             )
         if not existing:
             output.info(
-                "%s models/semantic.yml, then run `hops semantic compile %s --wait`.",
-                "Uncomment the metrics to serve in"
+                "%s models/%s.yml, then run `hops semantic compile %s --wait`.",
+                "Uncomment the calculations to serve in"
                 if from_fg
-                else "Add semantic models and metrics to",
+                else "Add datasets to",
+                name,
                 name,
             )
     if build and build.status != "VALID":
@@ -893,15 +856,46 @@ def promote_cmd(ctx: click.Context, name: str, build_id: int) -> None:
 # region Discovery
 
 
-@semantic_group.command("metrics")
+@semantic_group.command("catalog")
 @click.argument("name")
 @click.option(
-    "--group-by",
-    "group_by",
-    multiple=True,
-    callback=_split,
-    help="Only metrics that can be grouped by all of these, comma-separated.",
+    "--table",
+    help="Only this table: a dataset, entity, constellation or saved query.",
 )
+@click.pass_context
+def catalog_cmd(ctx: click.Context, name: str, table: str | None) -> None:
+    """List the tables of a semantic project's current build and their fields, one row per field.
+
+    A statement reads a metric field with AGG(<field>), a relationship, or a role with a target, as <field>.<field of the target>, and any other field by its name.
+
+    Args:
+        ctx: Click context.
+        name: Semantic project name.
+        table: Name of the one table to list.
+    """
+    catalog = _semantic_project(ctx, name).catalog(table=table)
+    if output.JSON_MODE:
+        output.print_json(catalog)
+        return
+    output.print_table(
+        ["TABLE", "TYPE", "FIELD", "KIND", "DATATYPE", "TARGET"],
+        [
+            [
+                listed["name"],
+                listed.get("type") or "-",
+                field["name"],
+                field.get("kind") or "-",
+                field.get("datatype") or "-",
+                field.get("target") or "-",
+            ]
+            for listed in catalog.get("tables") or []
+            for field in listed.get("fields") or []
+        ],
+    )
+
+
+@semantic_group.command("metrics")
+@click.argument("name")
 @click.option(
     "--tag",
     "tags",
@@ -910,46 +904,49 @@ def promote_cmd(ctx: click.Context, name: str, build_id: int) -> None:
     "all of which must be set.",
 )
 @click.pass_context
-def metrics_cmd(
-    ctx: click.Context, name: str, group_by: list[str] | None, tags: tuple[str, ...]
-) -> None:
+def metrics_cmd(ctx: click.Context, name: str, tags: tuple[str, ...]) -> None:
     """List the metrics of a semantic project's current build, with the tag schemas each sets.
+
+    A metric is read from its table with AGG(<field>), as in `SELECT AGG(revenue) FROM orders`.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
-        group_by: Group-by names the metrics must support.
         tags: Tag schema names the metrics must set.
     """
-    sp = _semantic_project(ctx, name)
-    metrics = sp.list_metrics(tag=list(tags) or None)
-    if group_by:
-        compatible = set(sp.compatible_metrics(group_by))
-        metrics = [m for m in metrics if m.name in compatible]
+    metrics = _semantic_project(ctx, name).list_metrics(tags=list(tags) or None)
     if output.JSON_MODE:
-        output.print_json([m.to_dict() for m in metrics])
+        output.print_json(metrics)
         return
     output.print_table(
-        ["NAME", "TYPE", "AGG", "LABEL", "TAGS", "DESCRIPTION"],
+        ["TABLE", "METRIC", "LABEL", "DATATYPE", "TAGS"],
         [
             [
-                m.name,
-                m.type,
-                m.agg or "-",
-                m.label or "-",
-                ",".join(sorted(m.tags or {})) or "-",
-                output.first_line(m.description),
+                m["table"],
+                m["name"],
+                m.get("label") or "-",
+                m.get("datatype") or "-",
+                ",".join(sorted(m.get("tags") or {})) or "-",
             ]
             for m in metrics
         ],
     )
 
 
+def _export_target(export: dict[str, Any] | None) -> str:
+    if not export:
+        return "-"
+    target = f"{export.get('featureGroup')} v{export.get('version')}"
+    return target if export.get("enabled", True) else f"{target} (disabled)"
+
+
 @semantic_group.command("saved-queries")
 @click.argument("name")
 @click.pass_context
 def saved_queries_cmd(ctx: click.Context, name: str) -> None:
-    """List the saved queries of a semantic project's current build; run one with --saved-query on query or sql.
+    """List the saved queries of a semantic project's current build, with the feature group each exports to.
+
+    Run one with --saved-query on `hops semantic query` or `sql`, or read it as a table in a statement of your own.
 
     Args:
         ctx: Click context.
@@ -957,121 +954,117 @@ def saved_queries_cmd(ctx: click.Context, name: str) -> None:
     """
     saved_queries = _semantic_project(ctx, name).list_saved_queries()
     if output.JSON_MODE:
-        output.print_json([q.to_dict() for q in saved_queries])
+        output.print_json(saved_queries)
         return
     output.print_table(
-        ["NAME", "LABEL", "METRICS", "GROUP-BYS"],
+        ["NAME", "LABEL", "COLUMNS", "EXPORT"],
         [
             [
-                q.name,
-                q.label or "-",
-                ",".join(q.metrics) or "-",
-                ",".join(q.group_by) or "-",
+                q["name"],
+                q.get("label") or "-",
+                ",".join(q.get("columns") or []) or "-",
+                _export_target(q.get("export")),
             ]
             for q in saved_queries
         ],
     )
 
 
-@semantic_group.command("dimensions")
+@semantic_group.command("search")
 @click.argument("name")
+@click.argument("text")
 @click.option(
-    "--metrics",
+    "--type",
+    "types",
     multiple=True,
-    callback=_split,
-    help="Only dimensions every one of these metrics supports, comma-separated.",
+    help="Only objects of this type, as MetricFlow names it, such as Dataset, "
+    "Calculation, Metric or Page; repeatable.",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(1, 100),
+    default=10,
+    show_default=True,
+    help="Most results to list.",
+)
+@click.option(
+    "--offset",
+    type=click.IntRange(min=0),
+    default=0,
+    show_default=True,
+    help="Results to skip; a page that is not the last says the offset of the next.",
 )
 @click.pass_context
-def dimensions_cmd(ctx: click.Context, name: str, metrics: list[str] | None) -> None:
-    """List the dimensions metrics can be grouped by.
-
-    Args:
-        ctx: Click context.
-        name: Semantic project name.
-        metrics: Metric names.
-    """
-    dimensions = _semantic_project(ctx, name).dimensions(metrics=metrics)
-    if output.JSON_MODE:
-        output.print_json([d.to_dict() for d in dimensions])
-        return
-    output.print_table(
-        ["NAME", "TYPE", "GRANULARITY", "DESCRIPTION"],
-        [
-            [
-                d.name,
-                d.type,
-                d.granularity or "-",
-                output.first_line(d.description),
-            ]
-            for d in dimensions
-        ],
-    )
-
-
-@semantic_group.command("entities")
-@click.argument("name")
-@click.option(
-    "--metrics",
-    multiple=True,
-    callback=_split,
-    help="Only entities every one of these metrics can be grouped by, comma-separated.",
-)
-@click.pass_context
-def entities_cmd(ctx: click.Context, name: str, metrics: list[str] | None) -> None:
-    """List the entities: the keys that join semantic models, and group-bys too.
-
-    Args:
-        ctx: Click context.
-        name: Semantic project name.
-        metrics: Metric names.
-    """
-    entities = _semantic_project(ctx, name).entities(metrics=metrics)
-    if output.JSON_MODE:
-        output.print_json([e.to_dict() for e in entities])
-        return
-    output.print_table(
-        ["NAME", "DESCRIPTION"],
-        [[e.name, output.first_line(e.description)] for e in entities],
-    )
-
-
-@semantic_group.command("dimension-values")
-@click.argument("name")
-@click.argument("group_by")
-@click.option(
-    "--metrics",
-    multiple=True,
-    callback=_split,
-    help="Only values that occur in the rows of these metrics, comma-separated.",
-)
-@click.option(
-    "--limit", type=int, default=100, show_default=True, help="Most values to list."
-)
-@click.pass_context
-def dimension_values_cmd(
+def search_cmd(
     ctx: click.Context,
     name: str,
-    group_by: str,
-    metrics: list[str] | None,
+    text: str,
+    types: tuple[str, ...],
     limit: int,
+    offset: int,
 ) -> None:
-    """List the distinct values of a dimension, read on the query engine as you.
+    """Search the definitions of a semantic project's current build by their names, labels and descriptions.
+
+    `hops semantic objects` prints the definitions of the ids it lists.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
-        group_by: Dimension name, such as customer__country.
-        metrics: Metric names.
-        limit: Most values to list.
+        text: Text to search for.
+        types: Object types to keep.
+        limit: Most results to list.
+        offset: Results to skip.
     """
-    values = _semantic_project(ctx, name).dimension_values(
-        group_by, metrics=metrics, limit=limit
+    found = _semantic_project(ctx, name).search(
+        text, limit=limit, offset=offset, types=list(types) or None
     )
     if output.JSON_MODE:
-        output.print_json(values)
+        output.print_json(found)
         return
-    for value in values:
-        click.echo("" if value is None else value)
+    output.print_table(
+        ["ID", "TYPE", "LABEL", "PARENT", "SCORE", "DESCRIPTION"],
+        [
+            [
+                hit["id"],
+                hit.get("type") or "-",
+                hit.get("label") or "-",
+                hit.get("parent") or "-",
+                "-"
+                if not isinstance(hit.get("score"), (int, float))
+                else f"{hit['score']:.3f}",
+                output.first_line(hit.get("description")),
+            ]
+            for hit in found.get("results") or []
+        ],
+    )
+    if found.get("next_offset") is not None:
+        output.info(
+            "%s matches; the next page is --offset %s.",
+            found.get("total"),
+            found["next_offset"],
+        )
+
+
+@semantic_group.command("objects")
+@click.argument("name")
+@click.argument("ids", nargs=-1, required=True, metavar="ID")
+@click.pass_context
+def objects_cmd(ctx: click.Context, name: str, ids: tuple[str, ...]) -> None:
+    """Print the definitions of objects of a semantic project's current build as JSON, by id.
+
+    An id comes from `hops semantic search`, or is written by kind and name, such as dataset:orders or metric:orders:revenue.
+    An id the build has no object for prints as null.
+
+    Args:
+        ctx: Click context.
+        name: Semantic project name.
+        ids: One to 100 object ids.
+    """
+    objects = _semantic_project(ctx, name).get_objects(list(ids))
+    output.print_json(objects)
+    missing = [i for i in ids if objects.get(i) is None]
+    if missing:
+        output.warn("The current build has no object %s.", ", ".join(missing))
 
 
 # endregion
@@ -1079,141 +1072,75 @@ def dimension_values_cmd(
 # region Queries
 
 
-def _query_options(fn: Callable) -> Callable:
-    """The query flags ``sql`` and ``query`` share, spelled as in ``mf query``."""
-    options = [
-        click.option(
-            "--metrics",
-            multiple=True,
-            callback=_split,
-            help="Metrics, comma-separated: --metrics revenue,order_count. "
-            "Required unless --saved-query is given.",
-        ),
-        click.option(
-            "--saved-query",
-            "saved_query",
-            help="Run a saved query (hops semantic saved-queries) instead of --metrics; "
-            "--group-by, --order-by and --limit replace its own, --where adds to its filters. "
-            '--group-by "" asks for its totals and --order-by "" drops its sort.',
-        ),
-        click.option(
-            "--group-by",
-            "group_by",
-            multiple=True,
-            callback=_split_given,
-            help="Group-bys, comma-separated: --group-by metric_time__month,"
-            "customer__country. Suffix a time dimension with a grain (__day ... "
-            "__year) or a date part (__extract_dow).",
-        ),
-        click.option(
-            "--where",
-            multiple=True,
-            help="Filter in MetricFlow's syntax, repeatable: "
-            "--where \"{{ Dimension('customer__country') }} = 'SE'\".",
-        ),
-        click.option(
-            "--order-by",
-            "--order",
-            "order_by",
-            multiple=True,
-            callback=_split_given,
-            help="Columns to sort by, comma-separated; a leading - sorts "
-            "descending: --order-by -revenue,metric_time__month.",
-        ),
-        click.option("--limit", type=int, help="Maximum number of rows."),
-        click.option(
-            "--start-time",
-            help="Earliest metric_time as ISO-8601, inclusive and truncated to the "
-            "query's time grain.",
-        ),
-        click.option(
-            "--end-time",
-            help="Latest metric_time as ISO-8601, inclusive and truncated to the "
-            "query's time grain: a monthly query ending 2026-02-01 includes February.",
-        ),
-    ]
-    for option in reversed(options):
-        fn = option(fn)
-    return fn
+_saved_query_option = click.option(
+    "--saved-query",
+    "saved_query",
+    help="Name of a saved query (hops semantic saved-queries), instead of a statement.",
+)
 
 
-def _metrics_or_saved_query(
-    metrics: list[str] | None, saved_query: str | None
-) -> dict[str, Any]:
-    if metrics and saved_query:
+def _statement(statement: str | None, saved_query: str | None) -> dict[str, str]:
+    """The SDK arguments for a MetricFlow SQL statement or a saved query.
+
+    Raises:
+        click.UsageError: Unless exactly one of the two is given.
+    """
+    if statement is not None and not statement.strip():
+        statement = None
+    if statement is not None and saved_query is not None:
         raise click.UsageError(
-            "Give --metrics or --saved-query, not both: a saved query names its own metrics."
+            "Give a statement or --saved-query, not both: a saved query is a statement of its own."
         )
-    if saved_query:
+    if saved_query is not None:
         return {"saved_query": saved_query}
-    if not metrics:
-        raise click.UsageError("Give --metrics, or --saved-query to run a saved query.")
-    return {"metrics": metrics}
+    if statement is None:
+        raise click.UsageError(
+            'Give a MetricFlow SQL statement, such as "SELECT AGG(revenue) FROM orders", '
+            "or --saved-query."
+        )
+    return {"sql": statement}
 
 
-def _query_kwargs(
-    metrics: list[str] | None,
-    saved_query: str | None,
-    group_by: list[str] | None,
-    where: tuple[str, ...],
-    order_by: list[str] | None,
-    limit: int | None,
-    start_time: str | None,
-    end_time: str | None,
-) -> dict[str, Any]:
-    return {
-        **_metrics_or_saved_query(metrics, saved_query),
-        "group_by": group_by,
-        "where": list(where) or None,
-        "order_by": order_by,
-        "limit": limit,
-        "time_range": (start_time, end_time) if start_time or end_time else None,
-    }
+_QUERY_EXAMPLES = """\b
+Examples:
+  hops semantic {command} sales "SELECT customer.country AS country, AGG(revenue) AS revenue
+      FROM orders WHERE status <> 'cancelled' GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+  hops semantic {command} sales "SELECT DATE_TRUNC('month', ordered_at) AS month,
+      AGG(revenue) AS revenue FROM orders GROUP BY 1"
+  hops semantic {command} sales --saved-query revenue_by_country
+"""
 
 
-@semantic_group.command("sql")
+@semantic_group.command("sql", epilog=_QUERY_EXAMPLES.format(command="sql"))
 @click.argument("name")
-@_query_options
+@click.argument("statement", required=False)
+@_saved_query_option
 @click.pass_context
 def sql_cmd(
-    ctx: click.Context,
-    name: str,
-    metrics: list[str] | None,
-    saved_query: str | None,
-    group_by: list[str] | None,
-    where: tuple[str, ...],
-    order_by: list[str] | None,
-    limit: int | None,
-    start_time: str | None,
-    end_time: str | None,
+    ctx: click.Context, name: str, statement: str | None, saved_query: str | None
 ) -> None:
-    """Print the SQL a metric query or a saved query compiles to, without running it.
+    """Print the Trino SQL a MetricFlow SQL statement or a saved query compiles to, without running it.
+
+    A statement is one SELECT over the semantic project's tables: a metric is read with AGG(<metric>), and a field across a relationship as <relationship>.<field>.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
-        metrics: Metric names.
-        saved_query: Saved query name, instead of metrics.
-        group_by: Group-by names.
-        where: Text filters.
-        order_by: Sort columns.
-        limit: Row limit.
-        start_time: Earliest metric_time, inclusive.
-        end_time: Latest metric_time, inclusive.
+        statement: One MetricFlow SQL query.
+        saved_query: Saved query name, instead of a statement.
     """
-    kwargs = _query_kwargs(
-        metrics, saved_query, group_by, where, order_by, limit, start_time, end_time
-    )
-    sql = _semantic_project(ctx, name).sql(**kwargs)
+    request = _statement(statement, saved_query)
+    sql = _semantic_project(ctx, name).sql(**request)
     if output.JSON_MODE:
         output.print_json({"sql": sql})
         return
     click.echo(sql)
 
 
-@semantic_group.command("query")
+@semantic_group.command("query", epilog=_QUERY_EXAMPLES.format(command="query"))
 @click.argument("name")
-@_query_options
+@click.argument("statement", required=False)
+@_saved_query_option
 @click.option(
     "--output",
     "-o",
@@ -1224,11 +1151,6 @@ def sql_cmd(
     help="How to print the rows; --json is the same as --output json.",
 )
 @click.option(
-    "--explain",
-    is_flag=True,
-    help="Print the SQL instead of running it, as `hops semantic sql` does.",
-)
-@click.option(
     "--no-cache",
     is_flag=True,
     help="Run the query on the engine even when the gateway's result cache holds it.",
@@ -1237,56 +1159,29 @@ def sql_cmd(
 def query_cmd(
     ctx: click.Context,
     name: str,
-    metrics: list[str] | None,
+    statement: str | None,
     saved_query: str | None,
-    group_by: list[str] | None,
-    where: tuple[str, ...],
-    order_by: list[str] | None,
-    limit: int | None,
-    start_time: str | None,
-    end_time: str | None,
     fmt: str,
-    explain: bool,
     no_cache: bool,
 ) -> None:
-    """Run a metric query or a saved query as you on the query engine and print the rows.
+    """Run a MetricFlow SQL statement or a saved query as you on the query engine and print the rows.
+
+    A statement is one SELECT over the semantic project's tables: a metric is read with AGG(<metric>), and a field across a relationship as <relationship>.<field>.
+    `hops semantic sql` prints the Trino SQL it compiles to.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
-        metrics: Metric names.
-        saved_query: Saved query name, instead of metrics.
-        group_by: Group-by names.
-        where: Text filters.
-        order_by: Sort columns.
-        limit: Row limit.
-        start_time: Earliest metric_time, inclusive.
-        end_time: Latest metric_time, inclusive.
+        statement: One MetricFlow SQL query.
+        saved_query: Saved query name, instead of a statement.
         fmt: table, json or csv.
-        explain: Print the SQL instead of the rows.
         no_cache: Skip the gateway's result cache.
     """
-    if explain:
-        ctx.invoke(
-            sql_cmd,
-            name=name,
-            metrics=metrics,
-            saved_query=saved_query,
-            group_by=group_by,
-            where=where,
-            order_by=order_by,
-            limit=limit,
-            start_time=start_time,
-            end_time=end_time,
-        )
-        return
     import pandas as pd
 
-    kwargs = _query_kwargs(
-        metrics, saved_query, group_by, where, order_by, limit, start_time, end_time
-    )
+    request = _statement(statement, saved_query)
     df = _semantic_project(ctx, name).query(
-        **kwargs, dataframe_type="pandas", read_cache=not no_cache
+        **request, cache=not no_cache, dataframe_type="pandas"
     )
     if output.JSON_MODE or fmt == "json":
         # NaN is not JSON; a missing value prints as null.
@@ -1310,68 +1205,95 @@ def query_cmd(
 # region Superset
 
 
-@semantic_group.command("dashboard")
+@semantic_group.command(
+    "dashboard",
+    epilog="""\b
+Examples:
+  hops semantic dashboard sales --table orders --metric revenue --metric order_count \\
+      --group-by status --time-column ordered_at
+  hops semantic dashboard sales --saved-query revenue_by_country --title "Revenue"
+""",
+)
 @click.argument("name")
+@click.option("--table", help="Dataset or constellation whose metrics to chart.")
 @click.option(
-    "--metrics",
+    "--metric",
+    "metrics",
     multiple=True,
     callback=_split,
-    help="Metrics to chart, one to eight, comma-separated: --metrics revenue,orders. "
-    "Required unless --saved-query is given.",
+    help="Metric of --table to chart, by its field name; repeatable or "
+    "comma-separated, one to eight.",
 )
 @click.option(
     "--group-by",
     "group_by",
     multiple=True,
     callback=_split,
-    help="Dimensions for the breakdown table and the native filters, comma-separated; "
-    "default the first categorical dimension the metrics share.",
+    help="Column of --table for the breakdown table and the native filters, such as "
+    "status, or a related dataset's, such as customer.country; repeatable or "
+    "comma-separated; the first text column by default.",
+)
+@click.option(
+    "--time-column",
+    help="Date or timestamp column of --table the charts over time read; its first "
+    "one by default.",
 )
 @click.option(
     "--saved-query",
     "saved_query",
-    help="Chart a saved query's metrics and group-bys, over its own table, instead of "
-    "--metrics and --group-by.",
+    help="Show a saved query's rows in a table, instead of charting --table and "
+    "--metric.",
 )
 @click.option(
     "--title",
-    help="Dashboard title; default '<semantic project>: <metric labels>', or "
-    "'<semantic project>: <saved query label>' with --saved-query. "
-    "A dashboard of yours with this title is updated in place.",
+    help="Dashboard title; by default named after the semantic project and the "
+    "metrics or the saved query. A dashboard of yours with this title is updated "
+    "in place.",
 )
 @click.pass_context
 def dashboard_cmd(
     ctx: click.Context,
     name: str,
+    table: str | None,
     metrics: list[str] | None,
     group_by: list[str] | None,
+    time_column: str | None,
     saved_query: str | None,
     title: str | None,
 ) -> None:
-    """Build a Superset dashboard of metrics, or of a saved query, on your semantic connection in Superset, and print its URL.
+    """Build a Superset dashboard of a table's metrics, or of a saved query, on your semantic connection in Superset, and print its URL.
 
-    Needs semantic dashboards on. The dashboard has a line chart per
-    metric over metric_time, a big number for the first metric, a breakdown table and
-    native filters, and you own it.
+    Needs semantic dashboards on.
+    The dashboard has a line chart per metric over --time-column, a big number for the first metric, a breakdown table and native filters, and you own it.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
-        metrics: Metric names.
-        group_by: Dimensions for the breakdown table and the filters.
-        saved_query: Saved query name, instead of metrics and group-bys.
+        table: Dataset or constellation of the metrics.
+        metrics: Metric field names of the table.
+        group_by: Columns of the table, or paths to a related dataset's, for the breakdown table and the filters.
+        time_column: Date or timestamp column of the table for the charts over time.
+        saved_query: Saved query name, instead of a table and its metrics.
         title: Dashboard title.
     """
-    _metrics_or_saved_query(metrics, saved_query)
-    if saved_query and group_by:
+    if saved_query and (table or metrics or group_by or time_column):
         raise click.UsageError(
-            "--group-by does not combine with --saved-query, which names its own group-bys."
+            "--saved-query shows the saved query's own columns: leave out --table, "
+            "--metric, --group-by and --time-column."
         )
+    if not saved_query and not (table and metrics):
+        raise click.UsageError("Give --table and --metric, or --saved-query.")
     sp = _semantic_project(ctx, name)
     if saved_query:
         dashboard = sp.create_dashboard(saved_query=saved_query, title=title)
     else:
-        dashboard = sp.create_dashboard(metrics, group_by=group_by, title=title)
+        dashboard = sp.create_dashboard(
+            table=table,
+            metrics=metrics,
+            group_by=group_by,
+            time_column=time_column,
+            title=title,
+        )
     if output.JSON_MODE:
         output.print_json(dashboard)
         return
@@ -1469,22 +1391,14 @@ def _iso(value: Any) -> str | None:
 
 
 def _history_query(request: Any) -> str:
-    """A recorded request in a line: its saved query or metrics, and its group-bys."""
-    if not isinstance(request, dict):
-        return "-"
-    if "call" in request:
-        args = request.get("args") or {}
-        return f"values of {args.get('group_by') or args.get('groupBy')}"
-    if request.get("savedQuery"):
-        return f"saved query {request['savedQuery']}"
-    group_by = [
-        g.get("name", "") + (f"__{g['grain']}" if g.get("grain") else "")
-        if isinstance(g, dict)
-        else str(g)
-        for g in request.get("groupBy") or []
-    ]
-    text = ",".join(str(m) for m in request.get("metrics") or [])
-    return f"{text} by {','.join(group_by)}" if group_by else text or "-"
+    """A recorded request in a line: its statement, or the saved query it ran."""
+    if isinstance(request, dict):
+        if request.get("savedQuery"):
+            return f"saved query {request['savedQuery']}"
+        request = request.get("sql")
+    if isinstance(request, str) and request.strip():
+        return " ".join(request.split())
+    return "-"
 
 
 # endregion
@@ -1494,7 +1408,7 @@ def _history_query(request: Any) -> str:
 
 @semantic_group.group("export")
 def export_group() -> None:
-    """Exports: feature groups that jobs fill with a saved query's rows, defined under the saved query's exports: in the YAML."""
+    """Exports: feature groups that jobs fill with a saved query's rows, defined under meta.hopsworks.export in the saved query's config header."""
 
 
 @export_group.command("list")
@@ -1588,57 +1502,43 @@ def export_run_cmd(ctx: click.Context, name: str, export: str, wait: bool) -> No
 
 @semantic_group.command("connect")
 @click.argument("name")
-@click.option("--ca-path", help="File to write the cluster's CA certificate to.")
 @click.option(
-    "--shell",
-    type=click.Choice(["posix", "powershell"]),
-    help="The shell the export lines are for. By default PowerShell on Windows, "
-    "except in Git Bash or another shell that sets SHELL, and POSIX elsewhere.",
+    "--ca-path",
+    help="File to write the cluster's CA certificate to, when its certificates come "
+    "from a private CA.",
 )
 @click.pass_context
-def connect_cmd(
-    ctx: click.Context, name: str, ca_path: str | None, shell: str | None
-) -> None:
-    """Print how a dbt Semantic Layer client reaches a semantic project: the URLs, and export lines for dbt-sl-sdk.
+def connect_cmd(ctx: click.Context, name: str, ca_path: str | None) -> None:
+    """Print what an Arrow Flight SQL client needs to reach a semantic project, apart from an API key.
 
-    The export lines go to stdout and the rest to stderr, so `eval "$(hops semantic connect sales)"` sets the variables.
-    In PowerShell they are PowerShell lines, for `hops semantic connect sales | Invoke-Expression`.
-    The client also needs the Hopsworks host and an API key with the FEATURESTORE and TRINO scopes.
-    GraphQL serves metadata and compileSql; queries run over Arrow Flight SQL (ADBC, JDBC).
+    That is the catalog and schema of its tables, the Flight host and port, the JDBC URL, the ADBC URI, the gateway's REST URL, and the CA certificate to trust.
+    The client also needs an API key with the FEATURESTORE and TRINO scopes, and sends MetricFlow SQL.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
         ca_path: Where to write the CA certificate.
-        shell: The shell the export lines are for; guessed when None.
     """
     info = _semantic_project(ctx, name).connection_info(ca_path=ca_path)
     if output.JSON_MODE:
         output.print_json(info)
         return
-    output.info("Environment id: %s", info["environment_id"])
-    output.info("GraphQL (metadata, compileSql): %s", info["graphql_url"])
-    output.info("ADBC (queries): %s", info["adbc_url"])
-    output.info("JDBC (queries): %s", info["jdbc_url"])
-    if info["ca_path"]:
-        output.info("CA certificate: %s", info["ca_path"])
-    shell = shell or _default_shell()
-    for key, value in info["env"].items():
-        click.echo(_env_line(key, str(value), shell))
-
-
-def _default_shell() -> str:
-    """PowerShell on Windows, unless the command runs in a POSIX shell there, such as Git Bash."""
-    in_posix_shell = "MSYSTEM" in os.environ or "SHELL" in os.environ
-    return "powershell" if output.WINDOWS and not in_posix_shell else "posix"
-
-
-def _env_line(key: str, value: str, shell: str) -> str:
-    """A line that sets the variable `key` to `value` in `shell`."""
-    if shell == "powershell":
-        quoted = value.replace("'", "''")
-        return f"$env:{key} = '{quoted}'"
-    return f"export {key}={shlex.quote(value)}"
+    output.print_table(
+        ["FIELD", "VALUE"],
+        [
+            [field, "-" if info.get(key) is None else info[key]]
+            for field, key in (
+                ("catalog", "catalog"),
+                ("schema", "schema"),
+                ("flight host", "flight_host"),
+                ("flight port", "flight_port"),
+                ("jdbc url", "jdbc_url"),
+                ("adbc uri", "adbc_uri"),
+                ("rest url", "rest_url"),
+                ("ca path", "ca_path"),
+            )
+        ],
+    )
 
 
 # endregion
@@ -1646,62 +1546,103 @@ def _env_line(key: str, value: str, shell: str) -> str:
 # region Tests
 
 
-def _await_serving(sp: SemanticProject, build_id: int) -> int:
-    """Wait for the gateway to serve `build_id`; return the build it serves when the wait ends."""
-    deadline = time.monotonic() + _SERVING_WAIT_SECONDS
-    served = sp.serving().build_id
-    while served != build_id and time.monotonic() < deadline:
+def _metric_names(
+    ctx: click.Context, param: click.Parameter, values: tuple[str, ...]
+) -> list[str] | None:
+    """Read --metric as ``_split`` does, each name ``<table>.<field>``."""
+    names = _split(ctx, param, values)
+    for name in names or []:
+        table, dot, field = name.partition(".")
+        if not (table and dot and field):
+            raise click.BadParameter(
+                f"expected <table>.<field>, got {name!r}", param_hint="--metric"
+            )
+    return names
+
+
+def _await_serving(sp: SemanticProject, build_id: int) -> tuple[int, int]:
+    """Wait for the gateway to serve `build_id`; return the build it serves when the wait ends, and the seconds the wait could last."""
+    started = time.monotonic()
+    serving = sp.serving()
+    waited = (serving.session_seconds or _SESSION_SECONDS) + _SERVING_MARGIN_SECONDS
+    while serving.build_id != build_id and time.monotonic() < started + waited:
         time.sleep(_SERVING_POLL_SECONDS)
-        served = sp.serving().build_id
-    return served
+        serving = sp.serving()
+    return serving.build_id, waited
+
+
+def _outcome(name: str, kind: str, error: Exception | None = None) -> dict[str, Any]:
+    if error is None:
+        return {"name": name, "kind": kind, "status": "PASS"}
+    message = getattr(error, "error_msg", None) or str(error)
+    return {"name": name, "kind": kind, "status": "FAIL", "error": message}
 
 
 def _test_metrics(
-    sp: SemanticProject, metrics: list[str], group_by: list[str] | None
+    sp: SemanticProject,
+    table: str,
+    fields: list[str],
+    group_by: Mapping[str, Sequence[str]],
 ) -> dict[str, dict[str, Any]]:
-    """Run `metrics` on the query engine, and say for each whether it ran.
+    """Run the metrics `fields` of `table` on the query engine, and say for each, by its ``<table>.<field>`` name, whether it ran.
 
-    They run together in one query, which reads each feature group once. When that
-    query fails, each metric runs on its own, to name the ones that fail and why.
+    They run together in one statement, ``SELECT AGG(<field>), ... FROM <table>``, which reads the table once.
+    When that statement fails, each metric runs on its own, to name the ones that fail and why.
+    A metric that ``group_by`` gives a grouping runs on its own in that grouping, for one row of the answer.
     """
-    if not metrics:
-        return {}
 
-    def query(asked: list[str]) -> int:
-        return len(
-            sp.query(
-                asked,
-                group_by=group_by,
-                limit=1,
-                dataframe_type="python",
-                read_cache=False,
-            )
+    def run(asked: list[str], keys: Sequence[str] = ()) -> None:
+        selected = ", ".join([*keys, *(f"AGG({_column(field)})" for field in asked)])
+        grouped = (
+            f" GROUP BY {', '.join(str(i) for i in range(1, len(keys) + 1))} LIMIT 1"
+            if keys
+            else ""
+        )
+        sp.query(
+            f"SELECT {selected} FROM {_column(table)}{grouped}",
+            cache=False,
+            dataframe_type="python",
         )
 
-    if len(metrics) > 1:
-        with contextlib.suppress(SemanticLayerException):
-            rows = query(metrics)
-            return {m: {"metric": m, "status": "PASS", "rows": rows} for m in metrics}
     ran = {}
-    for metric in metrics:
-        try:
-            ran[metric] = {"metric": metric, "status": "PASS", "rows": query([metric])}
-        except SemanticLayerException as exc:
-            ran[metric] = {
-                "metric": metric,
-                "status": "FAIL",
-                "error": exc.error_msg or str(exc),
+    ungrouped = [field for field in fields if not group_by.get(f"{table}.{field}")]
+    if len(ungrouped) > 1:
+        with contextlib.suppress(SemanticLayerException):
+            run(ungrouped)
+            ran = {
+                f"{table}.{field}": _outcome(f"{table}.{field}", "metric")
+                for field in ungrouped
             }
+    for field in fields:
+        name = f"{table}.{field}"
+        if name in ran:
+            continue
+        try:
+            run([field], group_by.get(name) or ())
+            ran[name] = _outcome(name, "metric")
+        except SemanticLayerException as exc:
+            ran[name] = _outcome(name, "metric", exc)
     return ran
+
+
+def _test_saved_query(sp: SemanticProject, name: str) -> dict[str, Any]:
+    try:
+        sp.sql(saved_query=name)
+    except SemanticLayerException as exc:
+        return _outcome(name, "saved_query", exc)
+    return _outcome(name, "saved_query")
 
 
 @semantic_group.command("test")
 @click.argument("name")
 @click.option(
-    "--metrics",
+    "--metric",
+    "metrics",
     multiple=True,
-    callback=_split,
-    help="Only these metrics, comma-separated; every metric by default.",
+    callback=_metric_names,
+    metavar="TABLE.FIELD",
+    help="Only this metric, as hops semantic metrics names it; repeatable or "
+    "comma-separated. Saved queries are then not compiled.",
 )
 @click.option(
     "--no-compile",
@@ -1712,23 +1653,20 @@ def _test_metrics(
 def test_cmd(
     ctx: click.Context, name: str, metrics: list[str] | None, no_compile: bool
 ) -> None:
-    """Compile, then run every metric once on the query engine; exit 1 if anything fails.
+    """Compile, then run every metric once on the query engine and compile every saved query; exit 1 if anything fails.
 
-    A compile checks the definitions against the feature groups; running each metric's
-    SQL as you also catches what only the query engine sees, such as a type it cannot
-    aggregate or a feature group you cannot read. The metrics run together in one query,
-    ungrouped, so each of their feature groups is read whole, once: narrow it with
-    --metrics on large data. The metrics that require metric_time, such as a cumulative
-    metric with a window or a derived metric with an offset, run in a second query,
-    grouped by metric_time at its default grain. When one of the two queries fails, its
-    metrics run one by one, so the table names each metric that fails and why.
+    A compile checks the definitions against the feature groups; running each metric as you also catches what only the query engine sees, such as a type it cannot aggregate or a feature group you cannot read.
+    Each metric runs as SELECT AGG(<field>) FROM <table>, ungrouped, so its feature groups are read whole: narrow it with --metric on large data.
+    A metric with a window that orders by a column, such as a running total, runs grouped by that column.
+    The metrics of one table run together in one statement; when it fails, they run one by one, so the table names each metric that fails and why.
+    Each saved query is compiled to its SQL, without running it.
     The metrics run on the build just compiled, so the command exits 1 when that build does not answer queries: a PINNED project before its promote, or a gateway still serving the previous build.
     --no-compile tests the build that answers queries now.
 
     Args:
         ctx: Click context.
         name: Semantic project name.
-        metrics: Metric names to run.
+        metrics: Metric names to run, each <table>.<field>.
         no_compile: Skip the compile.
     """
     sp = _semantic_project(ctx, name)
@@ -1750,43 +1688,66 @@ def test_cmd(
                 sp.current_build_id,
             )
             ctx.exit(1)
-        served = _await_serving(sp, build.id)
+        served, waited = _await_serving(sp, build.id)
         if served != build.id:
             output.error(
                 "The gateway still serves build %s, not build %s, after %s s; "
                 "run the test again once it serves the new build.",
                 served,
                 build.id,
-                _SERVING_WAIT_SECONDS,
+                waited,
             )
             ctx.exit(1)
-    defined = sp.list_metrics()
-    names = metrics or [m.name for m in defined]
-    if not names:
+    listed = sp.list_metrics()
+    group_by = {m["name"]: m.get("group_by") for m in listed}
+    if metrics:
+        pairs = [tuple(metric.split(".", 1)) for metric in dict.fromkeys(metrics)]
+        saved_queries = []
+    else:
+        pairs = [(m["table"], m["field"]) for m in listed]
+        saved_queries = [q["name"] for q in sp.list_saved_queries()]
+    if not pairs and not saved_queries:
         output.error(
-            "Semantic project %s defines no metric, so there is nothing to test.", name
+            "Semantic project %s defines no metric and no saved query, so there is "
+            "nothing to test.",
+            name,
         )
         ctx.exit(1)
-    by_time = {m.name for m in defined if m.requires_metric_time}
-    ran = _test_metrics(sp, [n for n in names if n not in by_time], None)
-    ran.update(_test_metrics(sp, [n for n in names if n in by_time], ["metric_time"]))
-    results = [ran[name] for name in names]
+    by_table: dict[str, list[str]] = {}
+    for table, field in pairs:
+        by_table.setdefault(table, []).append(field)
+    ran = {}
+    for table, fields in by_table.items():
+        ran.update(_test_metrics(sp, table, fields, group_by))
+    results = [ran[f"{table}.{field}"] for table, field in pairs]
+    results += [_test_saved_query(sp, query) for query in saved_queries]
     failed = [r for r in results if r["status"] == "FAIL"]
     if output.JSON_MODE:
         output.print_json(results)
     else:
         output.print_table(
-            ["METRIC", "STATUS", "DETAIL"],
+            ["NAME", "KIND", "STATUS", "DETAIL"],
             [
                 [
-                    r["metric"],
+                    r["name"],
+                    r["kind"].replace("_", " "),
                     r["status"],
-                    output.first_line(r.get("error")) if "error" in r else "",
+                    output.first_line(r["error"]) if "error" in r else "",
                 ]
                 for r in results
             ],
         )
-        summary = f"{len(results) - len(failed)} of {len(results)} metrics ran"
+        summary = ", ".join(
+            f"{sum(r['status'] == 'PASS' for r in kept)} of {len(kept)} {what}"
+            for what, kept in (
+                ("metrics ran", [r for r in results if r["kind"] == "metric"]),
+                (
+                    "saved queries compiled",
+                    [r for r in results if r["kind"] == "saved_query"],
+                ),
+            )
+            if kept
+        )
         if failed:
             output.error(summary)
         else:
@@ -1797,122 +1758,8 @@ def test_cmd(
 
 # endregion
 
-# region Time spines
-
-
-@semantic_group.group("time-spine")
-def time_spine_group() -> None:
-    """Time spine feature groups, which cumulative metrics, offsets and custom granularities join to."""
-
-
-def _parse_custom(
-    _ctx: click.Context, _param: click.Parameter, values: tuple[str, ...]
-) -> dict[str, str] | None:
-    """Read repeated ``NAME=FREQ`` options into custom granularities."""
-    custom = {}
-    for value in values:
-        name, sep, freq = value.partition("=")
-        if not sep or not name.strip() or not freq.strip():
-            raise click.BadParameter(
-                f"expected NAME=FREQ, got {value!r}", param_hint="--custom"
-            )
-        custom[name.strip()] = freq.strip()
-    return custom or None
-
-
-@time_spine_group.command(
-    "create",
-    epilog="""\b
-Examples:
-  hops semantic time-spine create --start 2020-01-01 --end 2030-12-31
-      feature group time_spine_day, version 1, column date_day
-  hops semantic time-spine create --start 2020-01-01 --end 2030-12-31 \\
-      --custom fiscal_quarter=Q-JAN --custom fiscal_year=Y-JAN
-      adds the start of each row's fiscal quarter and year, for a year ending in January
-""",
-)
-@click.option(
-    "--start",
-    required=True,
-    help="First day of the spine, ISO-8601; it moves back to the start of its period.",
-)
-@click.option("--end", required=True, help="Last day of the spine, ISO-8601, included.")
-@click.option(
-    "--grain",
-    type=click.Choice(_SPINE_GRAINS),
-    default="day",
-    show_default=True,
-    help="One row per period of this grain; weeks start on Monday.",
-)
-@click.option(
-    "--custom",
-    multiple=True,
-    callback=_parse_custom,
-    metavar="NAME=FREQ",
-    help="A custom granularity column, repeatable: FREQ is a pandas period frequency "
-    "such as Q-JAN, and each row holds the start of its period at that frequency.",
-)
-@click.pass_context
-def time_spine_create_cmd(
-    ctx: click.Context,
-    start: str,
-    end: str,
-    grain: str,
-    custom: dict[str, str] | None,
-) -> None:
-    """Write the time spine feature group time_spine_<grain>, version 1: one row per period from --start through --end.
-
-    A semantic project's time spine model at that grain binds it by name. On an
-    existing spine the rows are inserted, so a wider range extends it.
-
-    Args:
-        ctx: Click context.
-        start: First day of the spine.
-        end: Last day of the spine.
-        grain: Grain of the spine.
-        custom: Custom granularity names to pandas period frequencies.
-    """
-    try:
-        fg = _api(ctx).create_time_spine(
-            start, end, granularity=grain, custom_granularities=custom
-        )
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
-    columns = [feature.name for feature in fg.features or []]
-    if output.JSON_MODE:
-        output.print_json(
-            {
-                "feature_group": fg.name,
-                "version": fg.version,
-                "granularity": grain,
-                "start": start,
-                "end": end,
-                "columns": columns,
-            }
-        )
-        return
-    output.success(
-        "Wrote the %s time spine from %s to %s to feature group %s version %s (%s).",
-        grain,
-        start,
-        end,
-        fg.name,
-        fg.version,
-        ", ".join(columns),
-    )
-
-
-# endregion
-
 # region Scaffold
 
-_DBT_PROJECT_YML = """\
-name: {name}
-version: "1.0.0"
-config-version: 2
-profile: hopsworks
-model-paths: ["models"]
-"""
 _NUMERIC_TYPES = frozenset(
     {
         "tinyint",
@@ -1926,11 +1773,9 @@ _NUMERIC_TYPES = frozenset(
         "decimal",
     }
 )
-_STRING_TYPES = frozenset({"string", "varchar", "char"})
-_TIME_TYPES = frozenset({"timestamp", "date"})
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]*$")
-# The words the semantic layer's expression parser (Calcite 1.42) does not read as a column name, such as
-# `value` or `date`; a feature named so is quoted in its `expr`.
+# SQL's reserved words, such as `order`, `date` or `value`: a dataset named so is suffixed, and a column
+# named so is quoted in an expression.
 _SQL_KEYWORDS = frozenset(
     """
     abs all allocate allow alter and any are array array_max_cardinality as asensitive
@@ -1971,16 +1816,19 @@ _SQL_KEYWORDS = frozenset(
     varying versioning wednesday when whenever where width_bucket window with within
     without year
     """.split()  # noqa: SIM905 - one word per line would take 368 lines
-)
-# The compiler's NAMING rule refuses these names and the time grains, and its RESERVED_KEYWORD rule these
-# words as entity, dimension and measure names (hopsworks-semantic validate/Validator.java).
-_RESERVED_NAMES = frozenset({"metric_time", "mf_internal_uuid"}) | _GRAINS
-_ELEMENT_KEYWORDS = frozenset(
+) | frozenset(
+    # What sqlglot's Trino dialect (30.40) reads as a function without parentheses, its parser's
+    # NO_PAREN_FUNCTIONS and NO_PAREN_FUNCTION_PARSERS, or refuses as a bare column, the names
+    # the UI's catalog quotes too: unquoted, a column named current_date would read as today's
+    # date in every row.
     """
-    and as create distinct for from full having in inner into is join left like natural not
-    null on or right select union using where with
+    connect_by_root current_catalog current_date current_path current_schema current_time
+    current_timestamp current_user glob ilike localtime localtimestamp lock notnull
+    partitioned_by regexp returning rlike uncache xor
     """.split()  # noqa: SIM905
 )
+# Plain YAML scalars that a YAML 1.1 reader takes for a boolean or null rather than a name.
+_YAML_WORDS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false", "null"})
 
 
 def _fg_ref(ref: str) -> tuple[str, int | None]:
@@ -2005,24 +1853,32 @@ def _snake(raw: str) -> str:
 
 
 def _valid_name(name: str) -> bool:
-    """Whether a ``_snake`` name passes the compiler's NAMING and RESERVED_KEYWORD rules."""
-    return (
-        len(name) > 1 and name not in _RESERVED_NAMES and name not in _ELEMENT_KEYWORDS
-    )
+    """Whether a ``_snake`` name can stand unquoted as a table name in a MetricFlow SQL statement."""
+    return name not in _SQL_KEYWORDS
 
 
 def _element_name(raw: str) -> str:
-    """``raw`` as a name the compiler accepts, suffixed ``_value`` when it is too short, reserved or an SQL keyword."""
+    """``raw`` as a name a build accepts and a statement reads unquoted, suffixed ``_value`` when it is an SQL keyword."""
     name = _snake(raw)
     return name if _valid_name(name) else f"{name}_value"
 
 
 def _column(raw: str) -> str:
-    """A feature as an ``expr``: bare when it parses as a column name, else a quoted identifier in a YAML string."""
+    """A name as an SQL identifier: bare when it reads as one, else double-quoted."""
     if _IDENTIFIER.match(raw) and raw not in _SQL_KEYWORDS:
         return raw
-    quoted = '"' + raw.replace('"', '""') + '"'
-    return "'" + quoted.replace("'", "''") + "'"
+    return '"' + raw.replace('"', '""') + '"'
+
+
+def _yaml_quoted(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _yaml_name(name: str) -> str:
+    """``name`` as a YAML scalar that reads back as the same string."""
+    if _IDENTIFIER.match(name) and name not in _YAML_WORDS:
+        return name
+    return _yaml_quoted(name)
 
 
 def _claim(name: str, prefix: str, free: Callable[[str], bool]) -> str:
@@ -2034,227 +1890,92 @@ def _claim(name: str, prefix: str, free: Callable[[str], bool]) -> str:
     return candidate
 
 
-def _entity_name(column: str, model: str) -> str:
-    """``customer`` for a key ``customer_id``, the model for ``id``; the whole column when the stem is not a valid name."""
-    if column == "id":
-        return model
-    stem = _snake(column[:-3]) if column.endswith("_id") else ""
-    return stem if _valid_name(stem) else _element_name(column)
-
-
-def _label(name: str) -> str:
-    return name.replace("_", " ").capitalize()
-
-
 def _scaffold(
     name: str, feature_groups: Sequence[Any], own_feature_store: str | None = None
 ) -> dict[str, str]:
-    """The files of a dbt project with one semantic model per feature group, keyed by their path in the project.
+    """The definition file of a semantic project with one dataset per feature group, keyed by its path in the project.
 
-    Each model pins its feature group version in ``config.meta.hopsworks``, so a new version changes no metric until the YAML does.
-    A single-column primary key is the primary entity, and a column named like another model's single-column key a foreign entity; any other key makes the model its own ``primary_entity``.
-    A ``timestamp`` or ``date`` event time is the time dimension, with day grain; without one the model is written without measures, for the author to add: they have no time unless they name a parent's, and over an event time of another type they must name a time dimension.
-    String features are categorical dimensions; the measures are a row count and a sum per other numeric feature.
-    One simple metric per measure is written commented out, for the author to choose, name and describe.
-    Element names are the column names in lower snake case, suffixed ``_value`` when the compiler refuses the name itself (one character, a time grain, ``metric_time`` or an SQL keyword).
-    A name another element already has, here or as another kind of element in another model, or a dimension name another model with the same primary entity has, is prefixed with the model's name.
+    Each dataset reads its feature group with ``ref()`` and pins its version in ``meta.hopsworks``, so a new version changes no metric until the YAML does.
+    Its primary key is the feature group's, and its one calculation is ``row_count``, a ``COUNT(*)``.
+    A ``SUM`` per numeric feature outside the primary key and the event time is written commented out, for the author to choose, name and describe.
+    Dataset names are the feature group names in lower snake case, suffixed ``_value`` when they are SQL keywords, and with the version when two feature groups share one.
+    A calculation name that a feature of its dataset already has is prefixed with the dataset's name.
 
     Args:
-        name: The dbt project's name.
+        name: The semantic project's name, also the file's.
         feature_groups: Feature groups, with ``name``, ``version``, ``features``, ``primary_key``, ``event_time``, ``description`` and ``feature_store_name``.
         own_feature_store: The project's feature store; a feature group in another is named with its feature store.
 
     Returns:
-        ``dbt_project.yml`` and ``models/semantic.yml``.
+        ``models/<name>.yml``.
     """
-    models: list[tuple[Any, str]] = []
+    path = f"models/{name}.yml"
+    if not feature_groups:
+        return {
+            path: "# Add one dataset per feature group under `datasets:`; the hops-semantic skill has the format.\n"
+            "knowledge:\n"
+            "  datasets: []\n"
+        }
+    lines = [
+        "# One dataset per feature group. Uncomment the calculations to serve, give them labels and",
+        f"# descriptions, then run `hops semantic compile {name} --wait`.",
+        "# A calculation carries schematised tags in meta.hopsworks.tags, tag schema name to value.",
+        "knowledge:",
+        "  datasets:",
+    ]
     names: set[str] = set()
     for fg in feature_groups:
-        model = _element_name(fg.name)
-        if model in names:
-            model = _claim(f"{model}_v{fg.version}", model, lambda c: c not in names)
-        names.add(model)
-        models.append((fg, model))
-    join_keys = {
-        fg.primary_key[0]: _entity_name(fg.primary_key[0], model)
-        for fg, model in models
-        if len(fg.primary_key or []) == 1
-    }
-    # Reserved first, so a dimension or measure of an earlier model cannot take a name a join needs.
-    kinds = dict.fromkeys(join_keys.values(), "entity")
-    pairs: set[tuple[str, str]] = set()
-    metrics: list[str] = []
-    lines = ["version: 2", ""]
-    if not models:
-        lines.append(
-            "# Add one semantic model per feature group under `semantic_models:`, and the metrics under"
-        )
-        lines.append("# `metrics:`; the hops-semantic skill has the format.")
-    else:
-        lines.append("semantic_models:")
-    for fg, model in models:
-        lines += _semantic_model(
-            fg, model, join_keys, kinds, pairs, metrics, own_feature_store
-        )
-    if metrics:
-        lines += [
-            "",
-            "# One simple metric per measure. Uncomment the ones to serve, with the `metrics:` line, give them",
-            f"# labels and descriptions, then run `hops semantic compile {name} --wait`.",
-            "# A metric carries schematised tags in config.meta.hopsworks.tags, tag schema name to value.",
-            "# metrics:",
-            *metrics,
-        ]
-    return {
-        "dbt_project.yml": _DBT_PROJECT_YML.format(name=name),
-        "models/semantic.yml": "\n".join(lines) + "\n",
-    }
-
-
-def _semantic_model(
-    fg: Any,
-    model: str,
-    join_keys: dict[str, str],
-    kinds: dict[str, str],
-    pairs: set[tuple[str, str]],
-    metrics: list[str],
-    own_feature_store: str | None,
-) -> list[str]:
-    """The YAML lines of one semantic model; ``kinds`` and ``pairs``, every model's element names and (primary entity, dimension) pairs, gain this model's."""
-    types = {f.name: _base_type(f.type) for f in fg.features}
-    descriptions = {f.name: f.description for f in fg.features if f.description}
-    primary_key = list(fg.primary_key or [])
-    event_time = fg.event_time if types.get(fg.event_time) in _TIME_TYPES else None
-    taken: set[str] = set()
-    primary = model
-
-    def claim(name: str, kind: str) -> str:
-        def free(candidate: str) -> bool:
-            other = kinds.get(candidate)
-            return (
-                candidate not in taken
-                and (other is None or (other == kind and kind != "measure"))
-                and (
-                    kind not in ("time", "categorical")
-                    or (primary, candidate) not in pairs
-                )
+        dataset = _element_name(fg.name)
+        if dataset in names:
+            dataset = _claim(
+                f"{dataset}_v{fg.version}", dataset, lambda c: c not in names
             )
+        names.add(dataset)
+        lines += _dataset(fg, dataset, own_feature_store)
+    return {path: "\n".join(lines) + "\n"}
 
-        claimed = _claim(name, model, free)
+
+def _dataset(fg: Any, dataset: str, own_feature_store: str | None) -> list[str]:
+    """The YAML lines of the dataset ``dataset`` over the feature group ``fg``."""
+    primary_key = list(fg.primary_key or [])
+    taken = {feature.name for feature in fg.features}
+
+    def claim(calculation: str) -> str:
+        claimed = _claim(calculation, dataset, lambda c: c not in taken)
         taken.add(claimed)
-        kinds[claimed] = kind
-        if kind in ("time", "categorical"):
-            pairs.add((primary, claimed))
         return claimed
 
-    entities = []
-    primary_entity = None
-    if len(primary_key) == 1:
-        primary = claim(_entity_name(primary_key[0], model), "entity")
-        entities.append((primary, "primary", primary_key[0]))
-    else:
-        primary_entity = primary = claim(model, "entity")
-    entities += [
-        (claim(join_keys[column], "entity"), "foreign", column)
-        for column in types
-        if column in join_keys and primary_key != [column]
-    ]
-    keys = set(primary_key) | {column for _, _, column in entities}
-    time_dimension = claim(_element_name(event_time), "time") if event_time else None
-    dimensions = [
-        (claim(_element_name(column), "categorical"), column)
-        for column, kind in types.items()
-        if kind in _STRING_TYPES and column not in keys
-    ]
-
-    lines = ["", f"  - name: {model}"]
+    lines = [f"    - name: {dataset}"]
     if fg.description:
-        lines.append(f"    description: {json.dumps(fg.description)}")
+        lines.append(f"      description: {json.dumps(fg.description)}")
     lines += [
-        f"    model: ref('{fg.name}')",
-        "    config:",
+        f"      source: ref('{fg.name}')",
         "      meta:",
         "        hopsworks:",
-        f"          feature_group: {fg.name}",
         f"          version: {fg.version}",
     ]
     feature_store = getattr(fg, "feature_store_name", None)
     if feature_store and own_feature_store and feature_store != own_feature_store:
         lines.append(f"          feature_store: {feature_store}")
-    if time_dimension:
-        lines += ["    defaults:", f"      agg_time_dimension: {time_dimension}"]
-    if primary_entity:
-        lines.append(f"    primary_entity: {primary_entity}")
-    if entities:
-        lines.append("    entities:")
-        for entity, kind, column in entities:
-            lines += [
-                f"      - name: {entity}",
-                f"        type: {kind}",
-                f"        expr: {_column(column)}",
-            ]
-    if time_dimension or dimensions:
-        lines.append("    dimensions:")
-    if time_dimension:
-        lines += [
-            f"      - name: {time_dimension}",
-            "        type: time",
-            f"        expr: {_column(event_time)}",
-            "        type_params:",
-            "          time_granularity: day",
-        ]
-    for dimension, column in dimensions:
-        lines += [
-            f"      - name: {dimension}",
-            "        type: categorical",
-            f"        expr: {_column(column)}",
-        ]
-        if column in descriptions:
-            lines.append(f"        description: {json.dumps(descriptions[column])}")
-
-    if not event_time and fg.event_time:
-        lines += [
-            f"    # No measures: its event time {fg.event_time} is not a timestamp or date.",
-            "    # A measure added here needs agg_time_dimension: a time dimension whose expr",
-            f"    # converts {fg.event_time} to one, or a parent's, <entity>__<time dimension>.",
-        ]
-        return lines
-    if not event_time:
-        lines += [
-            "    # No measures: the feature group has no event time.",
-            "    # A measure added here has no time, so its metrics cannot use metric_time;",
-            "    # to aggregate by a parent's date, set agg_time_dimension: <entity>__<time dimension>.",
-        ]
-        return lines
-    measures = [
-        (
-            f"{model}_count",
-            "count",
-            primary_key[0] if primary_key else event_time,
-            f"Rows of feature group {fg.name}.",
+    if primary_key:
+        lines.append(
+            f"      primary_key: [{', '.join(_yaml_name(c) for c in primary_key)}]"
         )
+    lines += [
+        "      calculations:",
+        f"        - name: {claim('row_count')}",
+        "          expr: COUNT(*)",
+        f"          description: {json.dumps(f'Rows of feature group {fg.name}.')}",
     ]
-    measures += [
-        (_element_name(column), "sum", column, descriptions.get(column))
-        for column, kind in types.items()
-        if kind in _NUMERIC_TYPES and column not in keys
-    ]
-    lines.append("    measures:")
-    for measure, agg, column, description in measures:
-        claimed = claim(measure, "measure")
+    skipped = {*primary_key, fg.event_time}
+    for feature in fg.features:
+        if feature.name in skipped or _base_type(feature.type) not in _NUMERIC_TYPES:
+            continue
+        column = _column(feature.name)
+        expr = f"SUM({column})"
         lines += [
-            f"      - name: {claimed}",
-            f"        agg: {agg}",
-            f"        expr: {_column(column)}",
-        ]
-        if description:
-            lines.append(f"        description: {json.dumps(description)}")
-        metrics += [
-            f"#   - name: {claimed}",
-            f"#     label: {_label(claimed)}",
-            "#     type: simple",
-            "#     type_params:",
-            f"#       measure: {claimed}",
+            f"        # - name: {claim(f'total_{_snake(feature.name)}')}",
+            f"        #   expr: {expr if column == feature.name else _yaml_quoted(expr)}",
         ]
     return lines
 

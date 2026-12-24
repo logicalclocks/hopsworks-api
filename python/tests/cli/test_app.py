@@ -390,6 +390,27 @@ def test_app_create_refuses_an_existing_name(mock_project):
     assert "overwrite" not in apps.create_app.call_args.kwargs
 
 
+def test_app_create_with_semantic_access(mock_project):
+    apps = mock_project.get_app_api.return_value
+    apps.create_app.return_value = _fake_app(name="dash")
+    command = [
+        "app",
+        "create",
+        "dash",
+        "--app-kind",
+        "FLASK",
+        "--path",
+        "Resources/a.py",
+    ]
+
+    result = CliRunner().invoke(cli, [*command, "--semantic-access"])
+    assert result.exit_code == 0, result.output
+    assert apps.create_app.call_args.kwargs["semantic_access"] is True
+
+    CliRunner().invoke(cli, command)
+    assert "semantic_access" not in apps.create_app.call_args.kwargs
+
+
 def test_app_create_overwrite(mock_project):
     apps = mock_project.get_app_api.return_value
     apps.create_app.return_value = _fake_app(name="dash")

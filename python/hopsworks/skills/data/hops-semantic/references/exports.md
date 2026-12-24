@@ -3,79 +3,73 @@
 An export writes a saved query's rows into a Delta feature group, refreshed by a job on a schedule or on demand.
 Feature views, models and pipelines then read the governed numbers as an ordinary feature group.
 
-## YAML
+## Definition
 
-The export is dbt's `exports:` on the saved query; the Hopsworks settings go in the saved query's `config.meta.hopsworks.exports.<export name>`.
+The export is `meta.hopsworks.export` in the saved query's `config(...)` header, and is named after the saved query, here `models/saved/revenue_by_country_daily.sql`:
 
-```yaml
-saved_queries:
-  - name: revenue_by_country
-    query_params:
-      metrics: [revenue]
-      group_by: ["TimeDimension('metric_time', 'day')", "Dimension('customer__country')"]
-    exports:
-      - name: revenue_by_country_daily
-        config:
-          export_as: table                      # a view is refused at compile
-          alias: revenue_by_country_daily       # the feature group's name; the export name without it
-    config:
-      meta:
-        hopsworks:
-          exports:
-            revenue_by_country_daily:
-              schedule: "0 0 2 * * ?"           # Quartz cron; leave it out to run on demand only
-              version: 1                        # the feature group's version, 1 by default
-              lookback: 7 days                  # replace only the last 7 days on each run; needs a metric_time group-by
-              enabled: true
+```sql
+{{ config(
+    metricflow=true,
+    label='Revenue by country and day',
+    meta={'hopsworks': {'export': {
+        'feature_group': 'revenue_daily',
+        'version': 1,
+        'schedule': '0 0 2 * * ?',
+        'primary_key': ['country'],
+        'event_time': 'day',
+        'lookback': '7 days',
+    }}},
+) }}
+SELECT customer.country AS country, CAST(ordered_at AS DATE) AS day, AGG(revenue) AS revenue
+FROM orders
+GROUP BY 1, 2
 ```
 
-Compile errors: `EXPORT_AS` (not `table`), `EXPORT_TARGET` (an invalid or duplicate feature group name), `EXPORT_SCHEDULE` (not Quartz), `EXPORT_LOOKBACK` (no `metric_time` group-by), `EXPORT_KEYS` (no group-by).
+| Key | Value |
+|---|---|
+| `feature_group` | The feature group's name, the saved query's name by default |
+| `version` | The feature group's version, 1 by default |
+| `schedule` | A Quartz cron expression of 6 or 7 fields; leave it out to run on demand only |
+| `primary_key` | Required: the output columns that identify a row, the feature group's primary key |
+| `event_time` | The output column that is the feature group's event time, a date or timestamp; none by default |
+| `lookback` | `<n> hours`, `days`, `weeks` or `months`: each run replaces only that last stretch of rows; needs `event_time` |
+| `enabled` | `false` keeps the export defined without running it |
+
+Compile errors, at the saved query's file: `EXPORT` (not a mapping), `EXPORT_TARGET` (a feature group name outside `[a-z][a-z0-9_]*`, or a version below 1), `EXPORT_SCHEDULE` (not Quartz), `EXPORT_LOOKBACK` (not a count of hours, days, weeks or months, or without `event_time`), `EXPORT_KEYS` (no `primary_key`, or `primary_key` or `event_time` names a column the query does not return).
 
 ## The feature group
 
-- Primary key: every group-by except `metric_time`; event time: the `metric_time` group-by.
-- One feature per group-by and metric, named as in queries: `customer__country`, `metric_time__day`, `revenue`.
+- One feature per output column, named as the column; primary key `primary_key`, event time `event_time`.
 - Delta, offline only, created by the export's first run, which records its id; later runs write that feature group and no other.
-- Changing the saved query's metrics or group-bys changes the schema, which the existing feature group refuses: raise `version` so the next run creates a new one.
+- Changing the query's columns changes the schema, which the existing feature group refuses: raise `version` so the next run creates a new one.
+- A query of the saved query always computes it from its sources; read the export's feature group for the stored rows.
 
 ## A run
 
-1. Runs the whole saved query, past the gateway's result cache.
+1. Runs the whole saved query, past the gateway's result cache, reading each source feature group at one commit.
 2. Writes nothing and ends `TRUNCATED` when the result reaches the gateway's row cap, since it may be incomplete.
 3. Writes nothing and ends `TARGET_EXISTS` when a feature group of that name and version exists that the export did not create.
-4. Replaces every row, or with a `lookback` the rows whose `metric_time` is at or after the window start, in one commit that keeps the feature group's id.
-   A `lookback` run that finds the feature group without data, after a first run that failed, writes every row.
-   The window starts at the run's logical time (the start of a scheduled run's interval) minus the lookback, truncated to the `metric_time` grain.
+4. Replaces every row, or with a `lookback` the rows whose `event_time` is at or after the window start, in one commit that keeps the feature group's id.
+   The window starts at the run's logical time (the start of a scheduled run's interval) minus the lookback, truncated to the lookback's unit.
+   A `lookback` run that finds the feature group without data, as a first run does, writes every row.
    Groups that vanished from the window are removed, rows before it are kept, and an empty result empties the window.
-   A `metric_time` at a custom granularity cannot be truncated, so such a run replaces every row and says so.
 
 The job runs as the semantic project's owner, who must be a Data Owner of the project whose project role allows Semantic layer: Run exports; otherwise the export is `OWNER_NOT_DATA_OWNER` and has no job.
 The owner is the member who created the semantic project until a Data Owner hands it over with `hops semantic transfer-ownership <name> <email>` (`sales.transfer_ownership(email)`); the jobs follow at once.
 Removing the owner from the project hands their semantic projects to the Data Owner who takes over their files, or to the Data Owner doing the removal, and is refused when neither may run exports.
 Runs of one export never overlap.
 
-## Answered from the export
-
-The gateway reads a query's rows from the export's feature group, instead of computing them, only while all hold:
-- the export has no `lookback`, and its saved query has no `limit`, `order_by`, group limit or filter relative to the current date;
-- the query has the saved query's metrics, group-bys and grains, filters and time range (named or spelled out), adding at most HAVING, ORDER BY and LIMIT; an extra filter misses;
-- every source, time spine included, is a Delta feature group at the commit the last run read, and the export feature group at the commit it wrote;
-- the saved query's definition is the one the run read, no Trino row filter or column mask applies, and no source is shared with only some of its features.
-
-REST answers carry `X-Semantic-Served-From: export:<name>`, `X-Semantic-Export-Feature-Group` and `X-Semantic-Source-Versions`; Flight is served without headers; BI table SQL never is.
-The history's `served_from` shows it on every surface. `"useExports": false` in a REST query body computes from the sources.
-
 ## Commands
 
 ```bash
-hops semantic export list sales                                   # schedule, lookback, last status, run, rows and message
-hops semantic export run sales revenue_by_country_daily --wait    # run now (Data Owner), then print the outcome
-hops semantic show sales                                          # owner: the member the export jobs run as
-hops semantic transfer-ownership sales carol@example.com --yes    # hand the semantic project to another Data Owner
+hops semantic export list sales                                     # feature group, schedule, lookback, last status, run, rows and message
+hops semantic export run sales revenue_by_country_daily --wait      # run now (Data Owner), by the saved query's name, then print the outcome
+hops semantic show sales                                            # owner: the member the export jobs run as
+hops semantic transfer-ownership sales carol@example.com --yes      # hand the semantic project to another Data Owner
 ```
 
 ```python
-[(e.name, e.last_status, e.last_rows) for e in sales.exports()]
+[(e.name, e.feature_group, e.version, e.last_status, e.last_rows) for e in sales.exports()]
 execution = sales.run_export("revenue_by_country_daily", wait=True)
 ```
 
@@ -83,8 +77,8 @@ execution = sales.run_export("revenue_by_country_daily", wait=True)
 |---|---|---|
 | `NEVER_RUN`, `RUNNING`, `SUCCEEDED` | As named | |
 | `FAILED` | The query or the write failed; `last_message` has the error | Fix the cause, run again |
-| `TRUNCATED` | The result reached the gateway's row cap | Fewer group-bys, a coarser grain, or a filter |
-| `TARGET_EXISTS` | Another feature group has the target name and version | Delete it, or change `alias` or `version` |
+| `TRUNCATED` | The result reached the gateway's row cap | Group by less, a coarser grain, or a filter |
+| `TARGET_EXISTS` | Another feature group has the target name and version | Delete it, or change `feature_group` or `version` |
 | `OWNER_NOT_DATA_OWNER` | The semantic project has no owner, or its owner is not a Data Owner or has a custom project role that removes Semantic layer: Run exports | `hops semantic transfer-ownership <name> <email>` to a Data Owner who may run exports, or give the owner such a role |
 | `JOB_ERROR` | Hopsworks could not create or update the export's job | `last_message` |
 | `DISABLED` | `enabled: false` | |
