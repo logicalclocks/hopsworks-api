@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hsfs.feature_store
 from hopsworks_common import client
+from hopsworks_common.client.exceptions import FeatureStoreException
 
 
 class FeatureStoreApi:
@@ -33,6 +34,23 @@ class FeatureStoreApi:
         path_params = ["project", _client._project_id, "featurestores", identifier]
         return hsfs.feature_store.FeatureStore.from_response_json(
             _client._send_request("GET", path_params)
+        )
+
+    def _get_own(self) -> hsfs.feature_store.FeatureStore:
+        """Get the current project's own feature store.
+
+        The backend names the store; it is not always `<project name>_featurestore`,
+        since a project's display name can differ from the name its storage is created under.
+
+        Returns:
+            the featurestore metadata
+        """
+        project_id = int(client._get_instance()._project_id)
+        for store in self._get_all():
+            if store.project_id == project_id:
+                return store
+        raise FeatureStoreException(
+            f"The backend lists no feature store of project {project_id}."
         )
 
     def _get_all(self) -> list[hsfs.feature_store.FeatureStore]:
