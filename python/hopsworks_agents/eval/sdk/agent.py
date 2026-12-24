@@ -143,6 +143,7 @@ class Agent:
         subject: str | None = None,
         context: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        state: dict[str, Any] | None = None,
         resume: dict[str, Any] | Sequence[dict[str, Any]] | None = None,
         timeout: float = 120.0,
     ) -> ChatReply:
@@ -159,8 +160,9 @@ class Agent:
             text: The user's message; `None` when `resume` answers a paused turn, which the agent replays.
             conversation_id: Thread this message onto an earlier reply's conversation, so the agent's own memory sees one conversation. A new conversation when omitted.
             subject: Who the end user is, for agents that keep per-user memory.
-            context: Extra request context the agent reads.
+            context: Extra request context the agent reads, which the turn's trace records.
             metadata: Extra request metadata the agent reads.
+            state: The turn's state, which the agent reads as `request.state` and the turn's trace does not record.
             resume: Answers to the questions a paused turn asked (`reply.interrupts`): a mapping of interrupt id to the answer's payload, or AG-UI resume entries (`interrupt_id`, `status`, `payload`) to cancel one.
             timeout: Seconds to wait for the reply.
 
@@ -170,7 +172,9 @@ class Agent:
         Raises:
             `AgentServingError`: If the agent or the gateway refuses the request.
         """
-        payload = _chat_payload(text, conversation_id, subject, context, metadata)
+        payload = _chat_payload(
+            text, conversation_id, subject, context, metadata, state
+        )
         if resume:
             payload["resume"] = _resume_entries(resume)
         body = self._http.agent_request(
@@ -190,6 +194,7 @@ class Agent:
         subject: str | None = None,
         context: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        state: dict[str, Any] | None = None,
         resume: dict[str, Any] | Sequence[dict[str, Any]] | None = None,
         timeout: float = 120.0,
     ) -> ChatStream:
@@ -218,8 +223,9 @@ class Agent:
             text: The user's message; `None` when `resume` answers a paused turn, which the agent replays.
             conversation_id: Thread this message onto an earlier reply's conversation.
             subject: Who the end user is, for agents that keep per-user memory.
-            context: Extra request context the agent reads.
+            context: Extra request context the agent reads, which the turn's trace records.
             metadata: Extra request metadata the agent reads.
+            state: The run's state, which the agent reads as `request.state` and the turn's trace does not record.
             resume: Answers to the questions a paused turn asked, as for `chat`.
             timeout: Seconds to wait for each piece of the reply.
 
@@ -229,7 +235,7 @@ class Agent:
         Raises:
             `AgentServingError`: If the gateway refuses the request, or, while reading, if the agent reports an error.
         """
-        payload = _run_payload(text, conversation_id, subject, context, metadata)
+        payload = _run_payload(text, conversation_id, subject, context, metadata, state)
         if resume:
             payload["resume"] = [
                 {
@@ -1327,6 +1333,7 @@ def _chat_payload(
     subject: str | None,
     context: dict[str, Any] | None,
     metadata: dict[str, Any] | None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {}
     if text is not None:
@@ -1342,6 +1349,8 @@ def _chat_payload(
         payload["context"] = context
     if metadata:
         payload["metadata"] = metadata
+    if state:
+        payload["state"] = state
     return payload
 
 
@@ -1370,6 +1379,7 @@ def _run_payload(
     subject: str | None,
     context: dict[str, Any] | None,
     metadata: dict[str, Any] | None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One message as an AG-UI ``RunAgentInput``.
 
@@ -1394,6 +1404,7 @@ def _run_payload(
         else [{"id": f"msg_{uuid.uuid4().hex}", "role": "user", "content": text}],
         "tools": [],
         "context": [],
+        **({"state": state} if state else {}),
         "forwardedProps": {"hopsworks": hopsworks} if hopsworks else {},
     }
 

@@ -144,6 +144,7 @@ class AppApi:
         agent: Any | None = None,
         llm: dict[str, str] | None = None,
         sign_identity: bool = False,
+        semantic_access: bool = False,
         overwrite: bool = False,
         agent_tracing: bool | None = None,
     ) -> app.App:
@@ -231,6 +232,11 @@ class AppApi:
                 A public-link visitor is signed with an empty username.
                 The app should refuse a request whose signature does not verify or whose time is more than a few minutes old.
                 An app created with `agent` is signed regardless.
+            semantic_access: Let the app query the semantic layer as the project member who sends each request, instead of as the member who started the app.
+                Only a Data owner of the project can turn it on.
+                The proxy then adds `X-Hopsworks-User-Token` to every member's request, and drops a value a client sent under that name: a token for that member that is valid for five minutes and only for the semantic layer of the app's project.
+                The app binds the semantic project to it with [`SemanticProject.for_member`][hopsworks_common.semantic_layer.SemanticProject.for_member], so each member gets the rows they may read.
+                A public-link visitor's request carries no token, nor does a WebSocket's handshake, so a Streamlit app, which reads no other headers, gets none.
             overwrite: Replace the app or job of the same name, if there is one, instead of refusing to create the app.
             agent_tracing: Keep the spans the app's agent exports with OpenTelemetry, as an agent deployment's are kept.
                 The app then runs with the `hops-otlp` collector beside it and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` pointing at it, and the collector writes the spans to the project's agent trace feature groups; the app's page shows them.
@@ -374,6 +380,8 @@ class AppApi:
         # Left out when off, so a backend without the field still accepts the request.
         if sign_identity:
             config["signIdentity"] = True
+        # Sent when off too: the backend keeps a replaced app's setting when it is left out.
+        config["semanticAccess"] = bool(semantic_access)
         # Unset is left out: the backend decides by the app's environment.
         if agent_tracing is not None:
             config["agentTracing"] = bool(agent_tracing)

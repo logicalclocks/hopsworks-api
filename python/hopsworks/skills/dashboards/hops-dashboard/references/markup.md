@@ -93,13 +93,17 @@ metrics:
 ```yaml
 # Over a semantic project: its metrics by name, read with SemanticProject.query(), never aggregated again.
 semantic_project: shop
-dimensions:                  # group-bys, qualified as the semantic layer names them
-  customer__region: {label: Region}
+table: orders                # the dataset or constellation the metrics are fields of
+time: ordered_at             # its date or timestamp field, what DateRange, sparklines and x=month use
+dimensions:                  # fields of the table, or paths to a related dataset's
+  status: {label: Status}
+  customer.region: {label: Region}
 metrics:
   revenue: {label: Revenue, format: usd}
 ```
 
-A source's time column for a semantic project is `metric_time`.
+`hops semantic catalog <project>` lists the tables with their fields and relationships.
+A filter or a breakdown names a dimension as the file does: `<Dropdown name=region dimension=customer.region />`.
 Never write a pre-aggregated query as a SQL source: an average of averages or a sum of distinct counts is wrong at every grain but one.
 
 ## queries/

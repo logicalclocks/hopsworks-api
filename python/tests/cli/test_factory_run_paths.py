@@ -8,8 +8,9 @@ from unittest import mock
 import pytest
 import yaml
 from click.testing import CliRunner
-from hopsworks.cli import session
+from hopsworks.cli import session, teardown
 from hopsworks.cli.commands import analytics, mlsystem
+from hopsworks.cli.commands import factory as factory_command
 from hopsworks.cli.main import cli
 from hopsworks_common.core import env_var_api, factory_api
 
@@ -37,6 +38,7 @@ def _definition(fields: list, **extra) -> dict:
 
 
 SLUG = {"id": "slug", "type": "slug", "label": "Name", "help": "Its directory."}
+REAL_SEMANTIC_ACCESS_CHECK = factory_command._check_semantic_access
 
 
 @pytest.fixture
@@ -374,6 +376,108 @@ def test_an_analytics_layer_resumes_with_its_own_command(
     result = _run("every", "--no-launch")
     assert result.exit_code == 0, result.output
     assert factory.launched == [command]
+
+
+SEMANTIC_ACCESS_BUILDS = {
+    "analytics_semantic": {"builtin": "analytics-semantic"},
+    "ontology": {"instructions": "Build it.", "answers": {"system_type": "ontology"}},
+}
+
+
+@pytest.fixture
+def role(factory, monkeypatch):
+    """The caller's role in the project `shop`, which the semantic access check reads; a Data scientist unless set."""
+    monkeypatch.setattr(
+        factory_command, "_check_semantic_access", REAL_SEMANTIC_ACCESS_CHECK
+    )
+    project = mock.Mock(id=119)
+    project.name = "shop"
+    monkeypatch.setattr(session, "get_project", lambda ctx: project)
+    state = mock.Mock(role="Data scientist", asked=[])
+
+    def project_role(asked):
+        state.asked.append(asked)
+        return state.role
+
+    monkeypatch.setattr(teardown, "project_role", project_role)
+    return state
+
+
+@pytest.mark.parametrize(
+    "build", SEMANTIC_ACCESS_BUILDS.values(), ids=SEMANTIC_ACCESS_BUILDS.keys()
+)
+@pytest.mark.parametrize("caller", ["Data scientist", "Observer", None])
+def test_a_factory_whose_app_has_semantic_access_refuses_all_but_a_data_owner(
+    tmp_path, factory, role, build, caller
+):
+    factory.definition = _definition([SLUG], build=build)
+    role.role = caller
+
+    result = _run(typed=["every"])
+
+    assert result.exit_code != 0
+    assert (
+        "the factory every-field sets up an app that queries the semantic layer as "
+        "each member who opens it, which only a Data owner of the project shop can do"
+    ) in result.output
+    assert f"your role there is {caller or 'unknown'}" in result.output
+    assert "Name" not in result.output, "refused before the first question"
+    assert not (tmp_path / "every").exists()
+    assert (factory.registered, factory.launched) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "build", SEMANTIC_ACCESS_BUILDS.values(), ids=SEMANTIC_ACCESS_BUILDS.keys()
+)
+def test_a_system_whose_app_has_semantic_access_is_resumed_only_by_a_data_owner(
+    tmp_path, factory, role, build
+):
+    factory.definition = _definition([SLUG], build=build)
+    _recorded(tmp_path)
+
+    refused = _run("every", "--no-launch")
+    role.role = "Data owner"
+    resumed = _run("every", "--no-launch")
+
+    assert refused.exit_code != 0
+    assert "only a Data owner of the project shop" in refused.output
+    assert resumed.exit_code == 0, resumed.output
+
+
+def test_a_data_owner_builds_a_system_whose_app_has_semantic_access(
+    tmp_path, factory, role
+):
+    factory.definition = _definition([SLUG], build=SEMANTIC_ACCESS_BUILDS["ontology"])
+    role.role = "Data owner"
+
+    result = _run(typed=["every"])
+
+    assert result.exit_code == 0, result.output
+    assert factory.registered == ["every"]
+    assert [project.name for project in role.asked] == ["shop"]
+
+
+def test_another_factory_does_not_read_the_callers_role(tmp_path, factory, role):
+    result = _run(typed=["every"])
+
+    assert result.exit_code == 0, result.output
+    assert role.asked == []
+
+
+def test_the_callers_role_is_that_of_the_project(monkeypatch):
+    from hopsworks_common.core import project_api
+
+    monkeypatch.setattr(
+        project_api.ProjectApi,
+        "_get_project_teams",
+        lambda self: [
+            {"project": {"id": 3}, "teamRole": "Data owner"},
+            {"project": {"id": 119}, "teamRole": "Data scientist"},
+        ],
+    )
+
+    assert teardown.project_role(mock.Mock(id=119)) == "Data scientist"
+    assert teardown.project_role(mock.Mock(id=7)) is None
 
 
 CHANGE = {

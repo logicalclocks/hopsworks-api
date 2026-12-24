@@ -101,6 +101,7 @@ class App:
         agent_chat_app=None,
         llm: dict[str, str] | None = None,
         sign_identity=None,
+        semantic_access=None,
         agent_tracing=None,
         **kwargs,
     ):
@@ -153,6 +154,7 @@ class App:
         # The backend's field arrives through kwargs, which keeps the constructor's signature unchanged.
         self._monitoring_config = kwargs.get("monitoring_config")
         self._sign_identity = bool(sign_identity)
+        self._semantic_access = bool(semantic_access)
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
         self._env_vars: dict[str, str] | None = None
@@ -482,6 +484,16 @@ class App:
         An app that reaches an agent is signed whatever this says.
         """
         return self._sign_identity
+
+    @public
+    @property
+    def semantic_access(self) -> bool:
+        """Whether the app queries the semantic layer as the project member behind each request (`AppApi.create_app(semantic_access=True)`).
+
+        The proxy then adds the member's token to the request as `X-Hopsworks-User-Token`.
+        Only a Data owner of the project can turn it on.
+        """
+        return self._semantic_access
 
     @public
     @property
@@ -838,6 +850,7 @@ class App:
         self._agent_chat_app = updated._agent_chat_app
         self._agent_tracing = updated._agent_tracing
         self._sign_identity = updated._sign_identity
+        self._semantic_access = updated._semantic_access
         return self
 
     def _wait_for_serving(self) -> App:

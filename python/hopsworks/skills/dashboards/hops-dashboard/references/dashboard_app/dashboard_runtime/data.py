@@ -2,7 +2,7 @@
 
 `Runner` reads through two callables, so tests and `check --live` give it their own:
 `sql_rows(sql, params)` returns `(columns, rows)` from Trino, and
-`semantic_rows(project, **arguments)` returns the rows of `SemanticProject.query` as dicts.
+`semantic_rows(project, sql)` returns the rows of `SemanticProject.query` as dicts.
 Results are cached for `connection.yaml`'s `cache_seconds`, keyed by the panel and the filters, and requests
 for the same result at the same time share one read.
 """
@@ -110,14 +110,8 @@ class Runner:
                 _, rows = self._sql_rows(sql, [])
                 values = [r[0] for r in rows]
             else:
-                rows = self._semantic(
-                    source,
-                    group_by=[dimension],
-                    order_by=[dimension],
-                    limit=MAX_OPTIONS + 1,
-                    dataframe_type="python",
-                )
-                values = [r.get(dimension) for r in rows]
+                rows = self._semantic(source, compile_sql.semantic_distinct_sql(source.table, dimension, MAX_OPTIONS))
+                values = [r["c0"] for r in rows]
             shown = [v for v in values if v is not None][:MAX_OPTIONS]
             return {str(plain(v)): v for v in shown}
 
@@ -357,11 +351,10 @@ class Runner:
             )
             columns, rows = self._sql_rows(sql, params)
             return _rows(list(columns), rows, request.limit)
-        args = compile_sql.semantic_arguments(request)
-        found = self._semantic(source, **args)
-        keys = ([f"metric_time__{request.grain}"] if request.grain else []) + list(request.dimensions)
+        found = self._semantic(source, compile_sql.semantic_sql(source.table, source.time, request))
+        columns = compile_sql.semantic_columns(request)
         names = ([request.grain] if request.grain else []) + list(request.dimensions) + list(request.metrics)
-        rows = [[r.get(k) for k in keys + list(request.metrics)] for r in found]
+        rows = [[r[c] for c in columns] for r in found]
         return _rows(names, rows, request.limit)
 
     def _max_time(self, source: Source, request: Aggregate) -> dt.date | None:
@@ -370,10 +363,8 @@ class Runner:
             _, rows = self._sql_rows(sql, params)
             value = rows[0][0] if rows else None
         else:
-            args = compile_sql.semantic_arguments(_with(request, grain="day", dimensions=[], limit=0))
-            args["order_by"] = ["-metric_time__day"]
-            found = self._semantic(source, **args)
-            value = found[0].get("metric_time__day") if found else None
+            found = self._semantic(source, compile_sql.semantic_max_time_sql(source.table, source.time, request))
+            value = found[0]["c0"] if found else None
         if isinstance(value, dt.datetime):
             return value.date()
         if isinstance(value, dt.date):
@@ -382,10 +373,10 @@ class Runner:
             return dt.date.fromisoformat(value[:10])
         return None
 
-    def _semantic(self, source: Source, **arguments: Any) -> list[dict[str, Any]]:
+    def _semantic(self, source: Source, sql: str) -> list[dict[str, Any]]:
         if self._semantic_rows is None:
             raise RuntimeError("this dashboard reads a semantic project, and no semantic layer client is set")
-        return self._semantic_rows(source.semantic_project, **arguments)
+        return self._semantic_rows(source.semantic_project, sql)
 
     # endregion
 

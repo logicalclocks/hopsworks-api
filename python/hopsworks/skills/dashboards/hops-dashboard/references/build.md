@@ -6,12 +6,12 @@ Run them from the system's directory in the Terminal, where Trino, the semantic 
 
 ## data: queries and metrics
 
-1. For each source the requirements name, look at it at the version the requirements record: `hops fg info <name> --version <v>`, `hops fg preview <name> --version <v>`; for a semantic project `hops semantic list` and its metrics and group-bys (**hops-semantic**).
+1. For each source the requirements name, look at it at the version the requirements record: `hops fg info <name> --version <v>`, `hops fg preview <name> --version <v>`; for a semantic project `hops semantic list` and `hops semantic catalog <name>`, its tables with their metrics, fields and relationships (**hops-semantic**).
    A table Trino cannot read is not a source: stop and say it is ingested first (the Data ingestion factory).
 2. Write `queries/<name>.sql`: one row per event or entity, with the columns the metrics aggregate, the time column and every dimension a filter or a breakdown uses.
    Run it once with `hops sql "<query> LIMIT 5"` (**hops-trino-sql**).
 3. Write `metrics/<name>.yaml` over it: the time column, the dimensions with their labels, and each metric's `expr`, `format` and a one-line description (the Ask agent reads it).
-   For a semantic project, a metrics file naming it and its metrics and group-bys.
+   For a semantic project, a metrics file naming it, the table, its time field, its metrics and the fields to group and filter by.
 4. Record `data.reads` (each feature group with its version, each semantic project), `data.queries` and `data.metrics`.
 
 ## build: pages and components
@@ -49,7 +49,7 @@ Record `app: {status: met, name, url (hops app url <slug>), environment, llm, ag
 
 ## deploy: the Superset dashboard
 
-Follow `hops-dashboard-builder`'s rules: a semantic connection first for governed metrics (`hops semantic dashboard <project> --metrics ... --title <title>`), otherwise a program at `dashboards/<slug>.py` filled from **hops-superset**'s `references/dashboard_program.py`, run with `python dashboards/<slug>.py`.
+Follow `hops-dashboard-builder`'s rules: a semantic connection first for governed metrics (`hops semantic dashboard <project> --table <table> --metric <metric> --title <title>`), otherwise a program at `dashboards/<slug>.py` filled from **hops-superset**'s `references/dashboard_program.py`, run with `python dashboards/<slug>.py`.
 Record `dashboard: {status: met, kind: superset, dashboards: [{name, id, url}]}` and `outputs.dashboards: [{name, id}]`.
 
 ## verify

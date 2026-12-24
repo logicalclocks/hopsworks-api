@@ -58,7 +58,7 @@ def readers(
     semantic_projects: dict[str, Any] = {}
     lock = threading.Lock()
 
-    def semantic_rows(name: str, **arguments: Any) -> list[dict[str, Any]]:
+    def semantic_rows(name: str, sql: str) -> list[dict[str, Any]]:
         with lock:
             found = semantic_projects.get(name)
             if found is None:
@@ -66,6 +66,6 @@ def readers(
                 if found is None:
                     raise LookupError(f"no semantic project {name} in {project().name}")
                 semantic_projects[name] = found
-        return found.query(**arguments)
+        return found.query(sql, dataframe_type="python")
 
     return sql_rows, semantic_rows

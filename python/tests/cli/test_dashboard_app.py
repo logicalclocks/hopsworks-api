@@ -7,6 +7,7 @@ compiled SQL and its bound parameters are executed, not only compared as text.
 from __future__ import annotations
 
 import datetime as dt
+import decimal
 import importlib.util
 import json
 import os
@@ -319,6 +320,15 @@ def test_a_component_cannot_carry_javascript(tmp_path):
             "source: pipeworks_sales\nsemantic_project: shop\nmetrics:\n  x: {expr: sum(a)}\n",
             "exactly one of source",
         ),
+        ("semantic_project: shop\nmetrics:\n  x: {}\n", "needs table"),
+        (
+            "source: pipeworks_sales\ntable: orders\nmetrics:\n  x: {expr: sum(a)}\n",
+            "table goes with semantic_project",
+        ),
+        (
+            "source: pipeworks_sales\ndimensions: [customer.region]\nmetrics:\n  x: {expr: sum(a)}\n",
+            "dimension customer.region must be a column name",
+        ),
     ],
 )
 def test_the_checker_reads_metric_files_strictly(tmp_path, metrics_yaml, expected):
@@ -377,21 +387,60 @@ def test_quote_refuses_anything_but_a_column_name(name):
         sql.quote(name)
 
 
-def test_semantic_arguments_bound_the_time_range_inclusively():
+def test_a_semantic_request_is_one_metricflow_statement():
     request = sql.Aggregate(
         metrics=["revenue"],
-        dimensions=["customer__region"],
+        dimensions=["customer.region"],
         grain="month",
-        where=[("customer__segment", "NOT IN", ["Trade"])],
+        where=[("customer.segment", "NOT IN", ["Trade", "O'Neil"])],
         start=dt.date(2026, 1, 1),
         end=dt.date(2026, 7, 1),
         by_metric=True,
+        limit=20,
     )
-    args = sql.semantic_arguments(request)
-    assert args["group_by"] == ["metric_time__month", "customer__region"]
-    assert args["filters"] == [("customer__segment", "NOT IN", ["Trade"])]
-    assert args["time_range"] == (dt.date(2026, 1, 1), dt.date(2026, 6, 30))
-    assert args["order_by"] == ["-revenue"]
+    assert sql.semantic_sql("orders", "ordered_at", request) == (
+        'SELECT DATE_TRUNC(\'month\', "ordered_at") AS c0, "customer"."region" AS c1, '
+        'AGG("revenue") AS c2 FROM "orders" '
+        'WHERE ("customer"."segment" NOT IN (\'Trade\', \'O\'\'Neil\') OR "customer"."segment" IS NULL) '
+        "AND \"ordered_at\" >= DATE '2026-01-01' AND \"ordered_at\" < DATE '2026-07-01' "
+        "GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT 21"
+    )
+    assert sql.semantic_columns(request) == ["c0", "c1", "c2"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("x' OR '1'='1", "'x'' OR ''1''=''1'"),
+        (True, "TRUE"),
+        (7, "7"),
+        (decimal.Decimal("1E+3"), "1000"),
+        (dt.date(2026, 1, 2), "DATE '2026-01-02'"),
+        (dt.datetime(2026, 1, 2, 3, 4), "TIMESTAMP '2026-01-02 03:04:00'"),
+    ],
+)
+def test_a_literal_keeps_its_type_and_escapes_text(value, expected):
+    assert sql.literal(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        float("nan"),
+        ["a"],
+        dt.datetime(2026, 1, 2, tzinfo=dt.timezone.utc),
+    ],
+)
+def test_a_literal_of_another_type_is_refused(value):
+    with pytest.raises(ValueError, match="filter value"):
+        sql.literal(value)
+
+
+@pytest.mark.parametrize("path", ["customer.", "a b", 'customer."region"', "a;b", ""])
+def test_a_path_of_anything_but_names_is_refused(path):
+    with pytest.raises(ValueError, match="not a column name"):
+        sql.quote_path(path)
 
 
 # endregion
@@ -693,36 +742,37 @@ def test_a_panels_two_queries_never_read_a_cut_side_as_zero():
     assert (keys, cut) == (["a", "b"], True)
 
 
-def test_a_semantic_source_reads_through_the_semantic_layer(tmp_path):
+def _semantic(tmp_path, page: str):
     root = _copy(tmp_path)
     (root / "metrics" / "pipeworks_sales.yaml").write_text(
-        "semantic_project: shop\ndimensions:\n  customer__region: {label: Region}\n"
-        "  customer__segment: {label: Segment}\nmetrics:\n  revenue: {label: Revenue, format: usd}\n",
+        "semantic_project: shop\ntable: orders\ntime: ordered_at\ndimensions:\n"
+        "  customer.region: {}\n  customer.segment: {label: Segment}\n"
+        "metrics:\n  revenue: {label: Revenue, format: usd}\n",
         encoding="utf-8",
     )
     (root / "partials" / "pipeworks-filter-bar.md").write_text(
-        "<FilterBar>\n<DateRange name=period />\n<Dropdown name=segment dimension=customer__segment />\n</FilterBar>\n",
+        "<FilterBar>\n<DateRange name=period />\n<Dropdown name=segment dimension=customer.segment />\n</FilterBar>\n",
         encoding="utf-8",
     )
     (root / "pages" / "sales-overview.md").write_text(
-        '{@partial "pipeworks-filter-bar.md"}\n<LineChart id=trend metric=revenue x=month by=customer__region />\n',
-        encoding="utf-8",
+        '{@partial "pipeworks-filter-bar.md"}\n' + page, encoding="utf-8"
     )
     loaded = content.load(root)
     assert loaded.problems == []
+    return loaded
+
+
+def test_a_semantic_source_reads_through_the_semantic_layer(tmp_path):
+    loaded = _semantic(
+        tmp_path, "<LineChart id=trend metric=revenue x=month by=customer.region />\n"
+    )
     calls = []
 
-    def semantic_rows(project, **arguments):
-        calls.append((project, arguments))
-        if arguments["group_by"] == ["customer__segment"]:
-            return [{"customer__segment": "Retail"}, {"customer__segment": "Trade"}]
-        return [
-            {
-                "metric_time__month": "2026-01-01",
-                "customer__region": "West",
-                "revenue": 10.0,
-            }
-        ]
+    def semantic_rows(project, statement):
+        calls.append((project, statement))
+        if "AGG" not in statement:
+            return [{"c0": None}, {"c0": "Retail"}, {"c0": "Trade"}]
+        return [{"c0": "2026-01-01", "c1": "West", "c2": 10.0}]
 
     runner = data.Runner(loaded, lambda *_: ([], []), semantic_rows, now=lambda: TODAY)
     page = loaded.pages["sales-overview"]
@@ -733,11 +783,51 @@ def test_a_semantic_source_reads_through_the_semantic_layer(tmp_path):
             page, {"segment": ["Trade"], "period": {"preset": "previous_year"}}
         ),
     )
+    assert result["columns"] == ["month", "customer.region", "revenue"]
     assert result["rows"] == [["2026-01-01", "West", 10.0]]
-    project, args = calls[-1]
+    assert result["labels"]["customer.region"] == "Region"
+    project, statement = calls[-1]
     assert project == "shop"
-    assert args["filters"] == [("customer__segment", "IN", ["Trade"])]
-    assert args["time_range"] == (dt.date(2025, 1, 1), dt.date(2025, 12, 31))
+    assert '"customer"."segment" IN (\'Trade\')' in statement
+    assert "\"ordered_at\" >= DATE '2025-01-01'" in statement
+    assert "\"ordered_at\" < DATE '2026-01-01'" in statement
+
+
+def test_the_latest_day_of_a_semantic_source_comes_first(tmp_path):
+    loaded = _semantic(tmp_path, "<KPI id=revenue metric=revenue />\n")
+    calls = []
+
+    def semantic_rows(project, statement):
+        calls.append(statement)
+        return [{"c0": dt.datetime(2026, 11, 3), "c1": 4.0}]
+
+    runner = data.Runner(loaded, lambda *_: ([], []), semantic_rows, now=lambda: TODAY)
+    page = loaded.pages["sales-overview"]
+    latest = runner.latest(page, "revenue", runner.resolve(page, {}))
+    assert latest == dt.date(2026, 11, 3)
+    assert calls[-1].endswith("GROUP BY 1 ORDER BY 1 DESC LIMIT 1")
+
+
+def test_the_semantic_reader_calls_the_sdk_as_it_is(monkeypatch):
+    """`query` is the SDK's own, so an argument it no longer takes fails here and not in a deployed dashboard."""
+    from dashboard_runtime import engines
+    from hopsworks_common.semantic_layer import SemanticProject
+
+    asked = []
+
+    def run(self, *args):
+        asked.append(args)
+        return types.SimpleNamespace(rows=[{"c0": 1}])
+
+    monkeypatch.setattr(SemanticProject, "_run", run)
+    shop = SemanticProject(id=1, name="shop")
+    layer = types.SimpleNamespace(get_project=lambda name: shop)
+    login = types.SimpleNamespace(get_semantic_layer_api=lambda: layer, name="p")
+    monkeypatch.setattr(engines, "project", lambda: login)
+    _, semantic_rows = engines.readers(types.SimpleNamespace(connection={}))
+    assert semantic_rows("shop", "SELECT 1") == [{"c0": 1}]
+    assert asked[0][0] == "SELECT 1"
+    assert "python" in asked[0]
 
 
 # endregion

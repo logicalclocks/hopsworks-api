@@ -1,31 +1,95 @@
-# dbt Semantic Layer clients and BI tools
+# Clients: Arrow Flight SQL, REST and apps
 
-`dbt-sl-sdk` and the Arrow Flight SQL JDBC driver, with dbt's `{{ semantic_layer.query(...) }}` syntax, reach a semantic project with the Hopsworks host, an API key with the `FEATURESTORE` and `TRINO` scopes, and the semantic project's id as the environment id:
+Every client sends MetricFlow SQL, the same statements as `SemanticProject.query`, and every query runs on Trino as the member the credential belongs to.
+
+## Arrow Flight SQL
+
+The Arrow Flight SQL JDBC and ADBC drivers, DBeaver, DataGrip and Superset reach a semantic project with the Hopsworks host and an API key with the `FEATURESTORE` and `TRINO` scopes:
 
 ```bash
-eval "$(hops semantic connect sales)"   # DBT_SL_GRAPHQL_URL_FORMAT, DBT_SL_ADBC_URL_FORMAT and, with a private CA, SSL_CERT_FILE; URLs on stderr
+hops semantic connect sales                  # catalog, schema, Flight host and port, JDBC URL, ADBC URI, REST URL, CA path
+hops semantic connect sales --ca-path ca.pem # write the cluster's CA there, for a client that must trust it
 ```
 
 ```python
-info = sales.connection_info()          # environment_id, graphql_url, adbc_url, jdbc_url, env and ca_path
+info = sales.connection_info()   # semantic_project_id, catalog, schema, rest_url, flight_host, flight_port, jdbc_url, adbc_uri, ca_path
 ```
-
-- **GraphQL** (`graphql_url`) serves metadata and `compileSql` only: `metrics`, `dimensions`, `measures`, `entities`, `savedQueries`, their paginated forms, `queryableGranularities` and `environmentInfo`.
-- **Queries** run over Arrow Flight SQL (`adbc_url`, `jdbc_url`) or REST. `dbt-sl-sdk`'s `client.query()` and `client.dimension_values()` use ADBC and work; a query sent as a GraphQL operation (`createQuery`, `query`, `createDimensionValuesQuery`) is refused with a GraphQL validation error.
-
-## BI tools (experimental)
-
-On the same Flight SQL port, a statement without `{{ }}` is plain SQL over tables: catalog `semantic_layer`, schema the environment id (`semantic_layer."7"`), the table `metrics` (`metric_time__<grain>`, then every group-by, then every metric) and one table per saved query.
-DBeaver, DataGrip and other JDBC/ODBC tools browse them; dbt's Tableau and Power BI connectors need the admin's dbt-compatible layout (Flight and `/api/graphql` on port 443 of one host).
 
 ```sql
-SELECT customer__country, DATE_TRUNC('month', metric_time__day) AS m, SUM(revenue)
-FROM semantic_layer."7".metrics
-WHERE customer__country IN ('SE', 'NO')
-GROUP BY 1, 2 HAVING SUM(revenue) > 100 ORDER BY 3 DESC LIMIT 50
+SELECT customer.country AS country, AGG(revenue) AS revenue
+FROM orders
+GROUP BY 1
+ORDER BY 2 DESC
+LIMIT 10
 ```
 
-- `SUM`, `AVG`, `MIN`, `MAX`, `COUNT` and `ANY_VALUE` around a metric column all mean the metric itself: `AVG(revenue)` is revenue, not an average of it. Never tell a user it is an average.
-- One table per statement; group-bys in WHERE, metrics in HAVING; `DATE_TRUNC` (both argument orders), `EXTRACT` (ISODOW, not DOW) and lossless `CAST`s only.
-- Refused with `INVALID_ARGUMENT: the BI tables do not support <construct>; ...`: joins, unions, subqueries, window functions, expressions over columns, `COUNT(*)`, metrics in WHERE, parameter markers.
-- Recorded in the history with surface `BI`; never answered from exports.
+- The catalog is `semantic_layer`, and each semantic project is a schema of it, `schema` in the connection info; a statement names its tables as `<table>` or `<schema>.<table>`, and reads one schema.
+  A client that sends the semantic project's id as the `environmentid` header resolves unqualified table names to it.
+- A table is a dataset, an entity, a constellation or a saved query, of type `VIEW`; its columns are its fields, except relationships and roles that point to another table, each with the field metadata `semantic.kind`.
+  Fields across a relationship are still read as `customer.country` in a statement.
+- `SUM`, `AVG`, `MIN`, `MAX`, `COUNT` and `ANY_VALUE` around a metric column all mean the metric itself, as `AGG(<metric>)`, for tools that write their own aggregates: `AVG(revenue)` is revenue, not an average of it. Never tell a user it is an average.
+- Saved queries are read-only tables with their output columns.
+- Result types are the types Trino reports for the compiled statement.
+- Queries are recorded in the history with surface `FLIGHT`.
+
+## REST
+
+`rest_url` is the gateway's REST address of the semantic project; it takes `Authorization: ApiKey <key>`:
+
+```bash
+curl -s -H "Authorization: ApiKey $HOPSWORKS_API_KEY" -H "Content-Type: application/json" \
+  -d '{"sql": "SELECT status, AGG(revenue) AS revenue FROM orders GROUP BY 1"}' "$REST_URL/query"
+curl -s -H "Authorization: ApiKey $HOPSWORKS_API_KEY" -H "Accept: text/csv" \
+  -H "Content-Type: application/json" -d '{"savedQuery": "revenue_by_country"}' "$REST_URL/query"
+```
+
+| Route | Request | Answer |
+|---|---|---|
+| `GET catalog` | `?table=<name>` optional | The tables and their fields, as `SemanticProject.catalog` |
+| `GET saved-queries` | | The saved queries, with their SQL, columns and export |
+| `GET search` | `q`, `limit` (1 to 100), `offset`, `type` (repeat) | `{results, total, next_offset}` |
+| `GET objects` | `id` (repeat, 1 to 100) | `{objects: {<id>: {...} or null}}` |
+| `POST sql` | `{sql}` or `{savedQuery}` | `{sql, columns, featureGroupIds}`: the compiled statement |
+| `POST query` | `{sql}` or `{savedQuery}`, `cache` (default true), `maxRows` (optional, 1 or more: the most rows answered, below the gateway's own cap) | JSON `{columns, rows, rowCount, truncated, sql}`; Arrow IPC with `Accept: application/vnd.apache.arrow.stream`; CSV with `Accept: text/csv` |
+
+JSON answers carry `buildId` and `stale`; a query answer's headers say `X-Semantic-Cache`, `X-Semantic-Truncated`, `X-Semantic-Build` and `X-Semantic-Stale`.
+
+## Apps that query as the member
+
+An app normally queries as the member who started it, so every visitor sees what that member can read.
+An app created with `semantic_access=True` queries as the member who sends each request instead; only a Data owner of the project can turn it on:
+
+```python
+apps = project.get_app_api()
+app = apps.create_app("sales-board", app_path="Resources/apps/board.py", app_kind="FLASK", semantic_access=True)
+app.run()
+```
+
+The CLI has the same option: `hops app create sales-board --app-kind FLASK --path Resources/apps/board.py --semantic-access --start`.
+
+```python
+# Resources/apps/board.py
+import hopsworks
+from flask import Flask, abort, request
+
+sales = hopsworks.login().get_semantic_layer_api().get_project("sales")
+server = Flask(__name__)
+
+
+@server.get("/revenue")
+def revenue():
+    token = request.headers.get("X-Hopsworks-User-Token")
+    if not token:
+        abort(403)                         # a public-link visitor: no member to query as
+    return sales.for_member(token).query(
+        "SELECT customer.country AS country, AGG(revenue) AS revenue FROM orders GROUP BY 1",
+        dataframe_type="python",
+    )
+```
+
+- The Hopsworks proxy adds `X-Hopsworks-User-Token` to every member's request and drops a value a client sent under that name; a public-link visitor's request carries none.
+- The token is the member's, valid for 5 minutes and only for the semantic layer of the app's project: read it on every request, never keep it.
+- `for_member(token)` returns the semantic project bound to the member: its `catalog`, `list_metrics`, `list_saved_queries`, `search`, `get_objects`, `sql`, `query` and `execute` are sent with the token instead of the app's own login, and it raises `ValueError` for an empty token.
+- The same calls on the project itself take the token as `as_member`; `as_member=None` sends the call as the app's own login, so an app that serves several members binds each request with `for_member`.
+- A refused token raises with status 401, and is never retried with the app's own login.
+- Compiling, exports, files and tags take no member token: the app does those with its own login.

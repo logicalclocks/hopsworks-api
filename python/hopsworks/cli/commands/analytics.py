@@ -8,7 +8,7 @@ registers the layer so the Factory lists it, and starts Claude Code with
 A bronze layer is generated data: one of the generators in the hops-analytics
 references, such as the clickstream example's, copied into the layer.
 A semantic layer is a blueprint from the same references, such as the ecommerce example's:
-generated tables, the dbt project registered as their semantic project, and a chat app.
+generated tables, the metric definitions registered as their semantic project, and a chat app.
 A gold layer is built as data marts, each added, changed and deleted on its own;
 those commands, the backfill and the layer's status are ``hops factory system``
 commands.
@@ -928,9 +928,9 @@ def create_semantic(ctx: click.Context, data: dict, launch: bool) -> Path:
     """Record a semantic layer over generated data in ./<slug>/system.yaml, register it, and build it with Claude Code.
 
     The answers name the blueprint (`reference_code`, a directory of the
-    hops-analytics references with a semantic.yaml): its generator, the dbt
-    project registered as the semantic project `<slug>` with underscores, the
-    totals its metrics reconcile with, and the chat app `<slug>-chat`, all
+    hops-analytics references with a semantic.yaml): its generator, the metric
+    definitions registered as the semantic project `<slug>` with underscores,
+    the totals its metrics reconcile with, and the chat app `<slug>-chat`, all
     copied into the layer.
 
     Args:

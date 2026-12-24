@@ -52,7 +52,7 @@ A newer skill replaces `app/` whole when its `version.txt` is higher, so a fix t
 
 **Data:** every panel reads one metrics file.
 A SQL source (`source: <query>`) is aggregated by the runtime from row level at the panel's grain, so a distinct count or an average is right at every grain; write the query to return one row per event or entity, never pre-aggregated.
-A semantic source (`semantic_project: <name>`) is read through `SemanticProject.query()` with the panel's group-bys and filters, never aggregated again.
+A semantic source (`semantic_project: <name>`, `table: <table>`) is read through `SemanticProject.query()` with one MetricFlow SQL statement at the panel's group-bys and filters, never aggregated again.
 A table Trino cannot read is ingested first (the Data ingestion factory).
 
 **The Ask box:** `<Ask />` below the header, a text box with the Ask button on the same line.
@@ -63,7 +63,7 @@ It runs only for a question, at most four rounds.
 The model is the app's on the project's LLM gateway: the one the app was created with (`--llm`), or the project default.
 
 **Trust model:** the files are the system's code, as `app.py` is.
-The browser and the model are not trusted: every filter value is a bound parameter and must be one the filter bar offers, every name is checked against the files, there is no free SQL and no JavaScript in content.
+The browser and the model are not trusted: every filter value must be one the filter bar offers and is a bound parameter, or an escaped literal for a semantic project, whose SQL takes none, every name is checked against the files, there is no free SQL and no JavaScript in content.
 As in every Hopsworks app, queries run as the member who started the app, so a member who opens it sees what its starter can read; the Ask box reaches no further than the page.
 
 ## The Superset dashboard

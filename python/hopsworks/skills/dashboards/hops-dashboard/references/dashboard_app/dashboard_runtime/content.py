@@ -35,6 +35,8 @@ MAX_LIMIT = 500
 MAX_PARTIAL_DEPTH = 5
 
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A field of a semantic project's table, or of one its relationships lead to: customer.region.
+PATH = re.compile(rf"{IDENT.pattern}(?:\.{IDENT.pattern})*")
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}\.md")
 COLOR = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
 FONT = re.compile(r"[A-Za-z0-9 ,'\"-]{1,200}")
@@ -80,7 +82,7 @@ class Metric:
 
 @dataclass
 class Source:
-    """A metrics file: a saved query (`query`) or a semantic project (`semantic_project`) with its dimensions and metrics."""
+    """A metrics file: a saved query (`query`) or a table of a semantic project (`semantic_project`, `table`) with its dimensions and metrics."""
 
     name: str
     query: str | None
@@ -88,6 +90,7 @@ class Source:
     time: str | None
     dimensions: dict[str, str]
     metrics: dict[str, Metric]
+    table: str | None = None
 
 
 @dataclass
@@ -256,11 +259,17 @@ def _sources(
             problems.append(f"{where}: source {query} is not a file of queries/.")
         if semantic and not IDENT.fullmatch(str(semantic)):
             problems.append(f"{where}: semantic_project must be an identifier.")
-        time = doc.get("time") or ("metric_time" if semantic else None)
-        if time is not None and not IDENT.fullmatch(str(time)):
+        table = doc.get("table")
+        if semantic and not IDENT.fullmatch(str(table or "")):
+            problems.append(f"{where} needs table, the dataset or constellation of {semantic} its metrics are fields of.")
+        elif query and table:
+            problems.append(f"{where}: table goes with semantic_project; source {query} names its tables itself.")
+        time = doc.get("time")
+        names = PATH if semantic else IDENT
+        if time is not None and not names.fullmatch(str(time)):
             problems.append(f"{where}: time must be a column name.")
-        dimensions = _dimensions(doc.get("dimensions"), where, problems)
-        source = Source(path.stem, query, semantic, time, dimensions, {})
+        dimensions = _dimensions(doc.get("dimensions"), names, where, problems)
+        source = Source(path.stem, query, semantic, time, dimensions, {}, table)
         for name, spec in (doc.get("metrics") or {}).items():
             metric = _metric(str(name), spec, source, where, problems)
             if metric is None:
@@ -276,7 +285,7 @@ def _sources(
     return sources, metrics
 
 
-def _dimensions(raw: Any, where: str, problems: list[str]) -> dict[str, str]:
+def _dimensions(raw: Any, names: re.Pattern, where: str, problems: list[str]) -> dict[str, str]:
     """Dimension names and their labels, from a list of names or a mapping of names to `{label}`."""
     if raw is None:
         return {}
@@ -287,11 +296,11 @@ def _dimensions(raw: Any, where: str, problems: list[str]) -> dict[str, str]:
     dimensions: dict[str, str] = {}
     for name, spec in items:
         name = str(name)
-        if not IDENT.fullmatch(name):
+        if not names.fullmatch(name):
             problems.append(f"{where}: dimension {name} must be a column name.")
             continue
         label = spec.get("label") if isinstance(spec, dict) else None
-        dimensions[name] = str(label or name.rsplit("__", 1)[-1].replace("_", " ").capitalize())
+        dimensions[name] = str(label or name.rsplit(".", 1)[-1].replace("_", " ").capitalize())
     return dimensions
 
 

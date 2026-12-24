@@ -257,6 +257,28 @@ class TestAppApiCreate:
         assert body["signIdentity"] is True
         assert "agentDeploymentId" not in body
 
+    def test_semantic_access_is_off_unless_asked_also_for_a_replaced_app(
+        self, mock_client, api
+    ):
+        api.create_app("dash", app_path="Resources/dash.py", overwrite=True)
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body["semanticAccess"] is False
+
+    def test_create_app_with_semantic_access(self, mock_client, api):
+        api.create_app(
+            "sales-ontology",
+            app_path="Resources/sales-ontology/app.py",
+            app_kind="CUSTOM",
+            entrypoint_command="python app.py",
+            sign_identity=True,
+            semantic_access=True,
+        )
+
+        body = json.loads(mock_client._send_request.call_args.kwargs["data"])
+        assert body["semanticAccess"] is True
+        assert body["signIdentity"] is True
+
     def test_create_app_leaves_agent_tracing_to_the_environment_unless_asked(
         self, mock_client, api
     ):
