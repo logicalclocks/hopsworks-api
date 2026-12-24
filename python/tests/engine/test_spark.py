@@ -12453,6 +12453,34 @@ class TestSpark:
             # Assert: OnlineFS, on the cluster's clock, decides the first
             assert [row["val"] for row in result.collect()] == ["maybe alive"]
 
+        def test_ttl_cutoff_splits_a_second(self, mocker, spark_engine):
+            # Arrange: the earliest cutoff is 100 ms into a second
+            mocker.patch(
+                "hopsworks_common.client._server_time",
+                return_value=(1_700_000_060.65, 0.55),
+            )
+            fg = self._make_fg(
+                primary_key=["id"], event_time="ts", ttl=60, ttl_enabled=True
+            )
+            schema = StructType(
+                [StructField("id", IntegerType()), StructField("ts", TimestampType())]
+            )
+            df = self._make_df(
+                spark_engine,
+                [
+                    (1, datetime.datetime.fromtimestamp(1_700_000_000.05)),
+                    (2, datetime.datetime.fromtimestamp(1_700_000_000.9)),
+                    (3, datetime.datetime.fromtimestamp(1_700_000_001.1)),
+                ],
+                schema,
+            )
+
+            # Act
+            result = spark_engine._filter_online_dataframe(fg, df)
+
+            # Assert
+            assert [row["id"] for row in result.collect()] == [2, 3]
+
         def test_ttl_keeps_all_rows_when_none_expired(self, spark_engine):
             # Arrange: all rows are fresh
             fg = self._make_fg(
