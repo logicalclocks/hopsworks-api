@@ -380,9 +380,16 @@ def deployment_create(
         raise click.ClickException(f"Model '{model_name}' not found.")
 
     deploy_name = name or model_name
-    # Upload a local predictor to HopsFS (the backend needs a HopsFS path);
-    # an existing HopsFS path passes through untouched.
-    if script_file and Path(script_file).is_file():
+    from hopsworks_common import util  # noqa: PLC0415 - SDK loaded on use
+
+    # A local predictor is uploaded to HopsFS (the backend needs a HopsFS path);
+    # an existing HopsFS path passes through untouched, and a file of the
+    # project's HopsFS mount as that HopsFS path.
+    local = bool(script_file) and Path(script_file).is_file()
+    mounted = util._hopsfs_path(script_file, project.name) if local else None
+    if mounted is not None:
+        script_file = f"/Projects/{project.name}/{mounted}"
+    elif local:
         dataset = project.get_dataset_api()
         dest_dir = f"Resources/deployments/{deploy_name}"
         with contextlib.suppress(Exception):  # directory may already exist

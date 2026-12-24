@@ -16,7 +16,7 @@
 
 import os
 
-from hopsworks_common import client
+from hopsworks_common import client, util
 from hopsworks_common.constants import MODEL_REGISTRY, MODEL_SERVING
 
 
@@ -155,6 +155,12 @@ def _resolve_local_or_mount(
     mount_relative = _normalize_hopsfs_mount_path(abs_path.replace(os.sep, "/"))
     if mount_relative is not None:
         return f"/Projects/{project_name}/{mount_relative}"
+    on_hopsfs = util._hopsfs_path(abs_path, project_name)
+    if on_hopsfs is not None:
+        # A file of the project's HopsFS mount, wherever the mount or a link
+        # shows it. The text of the path does not say so: a sandbox can hold a
+        # local folder under /Projects/<project>/ too.
+        return f"/Projects/{project_name}/{on_hopsfs}"
 
     remote_dir = (
         f"{MODEL_SERVING.DEPLOYMENTS_DATASET}/{deployment_name}/"

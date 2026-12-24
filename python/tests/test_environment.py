@@ -16,6 +16,7 @@
 
 import pytest
 from hopsworks_common import environment
+from hopsworks_common.client import external
 
 
 class TestEnvironment:
@@ -106,6 +107,23 @@ class TestEnvironment:
         # Assert
         mock_await_env.assert_called_once_with("myenv", 42)
         mock_await_lib.assert_called_once_with("myenv", library_name, 42)
+
+    @pytest.mark.parametrize("method", ["install_wheel", "install_requirements"])
+    def test_install_of_a_file_on_the_local_disk_is_refused(self, mocker, method):
+        # A real client object: a name that its class does not set fails here.
+        connected = external.Client.__new__(external.Client)
+        connected._project_name = "demo"
+        mocker.patch("hopsworks_common.client._get_instance", return_value=connected)
+        mocker.patch("os.path.exists", return_value=True)
+        mocker.patch("hopsworks_common.util._hopsfs_path", return_value=None)
+        env = environment.Environment("test")
+        env._library_api = mocker.Mock()
+        env._environment_engine = mocker.Mock()
+
+        with pytest.raises(ValueError, match="this machine's own disk"):
+            getattr(env, method)("/Projects/demo/Users/ann/churn/requirements.txt")
+
+        env._library_api._install.assert_not_called()
 
     def test_install_defaults_the_timeout_to_none(self, mocker):
         """Unset means "use the engine default", which only holds if `None` is what reaches the engine."""
