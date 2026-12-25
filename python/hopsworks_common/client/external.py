@@ -346,12 +346,6 @@ class Client(base.Client):
         _logger.debug(f"Getting client key path {path}")
         return path
 
-    def _write_pem_file(self, content: str, path: str, mode: str = "w") -> None:
-        """Write file with secure permissions (owner read/write only)."""
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, mode) as f:
-            f.write(content)
-
     def _makedirs_with_sticky_bit(self) -> None:
         """Create cert directories with appropriate permissions.
 
@@ -362,23 +356,22 @@ class Client(base.Client):
         """
         if self._cert_folder_base == CLIENT.CERT_FOLDER_DEFAULT:
             # Hierarchical structure for multi-user support
-            host_dir = os.path.join(self._cert_folder_base, self._host)
-            project_dir = os.path.join(host_dir, self._project_name)
-
-            # Shared directories with sticky bit
-            for directory in (host_dir, project_dir):
-                if not os.path.exists(directory):
+            project_dir = os.path.dirname(self._cert_folder)
+            host_dir = os.path.dirname(project_dir)
+            for directory, mode in (
+                # Shared directories with sticky bit
+                (host_dir, 0o1777),
+                (project_dir, 0o1777),
+                # User-specific directory with restricted permissions
+                (self._cert_folder, 0o700),
+            ):
+                # Another process may make it at the same moment.
+                with contextlib.suppress(FileExistsError):
                     os.mkdir(directory)
-                    os.chmod(directory, 0o1777)
-
-            # User-specific directory with restricted permissions
-            if not os.path.exists(self._cert_folder):
-                os.mkdir(self._cert_folder)
-                os.chmod(self._cert_folder, 0o700)
+                    os.chmod(directory, mode)
         else:
             # Custom cert_folder: create directly with restricted permissions
-            if not os.path.exists(self._cert_folder):
-                os.makedirs(self._cert_folder, mode=0o700, exist_ok=True)
+            os.makedirs(self._cert_folder, mode=0o700, exist_ok=True)
 
     def _get_project_info(self, project_name: str) -> dict:
         """Makes a REST call to hopsworks to get all metadata of a project for the provided project.
