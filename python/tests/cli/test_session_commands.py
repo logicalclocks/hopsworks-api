@@ -19,6 +19,7 @@ from hopsworks.cli.commands import session
 from hopsworks.project import Project
 from hopsworks_common import client
 from hopsworks_common.core.dataset_api import DatasetApi
+from hopsworks_common.core.inode import Inode
 
 from tests.cli.helpers import invoke, rest_error
 
@@ -38,7 +39,10 @@ class _Store:
         self.broken_downloads: dict[str, Exception] = {}
         self.land_on_manifest = False
         self.api = mock.create_autospec(DatasetApi, instance=True)
-        self.api.list.side_effect = self._list
+        self.api._list_all.side_effect = self._list_all
+        self.api.list.side_effect = lambda path: [
+            f"{path}/{entry.name}" for entry in self._list_all(path)
+        ]
         self.api.download.side_effect = self._download
         self.api.upload.side_effect = self._upload
         self.api.remove.side_effect = lambda path: self.files.pop(path)
@@ -49,16 +53,16 @@ class _Store:
     def json(self, path: str):
         return json.loads(self.files[path])
 
-    def _list(self, path, offset=0, limit=1000):
+    def _list_all(self, path):
         prefix = path + "/"
         children = {
-            prefix + key[len(prefix) :].split("/")[0]
+            key[len(prefix) :].split("/")[0]
             for key in self.files
             if key.startswith(prefix)
         }
         if not children:
             raise rest_error(404)
-        return sorted(children)
+        return [Inode({"name": name}) for name in sorted(children)]
 
     def _download(self, path, local_path=None, overwrite=False, **kwargs):
         if path in self.broken_downloads:

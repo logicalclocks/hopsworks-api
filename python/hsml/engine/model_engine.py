@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -33,11 +34,22 @@ from hsml.utils.local_paths import _normalize_hopsfs_mount_path
 from tqdm.auto import tqdm
 
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 if TYPE_CHECKING:
     from hsml.core import explicit_provenance
 
 
 _logger = logging.getLogger(__name__)
+
+# In a cached model's directory once it holds every file. A copy with the former name, `.download_complete`, may lack files.
+_CACHE_MARKER = ".download_complete_2"
+# How long a process waits for another one that downloads the same model.
+_DOWNLOAD_WAIT_S = 3600
 
 
 def _model_cache_base_dirs():
@@ -69,6 +81,35 @@ def _model_cache_base_dirs():
             seen.add(abs_base)
             unique_bases.append(abs_base)
     return unique_bases
+
+
+def _try_lock(file) -> bool:
+    """Take the lock of an open file, or return False when another holds it."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+def _is_file_at(file, path) -> bool:
+    try:
+        return os.path.samestat(os.fstat(file.fileno()), os.stat(path))
+    except FileNotFoundError:
+        return False
+
+
+def _unlock(file) -> None:
+    # Not left to the close: a process forked meanwhile holds the file open too.
+    if fcntl is not None:
+        fcntl.flock(file, fcntl.LOCK_UN)
+    else:
+        file.seek(0)
+        msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 class ModelEngine:
@@ -171,10 +212,7 @@ class ModelEngine:
             )
         if model_path_attr.get("dir", False):
             # if path is a directory, iterate of the directory content
-            count, files = self._dataset_api._list_dataset_path(
-                from_hdfs_model_path, inode.Inode, sort_by="NAME:desc"
-            )
-            for entry in files:
+            for entry in self._dataset_api._list_all(from_hdfs_model_path):
                 self._copy_or_move_hopsfs_model_item(
                     entry.path, to_model_files_path, keep_original_files
                 )
@@ -200,10 +238,7 @@ class ModelEngine:
         n_files,
     ):
         """Download model files from a model path in hdfs, recursively."""
-        count, files = self._dataset_api._list_dataset_path(
-            from_hdfs_model_path, inode.Inode, sort_by="NAME:desc"
-        )
-        for entry in files:
+        for entry in self._dataset_api._list_all(from_hdfs_model_path):
             basename = os.path.basename(entry.path)
             if entry.dir:
                 # otherwise, make a recursive call for the folder
@@ -569,21 +604,14 @@ class ModelEngine:
         for index, cache_path in enumerate(candidates):
             has_fallback = index < len(candidates) - 1
             try:
-                self._prepare_download_dir(
-                    cache_path, clean_existing=True, restrict_perms=True
-                )
-                self._download_model_files(model_instance, cache_path)
-                self._create_completion_marker(cache_path)
-                # Drop cached copies of older ids for this same version to keep
-                # the cache from growing every time the version is recreated.
-                self._prune_other_model_ids(cache_path)
+                with self._download_lock(cache_path):
+                    # The process that held the lock may have downloaded it.
+                    if not self._is_cached_model_valid(cache_path):
+                        self._download_to_cache(model_instance, cache_path)
                 return cache_path
             except OSError as err:
                 last_error = err
                 self._explain_dir_error(cache_path, err, has_fallback=has_fallback)
-                # Remove the partial download so a stale dir is never mistaken
-                # for a valid cache on a later run.
-                self._cleanup_partial_download(cache_path)
                 if not has_fallback:
                     raise
 
@@ -626,49 +654,93 @@ class ModelEngine:
             for base in _model_cache_base_dirs()
         ]
 
-    def _prepare_download_dir(self, path, clean_existing=False, restrict_perms=False):
-        """Create the download directory and confirm it is writable.
-
-        Args:
-            path: Directory to download into.
-            clean_existing: If True, remove any pre-existing directory first so
-                stale or partial contents cannot masquerade as a complete
-                download. Only safe for cache dirs we own, not user-supplied
-                paths that may hold unrelated files.
-            restrict_perms: If True, create the directory with owner-only (0o700)
-                permissions so other local users cannot read or tamper with it.
+    def _prepare_download_dir(self, path):
+        """Create the directory the user named and confirm it is writable.
 
         Raises:
-            OSError: If the directory cannot be created or written to. The
-                errno (e.g. ENOSPC, EACCES) lets the caller decide whether to
-                fall back to another location.
+            OSError: If the directory cannot be created or written to.
         """
-        if clean_existing and os.path.exists(path):
-            # Refuse to touch a pre-existing cache dir owned by another user;
-            # fall back to a location we control instead.
-            if not self._is_path_owned_by_current_user(path):
-                raise PermissionError(
-                    errno.EACCES,
-                    "Refusing to reuse cache directory owned by another user",
-                    path,
-                )
-            shutil.rmtree(path)
-
-        mode = 0o700 if restrict_perms else 0o777
-        os.makedirs(path, mode=mode, exist_ok=True)
-        if restrict_perms:
-            # makedirs honours umask, so tighten the leaf explicitly.
-            try:
-                os.chmod(path, 0o700)
-            except OSError as chmod_err:
-                _logger.debug(
-                    "Could not restrict permissions on %s: %s", path, chmod_err
-                )
-
+        os.makedirs(path, exist_ok=True)
         if not os.access(path, os.W_OK):
             raise PermissionError(
                 errno.EACCES, "Download directory is not writable", path
             )
+
+    @contextlib.contextmanager
+    def _download_lock(self, cache_path):
+        """Hold the download of `cache_path` alone among the processes and threads of this host.
+
+        The system frees the lock of a process that dies.
+
+        Raises:
+            hopsworks.client.exceptions.ModelRegistryException: If another process holds the lock for an hour.
+            OSError: If the lock file cannot be created.
+        """
+        version_dir, model_id = os.path.split(cache_path)
+        lock_path = os.path.join(version_dir, f".{model_id}.lock")
+        deadline = time.monotonic() + _DOWNLOAD_WAIT_S
+        waiting = False
+        while True:
+            os.makedirs(version_dir, exist_ok=True)
+            with open(lock_path, "a") as lock:
+                if _try_lock(lock):
+                    try:
+                        # `clear_cache` removes the file: a lock on the removed one holds nobody back.
+                        if _is_file_at(lock, lock_path):
+                            yield
+                            return
+                    finally:
+                        _unlock(lock)
+                    continue
+            if time.monotonic() > deadline:
+                raise ModelRegistryException(
+                    f"Another process has held the download of this model into '{cache_path}' for "
+                    f"{_DOWNLOAD_WAIT_S} seconds, by its lock on '{lock_path}'. It may hang. "
+                    "Pass local_path to download a copy of your own."
+                )
+            if not waiting:
+                print(
+                    f"Waiting for another process that downloads this model into '{cache_path}'."
+                )
+                waiting = True
+            time.sleep(0.2)
+
+    def _download_to_cache(self, model_instance, cache_path):
+        """Download into a directory beside `cache_path` and rename it, so that `cache_path` never holds a part of a model.
+
+        The caller holds the download lock.
+
+        Raises:
+            OSError: If the directory cannot be created or written to. The errno (e.g. ENOSPC, EACCES) lets the caller decide whether to fall back to another location.
+        """
+        # Refuse to touch a pre-existing cache dir owned by another user;
+        # fall back to a location we control instead.
+        if os.path.exists(cache_path) and not self._is_path_owned_by_current_user(
+            cache_path
+        ):
+            raise PermissionError(
+                errno.EACCES,
+                "Refusing to reuse cache directory owned by another user",
+                cache_path,
+            )
+        version_dir, model_id = os.path.split(cache_path)
+        # What a killed download, or an older client, left.
+        for entry in os.listdir(version_dir):
+            if entry.startswith(f".{model_id}.partial-"):
+                self._cleanup_partial_download(os.path.join(version_dir, entry))
+        self._cleanup_partial_download(cache_path)
+        # A name of its own: a download whose directory `clear_cache` removed, with its lock, then fails
+        # and never writes into the directory of the next one.
+        partial_path = tempfile.mkdtemp(prefix=f".{model_id}.partial-", dir=version_dir)
+        try:
+            self._download_model_files(model_instance, partial_path)
+            self._create_completion_marker(partial_path)
+            os.rename(partial_path, cache_path)
+        finally:
+            self._cleanup_partial_download(partial_path)
+        # Drop cached copies of older ids for this same version to keep
+        # the cache from growing every time the version is recreated.
+        self._prune_other_model_ids(cache_path)
 
     def _is_path_owned_by_current_user(self, path):
         """Whether `path` is owned by the current OS user.
@@ -770,7 +842,8 @@ class ModelEngine:
         except OSError:
             return
         for entry in siblings:
-            if entry == keep:
+            # A name with a dot is a download in progress, or a lock.
+            if entry == keep or entry.startswith("."):
                 continue
             sibling_path = os.path.join(version_dir, entry)
             if os.path.isdir(sibling_path) and self._is_path_owned_by_current_user(
@@ -816,7 +889,7 @@ class ModelEngine:
             return False
 
         # Check for completion marker
-        marker_path = os.path.join(cache_path, ".download_complete")
+        marker_path = os.path.join(cache_path, _CACHE_MARKER)
         return os.path.exists(marker_path)
 
     def _create_completion_marker(self, cache_path):
@@ -825,7 +898,7 @@ class ModelEngine:
         Args:
             cache_path: Path to the cached model directory
         """
-        marker_path = os.path.join(cache_path, ".download_complete")
+        marker_path = os.path.join(cache_path, _CACHE_MARKER)
         with open(marker_path, "w") as f:
             f.write(f"Downloaded at: {time.time()}\n")
 

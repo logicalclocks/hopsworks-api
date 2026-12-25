@@ -220,12 +220,12 @@ def _remote_session_ids(dataset_api, slug: str) -> list[str]:
     """
     remote_dir = f"{_teleport_root()}/{slug}"
     try:
-        entries = dataset_api.list(remote_dir)
+        entries = dataset_api._list_all(remote_dir)
     except RestAPIError as exc:
         if _is_missing_path(exc, listing=True):
             return []
         raise
-    return [Path(p).stem for p in entries if str(p).endswith(".jsonl")]
+    return [Path(e.name).stem for e in entries if e.name.endswith(".jsonl")]
 
 
 def _now() -> str:
@@ -739,14 +739,14 @@ def _scan_slugs(dataset_api) -> list[str]:
     """
     root = _teleport_root()
     try:
-        entries = dataset_api.list(root)
+        entries = dataset_api._list_all(root)
     except RestAPIError as exc:
         # No teleport root yet just means nothing was ever staged; any other
         # failure (auth, network) surfaces instead of reading as "no sessions".
         if _is_missing_path(exc, listing=True):
             return []
         raise
-    return [Path(p.rstrip("/")).name for p in entries]
+    return [e.name for e in entries]
 
 
 def _locate_session(dataset_api, session_id: str) -> tuple[str, str | None] | None:

@@ -38,7 +38,7 @@ from hopsworks_common.constants import (
     PREDICTOR_STATE,
 )
 from hopsworks_common.constants import INFERENCE_ENDPOINTS as IE
-from hopsworks_common.core import dataset_api, inode
+from hopsworks_common.core import dataset_api
 from hsml import default_predictor, deployable_component_logs
 from hsml import deployment_schema as deployment_schema
 from hsml.core import serving_api
@@ -509,10 +509,7 @@ class ServingEngine:
         n_files,
     ):
         """Download model files from a model path in hdfs, recursively."""
-        count, items = self._dataset_api._list_dataset_path(
-            from_hdfs_path, inode.Inode, sort_by="NAME:desc"
-        )
-        for entry in items:
+        for entry in self._dataset_api._list_all(from_hdfs_path):
             basename = os.path.basename(entry.path)
             if entry.dir:
                 # otherwise, make a recursive call for the folder
@@ -646,9 +643,7 @@ class ServingEngine:
         if not self._dataset_api.exists(archives_path):
             raise ModelServingException(no_archives_msg)
 
-        _, items = self._dataset_api._list_dataset_path(
-            archives_path, inode.Inode, sort_by="NAME:desc"
-        )
+        items = self._dataset_api._list_all(archives_path)
         # Inode paths are absolute (/Projects/<project>/...), and download() interpolates the path
         # straight into the request, so passing them through yields a //Projects/... segment. The
         # archives are flat files directly under archives_path, so rebuilding project-relative paths

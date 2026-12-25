@@ -15,11 +15,17 @@
 #
 
 import errno
+import multiprocessing
 import os
+import shutil
+import sys
+import time
+from types import SimpleNamespace
 
 import pytest
+from hopsworks_common.client.exceptions import ModelRegistryException
 from hsml import model as model_mod
-from hsml.engine import model_engine
+from hsml.engine import model_engine, serving_engine
 
 
 def _make_model(mocker, project_name="proj", name="mymodel", version=1, model_id=10):
@@ -92,7 +98,7 @@ class TestModelEngineDownload:
         os.makedirs(cache_path)
         with open(os.path.join(cache_path, "model.pkl"), "w") as f:
             f.write("x")
-        with open(os.path.join(cache_path, ".download_complete"), "w") as f:
+        with open(os.path.join(cache_path, model_engine._CACHE_MARKER), "w") as f:
             f.write("done")
         download_spy = mocker.patch.object(
             model_engine.ModelEngine, "_download_model_files"
@@ -133,7 +139,7 @@ class TestModelEngineDownload:
 
         # Assert - second location used, first cleaned up, marker written
         assert result == _leaf(base2)
-        assert os.path.exists(os.path.join(result, ".download_complete"))
+        assert os.path.exists(os.path.join(result, model_engine._CACHE_MARKER))
         assert not os.path.exists(_leaf(base1))
 
     def test_falls_back_on_permission_error(self, mocker, tmp_path):
@@ -219,7 +225,7 @@ class TestModelEngineDownload:
         assert result == local_path
         assert os.path.isdir(local_path)
         download_spy.assert_called_once_with(m, local_path)
-        assert not os.path.exists(os.path.join(local_path, ".download_complete"))
+        assert not os.path.exists(os.path.join(local_path, model_engine._CACHE_MARKER))
 
     def test_explicit_local_path_keeps_existing_files(self, mocker, tmp_path):
         # Arrange - an explicit path may hold unrelated files; they must survive
@@ -267,7 +273,7 @@ class TestModelEngineDownload:
         assert result == cache_path
         assert not os.path.exists(os.path.join(cache_path, "stale.txt"))
         assert os.path.exists(os.path.join(cache_path, "model.pkl"))
-        assert os.path.exists(os.path.join(cache_path, ".download_complete"))
+        assert os.path.exists(os.path.join(cache_path, model_engine._CACHE_MARKER))
 
     def test_cache_not_owned_is_neither_reused_nor_overwritten(self, mocker, tmp_path):
         # Arrange - a complete-looking cache dir that belongs to another user
@@ -279,7 +285,7 @@ class TestModelEngineDownload:
         m = _make_model(mocker)
         cache_path = _leaf(base)
         os.makedirs(cache_path)
-        with open(os.path.join(cache_path, ".download_complete"), "w") as f:
+        with open(os.path.join(cache_path, model_engine._CACHE_MARKER), "w") as f:
             f.write("done")
         with open(os.path.join(cache_path, "model.pkl"), "w") as f:
             f.write("planted")
@@ -326,7 +332,7 @@ class TestModelEngineDownload:
         os.makedirs(old_cache)
         with open(os.path.join(old_cache, "model.pkl"), "w") as f:
             f.write("old")
-        with open(os.path.join(old_cache, ".download_complete"), "w") as f:
+        with open(os.path.join(old_cache, model_engine._CACHE_MARKER), "w") as f:
             f.write("done")
 
         def fake_download(model_instance, local_path):
@@ -488,3 +494,204 @@ class TestReadJson:
 
         assert engine._read_json(_make_model(mocker), "input_example.json") is None
         engine._dataset_api.read_content.assert_not_called()
+
+
+class _PagedFolder:
+    """A client whose backend holds one folder, and answers a listing as Hopsworks does: at most `limit` entries, and the full count."""
+
+    _project_id = 1
+    _project_name = _project_backing_name = "demo"
+
+    def __init__(self, path, files):
+        self.path = path
+        self.files = [f"{path}/shard-{i:04d}" for i in range(files)]
+
+    def _send_request(self, method, path_params, query_params=None, **_):
+        if (query_params or {}).get("action") != "listing":
+            return {"attributes": {"path": self.path, "dir": True}}
+        offset = query_params["offset"]
+        page = self.files[offset : offset + query_params["limit"]]
+        return {
+            "count": len(self.files),
+            "items": [
+                {"attributes": {"name": os.path.basename(p), "path": p}} for p in page
+            ],
+        }
+
+
+class TestFoldersOfMoreThanOnePage:
+    FILES = 1001
+
+    @pytest.fixture
+    def folder(self, mocker):
+        folder = _PagedFolder("/Projects/demo/Resources/m", self.FILES)
+        mocker.patch(
+            "hopsworks_common.client._get_instance",
+            return_value=folder,
+        )
+        return folder
+
+    @pytest.mark.parametrize("keep_original_files", [True, False])
+    def test_a_save_takes_every_file(self, mocker, folder, keep_original_files):
+        engine = model_engine.ModelEngine()
+        engine._engine = mocker.Mock()
+        # A moved file leaves the folder, so a page read after the first move would skip some.
+        engine._engine._move.side_effect = lambda path, _: folder.files.remove(path)
+        files = list(folder.files)
+
+        engine._copy_or_move_hopsfs_model(
+            from_hdfs_model_path=folder.path,
+            to_model_files_path="/Projects/demo/Models/m/1/Files",
+            keep_original_files=keep_original_files,
+            update_upload_progress=mocker.Mock(),
+        )
+
+        took = engine._engine._copy if keep_original_files else engine._engine._move
+        assert sorted(call.args[0] for call in took.call_args_list) == files
+
+    @pytest.mark.parametrize(
+        "download",
+        [
+            lambda: (model_engine.ModelEngine(), "_download_model_from_hopsfs"),
+            lambda: (serving_engine.ServingEngine(), "_download_files_from_hopsfs"),
+        ],
+        ids=["model", "deployment"],
+    )
+    def test_a_download_gets_every_file(self, mocker, folder, download):
+        engine, method = download()
+        engine._engine = mocker.Mock()
+
+        getattr(engine, method)(folder.path, "/local", mocker.Mock())
+
+        got = [call.args[0] for call in engine._engine._download.call_args_list]
+        assert sorted(got) == folder.files
+
+    def test_a_download_of_logs_gets_every_archive(self, mocker, folder, tmp_path):
+        engine = serving_engine.ServingEngine()
+        download = mocker.patch.object(engine._dataset_api, "download")
+        mocker.patch.object(engine._dataset_api, "exists", return_value=True)
+
+        engine._download_logs(SimpleNamespace(name="m"), str(tmp_path))
+
+        assert download.call_count == self.FILES
+
+
+def _load_model(base, barrier, results, files, downloads):
+    """One worker of an app: load the model through the shared cache, and report the files it got."""
+    engine = model_engine.ModelEngine.__new__(model_engine.ModelEngine)
+
+    def download(model_instance, path):
+        with open(downloads, "a") as f:
+            f.write("x")
+        for i in range(files):
+            time.sleep(0.002)
+            with open(os.path.join(path, f"shard-{i}"), "w") as f:
+                f.write("x")
+
+    engine._download_model_files = download
+    model_engine._model_cache_base_dirs = lambda: [base]
+    model = SimpleNamespace(project_name="p", name="m", version=1, id=7)
+    barrier.wait()
+    path = engine._download(model)
+    results.put(len([f for f in os.listdir(path) if f.startswith("shard-")]))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="forks")
+@pytest.mark.parametrize("left_by", [None, "killed download", "older client"])
+def test_workers_that_load_a_model_at_once_download_it_once(tmp_path, left_by):
+    base, downloads = str(tmp_path / "cache"), str(tmp_path / "downloads")
+    leaf = os.path.join(base, "p", "m", "1", "7")
+    if left_by == "killed download":
+        os.makedirs(os.path.join(os.path.dirname(leaf), ".7.partial-killed"))
+    elif left_by == "older client":
+        os.makedirs(leaf)
+        open(os.path.join(leaf, "shard-0"), "w").close()
+        open(os.path.join(leaf, ".download_complete"), "w").close()
+    context = multiprocessing.get_context("fork")
+    barrier, results = context.Barrier(4), context.Queue()
+    workers = [
+        context.Process(
+            target=_load_model, args=(base, barrier, results, 30, downloads)
+        )
+        for _ in range(4)
+    ]
+    for worker in workers:
+        worker.start()
+    got = [results.get(timeout=30) for _ in workers]
+    for worker in workers:
+        worker.join()
+
+    assert got == [30] * 4
+    assert os.path.getsize(downloads) == 1
+    assert sorted(os.listdir(os.path.dirname(leaf))) == [".7.lock", "7"]
+
+
+def test_a_download_waits_a_bounded_time_for_another(tmp_path, monkeypatch):
+    monkeypatch.setattr(model_engine, "_DOWNLOAD_WAIT_S", 0.3)
+    monkeypatch.setattr(model_engine, "_model_cache_base_dirs", lambda: [str(tmp_path)])
+    engine = model_engine.ModelEngine.__new__(model_engine.ModelEngine)
+    model = SimpleNamespace(project_name="p", name="m", version=1, id=7)
+    leaf = os.path.join(str(tmp_path), "p", "m", "1", "7")
+
+    with (
+        engine._download_lock(leaf),
+        pytest.raises(ModelRegistryException, match="Another process") as refused,
+    ):
+        engine._download(model)
+
+    assert os.path.join(os.path.dirname(leaf), ".7.lock") in str(refused.value)
+
+
+def test_a_lock_whose_file_was_removed_holds_nobody_back(tmp_path, monkeypatch):
+    engine = model_engine.ModelEngine.__new__(model_engine.ModelEngine)
+    leaf = str(tmp_path / "p/m/1/7")
+    lock_path = os.path.join(os.path.dirname(leaf), ".7.lock")
+    take, taken = model_engine._try_lock, []
+
+    def take_as_the_cache_is_cleared(lock):
+        # The cache is cleared between the open of the lock file and the lock on it, once.
+        if not taken:
+            shutil.rmtree(tmp_path / "p")
+        taken.append(os.fstat(lock.fileno()).st_ino)
+        return take(lock)
+
+    monkeypatch.setattr(model_engine, "_try_lock", take_as_the_cache_is_cleared)
+
+    with engine._download_lock(leaf):
+        assert len(taken) == 2
+        with open(lock_path, "a") as another:
+            assert not take(another)
+
+
+def test_a_download_whose_cache_is_cleared_fails_and_leaves_the_next_one_whole(
+    mocker, tmp_path
+):
+    mocker.patch(
+        "hsml.engine.model_engine._model_cache_base_dirs", return_value=[str(tmp_path)]
+    )
+    model = SimpleNamespace(project_name="p", name="m", version=1, id=7)
+    first, second = model_engine.ModelEngine(), model_engine.ModelEngine()
+
+    def write(path, *names):
+        for name in names:
+            with open(os.path.join(path, name), "w") as f:
+                f.write("x")
+
+    def cleared_half_way(_, path):
+        write(path, "shard-0")
+        shutil.rmtree(tmp_path / "p")
+        second._download(model)
+        write(path, "shard-1")
+
+    first._download_model_files = cleared_half_way
+    second._download_model_files = lambda _, path: write(path, "shard-0", "shard-1")
+
+    with pytest.raises(FileNotFoundError):
+        first._download(model)
+
+    leaf = tmp_path / "p/m/1/7"
+    assert sorted(os.listdir(leaf)) == [
+        model_engine._CACHE_MARKER,
+        "shard-0",
+        "shard-1",
+    ]
