@@ -15,7 +15,6 @@
 #
 
 import json
-import math
 from datetime import date, datetime, timedelta
 
 import dateutil
@@ -503,8 +502,135 @@ class TestFeatureMonitoringResultEngine:
         )
 
         # Assert
-        assert math.isnan(difference)
+        assert difference is None
         assert shift_detected is False
+
+    @pytest.mark.parametrize(
+        "distance, expected_shift",
+        [(float("inf"), True), (float("nan"), False)],
+    )
+    def test_compute_difference_and_shift_non_finite_distribution_distance(
+        self, mocker, distance, expected_shift
+    ):
+        # Arrange
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        mocker.patch.object(
+            result_engine, "_compute_distribution_distance", return_value=distance
+        )
+        sc_config = StatisticsComparisonConfig(
+            threshold=0.2, distribution_metric="PSI", id=1
+        )
+        stats = FeatureDescriptiveStatistics(
+            feature_name="amount", feature_type="Fractional", count=10
+        )
+
+        # Act
+        difference, shift_detected = result_engine._compute_difference_and_shift(
+            sc_config=sc_config,
+            detection_statistics=stats,
+            reference_statistics=stats,
+        )
+
+        # Assert
+        assert difference is None
+        assert shift_detected is expected_shift
+
+    def test_comparison_without_difference_is_kept_and_serialisable(self):
+        # Arrange
+        from hsfs.core.feature_statistics_config import FeatureStatisticsConfig
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        # uniqueness is not computed when exact_uniqueness is disabled
+        det_stats = FeatureDescriptiveStatistics(
+            id=7, feature_name="amount", feature_type="Fractional", count=10
+        )
+        ref_stats = FeatureDescriptiveStatistics(
+            id=8, feature_name="amount", feature_type="Fractional", count=10
+        )
+        fs_config = FeatureStatisticsConfig(
+            feature_name="amount",
+            statistics_comparison_configs=[
+                StatisticsComparisonConfig(metric="uniqueness", threshold=0.1, id=301)
+            ],
+        )
+
+        # Act
+        fs_result = result_engine._run_feature_statistics_comparisons(
+            fs_config=fs_config,
+            detection_statistics=det_stats,
+            reference_statistics=ref_stats,
+        )
+        result = result_engine._build_feature_monitoring_result(
+            feature_monitoring_config_id=DEFAULT_CONFIG_ID,
+            feature_statistics_results=[fs_result],
+        )
+
+        # Assert
+        (fs_result_dict,) = json.loads(result.json())["featureStatisticsResults"]
+        (sc_result_dict,) = fs_result_dict["statisticsComparisonResults"]
+        assert sc_result_dict["statisticsComparisonConfigId"] == 301
+        assert sc_result_dict["shiftDetected"] is False
+        assert sc_result_dict["difference"] is None
+        assert result.shifted_feature_names == set()
+
+    @pytest.mark.parametrize(
+        "detection_count, reference_count, expected_config_ids",
+        [
+            (0, 10, set()),
+            (10, 0, {302}),
+            (10, 10, {301, 302}),
+        ],
+    )
+    def test_comparisons_follow_window_emptiness(
+        self, detection_count, reference_count, expected_config_ids
+    ):
+        # Arrange
+        from hsfs.core.feature_statistics_config import FeatureStatisticsConfig
+        from hsfs.core.statistics_comparison_config import StatisticsComparisonConfig
+
+        result_engine = feature_monitoring_result_engine.FeatureMonitoringResultEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        det_stats = FeatureDescriptiveStatistics(
+            feature_name="amount", feature_type="Fractional", count=detection_count
+        )
+        ref_stats = FeatureDescriptiveStatistics(
+            feature_name="amount", feature_type="Fractional", count=reference_count
+        )
+        fs_config = FeatureStatisticsConfig(
+            feature_name="amount",
+            statistics_comparison_configs=[
+                StatisticsComparisonConfig(
+                    metric="count", threshold=0.5, relative=True, id=301
+                ),
+                StatisticsComparisonConfig(
+                    metric="count", threshold=5, specific_value=10, id=302
+                ),
+            ],
+        )
+
+        # Act
+        fs_result = result_engine._run_feature_statistics_comparisons(
+            fs_config=fs_config,
+            detection_statistics=det_stats,
+            reference_statistics=ref_stats,
+        )
+
+        # Assert
+        sc_results = fs_result.statistics_comparison_results or []
+        assert {
+            scr.statistics_comparison_config_id for scr in sc_results
+        } == expected_config_ids
 
     @pytest.mark.parametrize(
         "detection_mean, strict, expected_difference, expected_shift",

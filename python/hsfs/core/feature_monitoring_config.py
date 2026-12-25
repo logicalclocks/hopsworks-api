@@ -507,7 +507,7 @@ class FeatureMonitoringConfig:
     def compare_on(
         self,
         metric: str,
-        threshold: float | None,
+        threshold: float,
         feature_name: str | None = None,
         strict: bool | None = False,
         relative: bool | None = False,

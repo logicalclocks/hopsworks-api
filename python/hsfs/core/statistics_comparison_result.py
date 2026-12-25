@@ -107,6 +107,7 @@ class StatisticsComparisonResult:
     def difference(self) -> float | None:
         """Computed difference between detection and reference statistics.
 
-        `None` with a shift detected when the scalar difference is infinite, such as a relative comparison against a zero reference.
+        `None` with a shift detected when the difference is infinite, such as a relative comparison against a zero reference.
+        `None` without a shift when the difference is `NaN` or the metric is missing from a window, such as uniqueness when exact uniqueness is disabled.
         """
         return self._difference

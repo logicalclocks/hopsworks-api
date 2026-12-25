@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
@@ -443,26 +444,35 @@ class FeatureMonitoringResultEngine:
     ) -> FeatureStatisticsResult:
         sc_results = None
         shifted_metric_names = set()
+        detection_empty = self._is_monitoring_window_empty(detection_statistics)
+        reference_empty = reference_statistics is None or (
+            self._is_monitoring_window_empty(reference_statistics)
+        )
         if fs_config.statistics_comparison_configs is not None:
             sc_results = []
             for sc_config in fs_config.statistics_comparison_configs:
+                # The backend requires one result per comparison whose windows hold
+                # data, even without a difference, and rejects any other.
+                if detection_empty or (
+                    reference_empty and sc_config.specific_value is None
+                ):
+                    continue
                 difference, shift_detected = self._compute_difference_and_shift(
                     sc_config=sc_config,
                     detection_statistics=detection_statistics,
                     reference_statistics=reference_statistics,
                 )
                 assert sc_config.id is not None
-                if difference is not None or shift_detected:
-                    scr = StatisticsComparisonResult(
-                        sc_config.id,
-                        shift_detected=shift_detected,
-                        difference=difference,
+                scr = StatisticsComparisonResult(
+                    sc_config.id,
+                    shift_detected=shift_detected,
+                    difference=difference,
+                )
+                sc_results.append(scr)
+                if shift_detected:
+                    shifted_metric_names.add(
+                        sc_config.metric or sc_config.distribution_metric
                     )
-                    sc_results.append(scr)
-                    if shift_detected:
-                        shifted_metric_names.add(
-                            sc_config.metric or sc_config.distribution_metric
-                        )
 
         return self._build_feature_statistics_result(
             feature_name=fs_config.feature_name,
@@ -492,7 +502,7 @@ class FeatureMonitoringResultEngine:
 
         Returns:
             The difference between the reference and detection statistics, and whether shift was detected or not.
-            An infinite scalar difference, such as a relative one against a zero reference, is a shift with a `None` difference.
+            A difference the backend cannot store is `None`: an infinite one, such as a relative difference against a zero reference, is a shift, and a `NaN` one is not.
         """
         if sc_config.distribution_metric is not None:
             difference = self._compute_distribution_distance(
@@ -508,9 +518,13 @@ class FeatureMonitoringResultEngine:
                 relative=sc_config.relative,
                 specific_value=sc_config.specific_value,
             )
-            if difference == float("inf"):
-                # The backend cannot store Infinity, and it exceeds any finite threshold.
-                return None, True
+
+        if difference is not None and math.isnan(difference):
+            # The backend cannot store NaN, and it crosses no threshold.
+            return None, False
+        if difference == float("inf"):
+            # The backend cannot store Infinity, and it exceeds any finite threshold.
+            return None, True
 
         if difference is None or sc_config.threshold is None:
             # if no difference can be computed or threshold not provided, no shift detected
