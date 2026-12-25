@@ -507,7 +507,7 @@ class FeatureMonitoringConfig:
     def compare_on(
         self,
         metric: str,
-        threshold: float | None,
+        threshold: float,
         feature_name: str | None = None,
         strict: bool | None = False,
         relative: bool | None = False,
@@ -543,6 +543,8 @@ class FeatureMonitoringConfig:
                 When None, the comparison is applied to all type-compatible features.
             strict: Whether to use a strict comparison (e.g. > or <) or a non-strict comparison (e.g. >= or <=).
             relative: Whether to use a relative comparison (e.g. relative mean) or an absolute comparison (e.g. absolute mean).
+                The relative difference is the absolute difference divided by the absolute reference value.
+                Against a zero reference, a detection value other than 0 or `NaN` is a shift and its difference is left empty, and 0 against 0 is a difference of 0.
             specific_value: Fixed reference value to compare against instead of reference statistics.
 
         Returns:

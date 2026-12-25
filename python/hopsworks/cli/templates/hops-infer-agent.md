@@ -84,7 +84,7 @@ Build it after the SLA holds, record it in `inference.monitoring` (`hops-reqs/re
 - **`watch`** is the user's words.
   Turn each thing it names into one concrete check, and quote the words it serves in the check's `from`.
   Feature or prediction drift is a feature monitoring configuration on the feature view, compared with the training dataset the model was trained on (`with_reference_training_dataset`), on a cron no more often than the inference cadence.
-  Compare a numeric feature with `compare_on(metric="mean", relative=True, ...)` as **hops-monitoring** shows, over a detection window that holds one scoring run's rows. Start every check's first run together as soon as they exist, without waiting, and read the results at the end of the phase, before `met`: each must carry a `difference`, and a shift with no difference means an empty detection window.
+  Compare a numeric feature with `compare_on(metric="mean", relative=True, ...)` as **hops-monitoring** shows, over a detection window that holds one scoring run's rows. Start every check's first run together as soon as they exist, without waiting, and read the results at the end of the phase, before `met`: a result with `empty_detection_window` set had no rows to compare, and otherwise each comparison carries a `difference`, except a shift against a reference of zero, whose difference is empty.
   A range on a feature or on predictions is the same with a reference value.
   A failed job is a job alert with `--status failed`, and a slow or stuck one a job alert with `--status long_running` (`hops-job`, Alerts).
   Something the platform cannot check, say so in `unavailable` with the reason rather than approximating it.
