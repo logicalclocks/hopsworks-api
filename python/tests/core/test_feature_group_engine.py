@@ -14,12 +14,17 @@
 #   limitations under the License.
 #
 
+import io
+
+import pandas as pd
 import pytest
 from hopsworks_common.core import sink_job_configuration
 from hsfs import feature, feature_group, feature_group_commit, validation_report
 from hsfs.client import exceptions
+from hsfs.client.exceptions import FeatureStoreException
 from hsfs.core import feature_group_engine
 from hsfs.core.data_source import DataSource
+from hsfs.engine import python
 from hsfs.hopsworks_udf import udf
 from hsfs.storage_connector import (
     BigQueryConnector,
@@ -3427,3 +3432,72 @@ class TestDeltaCompactAlias:
         optimize.assert_called_once_with(
             after_ingest_date="2026-09-10", max_concurrent_tasks=1, target_size=42
         )
+
+
+class TestColumnsWithoutValues:
+    """A batch in which a column has no value: pandas gives the column a type of its own."""
+
+    @pytest.fixture(autouse=True)
+    def python_engine(self, mocker):
+        self.engine = python.Engine.__new__(python.Engine)
+        self.engine._save_dataframe = mocker.Mock()
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        mocker.patch("hsfs.engine._get_instance", return_value=self.engine)
+        mocker.patch("hsfs.core.great_expectation_engine.GreatExpectationEngine")
+
+    def _written(self, dataframe, feature_type):
+        """The DataFrame that an insert hands to the writers of the online and the offline store."""
+        fg = feature_group.FeatureGroup(
+            name="ships",
+            version=1,
+            featurestore_id=99,
+            id=10,
+            primary_key=["id"],
+            foreign_key=[],
+            partition_key=[],
+            online_enabled=True,
+            time_travel_format="DELTA",
+            features=[
+                feature.Feature("id", "bigint", online_type="bigint", primary=True),
+                feature.Feature("model", feature_type, online_type="varchar(100)"),
+            ],
+        )
+        feature_group_engine.FeatureGroupEngine(feature_store_id=99)._insert(
+            feature_group=fg,
+            feature_dataframe=self.engine._convert_to_default_dataframe(dataframe),
+            overwrite=False,
+            operation="upsert",
+            storage=None,
+            write_options={},
+        )
+        return self.engine._save_dataframe.call_args.args[1]
+
+    @pytest.mark.parametrize("dtype", [object, "float64", "datetime64[ns]"])
+    def test_pandas_column_fits_a_text_feature(self, dtype):
+        dataframe = pd.DataFrame(
+            {"id": range(3), "model": pd.Series([None] * 3, dtype=dtype)}
+        )
+
+        written = self._written(dataframe, "string")
+
+        assert written["model"].isna().all()
+        assert list(written.columns) == ["id", "model"]
+
+    def test_csv_batch_writes_null_and_not_nan(self):
+        dataframe = pd.read_csv(io.StringIO("id,model\n1,\n2,\n"))
+        assert dataframe["model"].dtype == "float64"
+
+        written = self._written(dataframe, "string")
+
+        assert [row.model for row in written.itertuples()] == [None, None]
+
+    def test_a_column_of_the_feature_type_stays(self):
+        dataframe = pd.DataFrame({"id": [1], "model": [float("nan")]})
+
+        assert self._written(dataframe, "double")["model"].dtype == "float64"
+
+    def test_a_column_with_one_value_is_still_checked(self):
+        dataframe = pd.DataFrame({"id": [1, 2], "model": [float("nan"), 1.5]})
+
+        with pytest.raises(FeatureStoreException, match="model .*has the wrong type"):
+            self._written(dataframe, "string")
