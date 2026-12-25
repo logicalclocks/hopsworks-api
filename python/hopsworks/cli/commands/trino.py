@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 import click
 import requests
 from hopsworks.cli import output, session
+from hopsworks.cli.sql_command import SqlCommand
 
 
 if TYPE_CHECKING:
@@ -229,7 +230,7 @@ def _execute(
 # region: query -----------------------------------------------------------
 
 
-@trino_group.command("query")
+@trino_group.command("query", cls=SqlCommand)
 @click.argument("sql", required=False)
 @click.option(
     "-f",

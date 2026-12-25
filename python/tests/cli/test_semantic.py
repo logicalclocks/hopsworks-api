@@ -86,12 +86,13 @@ class TestStatements:
         ("args", "request_"),
         [
             ([STATEMENT], {"sql": STATEMENT}),
+            ([f"-- by country\n{STATEMENT}"], {"sql": f" -- by country\n{STATEMENT}"}),
             (
                 ["--saved-query", "revenue_by_country"],
                 {"saved_query": "revenue_by_country"},
             ),
         ],
-        ids=["statement", "saved-query"],
+        ids=["statement", "leading-comment", "saved-query"],
     )
     def test_sql_prints_the_compiled_statement(self, sales, args, request_):
         sales.sql.return_value = "SELECT 1"
