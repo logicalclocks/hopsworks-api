@@ -70,9 +70,9 @@ class DatasetApi:
     # Backend error code for DatasetErrorCode.UPLOAD_NOT_ALLOWED (110000 + 56)
     DATASET_ERROR_CODE_UPLOAD_NOT_ALLOWED = 110056
 
-    # Backend error codes for a write a HopsFS quota or limit refuses (110000 + 58 to 60).
-    # They name the storage quota, the file quota and the directory's entry limit.
-    DATASET_ERROR_CODES_LIMIT_EXCEEDED = (110058, 110059, 110060)
+    # Backend error codes for a write a HopsFS quota or limit refuses (110000 + 59 to 61).
+    # They name the file quota, the directory's entry limit and the storage quota.
+    DATASET_ERROR_CODES_LIMIT_EXCEEDED = (110059, 110060, 110061)
 
     # alias for backwards-compatibility:
     DEFAULT_FLOW_CHUNK_SIZE = DEFAULT_DOWNLOAD_FLOW_CHUNK_SIZE
