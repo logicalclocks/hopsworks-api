@@ -14,8 +14,11 @@
 #   limitations under the License.
 #
 
+import pickle
+
+import pytest
 import requests
-from hopsworks_common.client.exceptions import RestAPIError
+from hopsworks_common.client.exceptions import RestAPIError, _ProjectLookupError
 
 
 def _response(status_code: int, reason: str, body: bytes) -> requests.Response:
@@ -44,6 +47,22 @@ class TestRestAPIError:
         assert "<html>" not in str(error)
         assert error.error_code is None
 
+    def test_an_empty_answer_for_an_unavailable_server_says_to_retry(self):
+        error = RestAPIError("https://h/api", _response(502, "Bad Gateway", b""))
+
+        assert str(error).startswith("The server is unavailable")
+
+    @pytest.mark.parametrize("status_code", [502, 503, 504])
+    def test_a_plain_text_answer_keeps_its_text(self, status_code):
+        response = _response(
+            status_code, "Unavailable", b"model is loading: shard 3 of 5"
+        )
+
+        error = RestAPIError("https://h/v1/models/m:predict", response)
+
+        assert "model is loading: shard 3 of 5" in str(error)
+        assert f"HTTP code: {status_code}" in str(error)
+
     def test_a_json_error_keeps_the_server_s_messages(self):
         response = _response(
             503,
@@ -57,3 +76,26 @@ class TestRestAPIError:
         assert "error code: 120001, error msg: Down, user msg: Try again" in str(error)
         assert error.error_code == 120001
         assert error.user_message == "Try again"
+
+
+class TestProjectLookupError:
+    def test_it_survives_pickling_without_the_api_key(self):
+        response = _response(
+            403, "Forbidden", b'{"errorCode": 150068, "usrMsg": "Not a member"}'
+        )
+        response.request = requests.Request(
+            "GET", "https://h/api", headers={"Authorization": "ApiKey my-secret-key"}
+        ).prepare()
+        error = _ProjectLookupError("https://h/api", response)
+
+        pickled = pickle.dumps(error)
+        copied = pickle.loads(pickled)
+
+        assert b"my-secret-key" not in pickled
+        assert str(copied) == str(error)
+        assert copied.url == "https://h/api"
+        assert copied.error_code == 150068
+        assert copied.user_message == "Not a member"
+        assert copied.response.status_code == 403
+        # The error that was raised keeps its request.
+        assert error.response.request is not None

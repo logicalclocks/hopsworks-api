@@ -15,6 +15,7 @@
 #
 import getpass
 import importlib
+import json
 import os
 import shutil
 import tempfile
@@ -23,7 +24,9 @@ from contextlib import contextmanager
 from unittest import TestCase, mock, skip
 
 import hopsworks
+import hopsworks_common.client
 import pytest
+import requests
 from hopsworks.client import exceptions
 from hopsworks.project import Project
 from hopsworks_common.client.exceptions import RestAPIError
@@ -527,28 +530,6 @@ class TestLoginUnit:
 
         mock_conn_factory.assert_not_called()
 
-    def test_login_logs_out_when_the_project_is_not_found(self, mocker):
-        old_project = mocker.MagicMock()
-        hopsworks._connected_project = old_project
-        self._mock_conn_factory(mocker, mocker.MagicMock())
-        mocker.patch("hopsworks.client._stop", create=True)
-        mocker.patch(
-            "hopsworks._prompt_project",
-            side_effect=exceptions.ProjectException("Could not find project typo"),
-        )
-        mock_logout = mocker.spy(hopsworks, "logout")
-
-        with pytest.raises(exceptions.ProjectException):
-            hopsworks.login(
-                host="my.hopsworks.server", api_key_value="key", project="typo"
-            )
-
-        # Once before connecting, once after the failure.
-        assert mock_logout.call_count == 2
-        assert hopsworks._connected_project is None
-        with pytest.raises(exceptions.ProjectException, match="No project is set"):
-            hopsworks.get_current_project()
-
     def test_login_saas_keeps_a_cached_key_the_server_accepted(self, mocker, tmp_path):
         api_key_path = tmp_path / ".hw_api_key"
         api_key_path.write_text("valid-key")
@@ -577,7 +558,8 @@ class TestLoginUnit:
         with pytest.raises(RestAPIError) as error:
             hopsworks._prompt_project(connection, "my_project", is_saas=False)
 
-        assert error.value is refusal
+        assert error.value.__cause__ is refusal
+        assert str(error.value) == str(refusal)
 
     def test_prompt_project_reports_a_missing_project(self, mocker):
         connection = mocker.MagicMock()
@@ -601,5 +583,166 @@ class TestLoginUnit:
         with pytest.raises(
             exceptions.ProjectException,
             match=r"Several projects are available \(p_one, p_two\)",
-        ):
+        ) as error:
             hopsworks._prompt_project(connection, None, is_saas=False)
+
+        assert isinstance(error.value, EOFError)
+
+
+class TestLoginAgainstAServer:
+    """Failed logins with a real connection and client; only the HTTP requests are answered here."""
+
+    @pytest.fixture(autouse=True)
+    def server(self, mocker, monkeypatch):
+        for name in ("REST_ENDPOINT", "HOPSWORKS_PROJECT", "HOPSWORKS_ENGINE"):
+            monkeypatch.delenv(name, raising=False)
+        # Importing hopsworks.client.exceptions, as this file does, hides client._stop from hopsworks.logout().
+        mocker.patch("hopsworks.client", hopsworks_common.client)
+        self.projects = ["existing"]
+        self.refusals = {}
+        mocker.patch(
+            "hopsworks_common.client.external.Client._send_request",
+            side_effect=self._answer,
+        )
+        yield
+        hopsworks.logout()
+
+    def _answer(self, method, path_params, query_params=None, **kwargs):
+        if path_params == ["variables", "versions"]:
+            return [{"software": "hopsworks", "version": hopsworks.__version__}]
+        if path_params == ["project"] and method == "POST":
+            self.projects.append(query_params["projectName"])
+            return None
+        if path_params == ["project"]:
+            return [
+                {"project": {"name": name}, "user": {"username": "meb10000"}}
+                for name in self.projects
+            ]
+        name = path_params[-1]
+        if name in self.refusals:
+            raise self._error(self.refusals[name])
+        if name not in self.projects:
+            raise self._error(404)
+        return {"projectId": 119, "projectName": name}
+
+    def _error(self, status_code):
+        response = requests.Response()
+        response.status_code = status_code
+        response._content = json.dumps(
+            {"errorCode": 150068, "usrMsg": "server reason"}
+        ).encode()
+        return RestAPIError("https://my.hopsworks.server", response)
+
+    def _login(self, project, engine="training"):
+        return hopsworks.login(
+            host="my.hopsworks.server",
+            api_key_value="key",
+            project=project,
+            engine=engine,
+        )
+
+    def test_a_missing_project_can_be_created_after_the_failed_login(self):
+        with pytest.raises(
+            exceptions.ProjectException, match="Could not find project new"
+        ):
+            self._login("new")
+
+        assert hopsworks.create_project("new").name == "new"
+        assert hopsworks.get_current_project().name == "new"
+
+    def test_a_failed_login_does_not_keep_the_previous_project(self):
+        self._login("existing")
+
+        with pytest.raises(exceptions.ProjectException, match="Could not find"):
+            self._login("typo")
+
+        with pytest.raises(exceptions.ProjectException, match="No project is set"):
+            hopsworks.get_current_project()
+
+    @pytest.mark.parametrize("status_code", [401, 403, 500, 503])
+    @pytest.mark.parametrize("handled", [exceptions.ProjectException, RestAPIError])
+    def test_a_refused_project_keeps_the_server_reason_and_the_connection(
+        self, status_code, handled
+    ):
+        self.refusals["refused"] = status_code
+
+        with pytest.raises(handled, match="server reason") as error:
+            self._login("refused")
+
+        assert error.value.response.status_code == status_code
+        assert error.value.error_code == 150068
+        assert [p.name for p in hopsworks._hw_connection._get_projects()] == [
+            "existing"
+        ]
+
+    @pytest.mark.parametrize("project", ["typo", "refused"])
+    def test_a_cached_key_the_server_accepted_keeps_the_connection(
+        self, mocker, tmp_path, project
+    ):
+        self.refusals["refused"] = 403
+        api_key_path = tmp_path / ".hw_api_key"
+        api_key_path.write_text("valid-key")
+        mocker.patch(
+            "hopsworks._get_cached_api_key_path", return_value=str(api_key_path)
+        )
+
+        with pytest.raises(exceptions.ProjectException):
+            hopsworks.login(host=HOSTS.SAAS_HOST, project=project, engine="training")
+
+        assert api_key_path.read_text() == "valid-key"
+        assert hopsworks.create_project("new").name == "new"
+
+    def test_a_cached_key_the_server_refused_is_asked_for_again(self, mocker, tmp_path):
+        self.refusals["existing"] = 401
+        api_key_path = tmp_path / ".hw_api_key"
+        api_key_path.write_text("revoked-key")
+        mocker.patch(
+            "hopsworks._get_cached_api_key_path", return_value=str(api_key_path)
+        )
+
+        def enter_a_new_key(prompt):
+            self.refusals.clear()
+            return "new-key"
+
+        mocker.patch("getpass.getpass", side_effect=enter_a_new_key)
+
+        project = hopsworks.login(
+            host=HOSTS.SAAS_HOST, project="existing", engine="training"
+        )
+
+        assert project.name == "existing"
+        assert api_key_path.read_text() == "new-key"
+
+    def test_a_refused_project_list_logs_out(self, mocker):
+        mocker.patch(
+            "hopsworks_common.core.project_api.ProjectApi._get_projects",
+            side_effect=self._error(403),
+        )
+
+        with pytest.raises(RestAPIError):
+            self._login(project=None)
+
+        assert not hopsworks._is_connection_active()
+
+    @pytest.fixture
+    def no_pyspark(self, mocker, monkeypatch):
+        mocker.patch("importlib.util.find_spec", return_value=None)
+        monkeypatch.delattr(
+            "hopsworks_common.client.external.SparkSession", raising=False
+        )
+
+    @pytest.mark.usefixtures("no_pyspark")
+    @pytest.mark.parametrize("engine", ["spark", "spark-no-metastore", "spark-delta"])
+    def test_a_spark_engine_without_pyspark_says_to_install_it(self, engine):
+        with pytest.raises(
+            exceptions.FeatureStoreException, match=f"'{engine}' engine needs PySpark"
+        ):
+            self._login("existing", engine=engine)
+
+    @pytest.mark.usefixtures("no_pyspark")
+    def test_a_spark_connection_without_a_project_does_not_need_pyspark(self):
+        connection = hopsworks.connection(
+            host="my.hopsworks.server", api_key_value="key", engine="spark"
+        )
+
+        assert [p.name for p in connection._get_projects()] == ["existing"]

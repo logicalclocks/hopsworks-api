@@ -29,7 +29,7 @@ def no_engine(monkeypatch):
 def test_a_spark_engine_without_pyspark_says_to_install_it(
     mocker, no_engine, engine_type
 ):
-    mocker.patch("hsfs.engine.importlib.util.find_spec", return_value=None)
+    mocker.patch("importlib.util.find_spec", return_value=None)
     spark_engine = mocker.patch("hsfs.engine.spark.Engine")
     spark_no_metastore_engine = mocker.patch("hsfs.engine.spark_no_metastore.Engine")
 

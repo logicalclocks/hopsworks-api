@@ -22,6 +22,7 @@ from pathlib import Path
 
 from hopsworks_apigen import public
 from hopsworks_common import client, decorators, secret
+from hopsworks_common.client.exceptions import _SecretNotFoundError
 from hopsworks_common.core import project_api
 
 
@@ -125,7 +126,7 @@ class SecretsApi:
                 prompt="\nCould not find secret, enter value here to create it: "
             )
         except EOFError:
-            raise LookupError(
+            raise _SecretNotFoundError(
                 f"Secret '{name}' does not exist, or is not shared with this project. "
                 "Create it in the Hopsworks UI under Account settings > Secrets, or with create_secret()."
             ) from None

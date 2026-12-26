@@ -115,9 +115,12 @@ class TestSecretsApiGet:
         )
         create_secret = mocker.patch.object(SecretsApi, "create_secret")
 
-        with pytest.raises(LookupError, match="Secret 'MY_KEY' does not exist"):
+        with pytest.raises(
+            LookupError, match="Secret 'MY_KEY' does not exist"
+        ) as error:
             SecretsApi().get("MY_KEY")
 
+        assert isinstance(error.value, EOFError)
         create_secret.assert_not_called()
 
     def test_a_missing_secret_is_created_from_the_prompted_value(self, mocker):

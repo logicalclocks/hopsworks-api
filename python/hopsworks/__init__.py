@@ -31,6 +31,8 @@ from hopsworks_common.client.exceptions import (
     HopsworksSSLClientError,
     ProjectException,
     RestAPIError,
+    _ProjectLookupError,
+    _ProjectNotChosenError,
 )
 from hopsworks_common.constants import CLIENT
 
@@ -370,14 +372,14 @@ def login(
             _initialize_module_apis()
             return _connected_project
         except RestAPIError as e:
-            logout()
             if e.response.status_code != RestAPIError.STATUS_CODE_UNAUTHORIZED:
+                # As below, a failed project lookup keeps the connection.
+                if not isinstance(e, ProjectException):
+                    logout()
                 raise
             # The API key is invalid, have the user supply it again
-            os.remove(api_key_path)
-        except ProjectException:
             logout()
-            raise
+            os.remove(api_key_path)
         except SSLError as ssl_e:
             logout()
             _handle_ssl_errors(ssl_e)
@@ -414,7 +416,10 @@ def login(
         _connected_project = _prompt_project(_hw_connection, project, is_saas)
         if _connected_project:
             _set_active_project(_connected_project)
-    except (RestAPIError, ProjectException):
+    except ProjectException:
+        # Only the project lookup failed: keep the connection, so the caller can create or list projects.
+        raise
+    except RestAPIError:
         logout()
         raise
     except SSLError as ssl_e:
@@ -494,7 +499,7 @@ def _prompt_project(valid_connection, project, is_saas):
                     )
                 except EOFError:
                     names = ", ".join(p.name for p in saas_projects)
-                    raise ProjectException(
+                    raise _ProjectNotChosenError(
                         f"Several projects are available ({names}), and there is no terminal to choose one in. "
                         "Name the project with hopsworks.login(project=...) or the HOPSWORKS_PROJECT environment variable."
                     ) from None
@@ -522,7 +527,7 @@ def _prompt_project(valid_connection, project, is_saas):
         except RestAPIError as x:
             # Only a 404 means the project does not exist; a refused key or a missing membership must keep the server's reason.
             if x.response.status_code != RestAPIError.STATUS_CODE_NOT_FOUND:
-                raise
+                raise _ProjectLookupError(x.url, x.response) from x
             raise ProjectException(f"Could not find project {project}") from x
 
 

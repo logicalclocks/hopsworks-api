@@ -110,6 +110,10 @@ class Client(base.Client):
         self._provide_project(project)
 
     def _provide_project(self, project, project_id=None):
+        from hopsworks_common.spark_connect_utils import _require_pyspark
+
+        _require_pyspark(self._engine)
+
         self._project_name = project
         _logger.debug("Project name: %s", self._project_name)
 

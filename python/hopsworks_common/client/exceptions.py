@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -38,7 +39,7 @@ class RestAPIError(Exception):
     STATUS_CODE_NOT_FOUND = 404
     STATUS_CODE_TOO_MANY_REQUESTS = 429
     STATUS_CODE_INTERNAL_SERVER_ERROR = 500
-    # A proxy answers these with its own HTML page when the service behind it is down or restarting.
+    # A proxy answers these, often with its own HTML page, when the service behind it is down or restarting.
     _STATUS_CODES_UNAVAILABLE = (502, 503, 504)
 
     class FeatureStoreErrorCode(int, Enum):
@@ -66,6 +67,7 @@ class RestAPIError(Exception):
         if (
             not error_object
             and response.status_code in RestAPIError._STATUS_CODES_UNAVAILABLE
+            and (not response.content or b"<html" in response.content.lower())
         ):
             message = (
                 f"The server is unavailable (url: {url}, HTTP code: {response.status_code}, "
@@ -407,3 +409,24 @@ class SemanticBuildException(SemanticLayerException):
         super().__init__("\n".join(lines))
         self.build = build
         self.issues = issues
+
+
+# The errors below are also of the type the SDK raised before it had a better one, so that handlers written for that type still catch them.
+
+
+class _ProjectLookupError(RestAPIError, ProjectException):
+    """The server refused or failed the lookup of the project to log in to."""
+
+    def __reduce__(self) -> tuple[type, tuple[str, requests.Response]]:
+        response = copy.copy(self.response)
+        # The request carries the API key.
+        response.request = None
+        return type(self), (self.url, response)
+
+
+class _ProjectNotChosenError(ProjectException, EOFError):
+    """Several projects are available and there is no terminal to choose one in."""
+
+
+class _SecretNotFoundError(LookupError, EOFError):
+    """The secret does not exist and there is no terminal to prompt for its value."""

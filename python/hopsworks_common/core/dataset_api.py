@@ -236,7 +236,7 @@ class DatasetApi:
 
         destination_path = upload_path + "/" + file_name
 
-        if self._destination_exists(destination_path):
+        if self._exists_if_readable(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -561,10 +561,10 @@ class DatasetApi:
                 return False
             raise
 
-    def _destination_exists(self, path: str) -> bool:
-        """Whether a write to the path would replace something there.
+    def _exists_if_readable(self, path: str) -> bool:
+        """Whether the path exists, or `False` when the key or user may not read it.
 
-        A key or user that may write the path but not read it cannot tell, so the write goes ahead and the backend refuses it if it may not.
+        For a check before a write: a key that may write the path but not read it cannot tell, so the write goes ahead and the backend refuses it if it may not.
         """
         try:
             return self.exists(path)
@@ -798,7 +798,7 @@ class DatasetApi:
             hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self._destination_exists(destination_path):
+        if self._exists_if_readable(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -842,7 +842,7 @@ class DatasetApi:
             hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self._destination_exists(destination_path):
+        if self._exists_if_readable(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
