@@ -153,6 +153,8 @@ class ProjectTools:
             await ctx.info("Listing all projects...")
 
         conn = client._get_connection()
+        if conn is None:
+            raise ConnectionError("Not connected to Hopsworks.")
         projects = conn._get_projects()
 
         return Projects(

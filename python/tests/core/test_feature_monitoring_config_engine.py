@@ -14,7 +14,7 @@
 #   limitations under the License.
 #
 
-from datetime import datetime
+from datetime import date, datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -207,6 +207,51 @@ class TestFeatureMonitoringConfigEngine:
             )
             <= util._convert_event_time_to_timestamp(time_after)
         )
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            "_build_default_scheduled_statistics_config",
+            "_build_default_feature_monitoring_config",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "start_date_time,end_date_time",
+        [
+            ("2026-01-01", "2026-12-31 23:00"),
+            (date(2026, 1, 1), date(2026, 12, 31)),
+            (datetime(2026, 1, 1), 1798671600000),
+        ],
+    )
+    def test_the_schedule_accepts_the_documented_date_types(
+        self, build, start_date_time, end_date_time
+    ):
+        # Arrange
+        config_engine = feature_monitoring_config_engine.FeatureMonitoringConfigEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        kwargs = {"valid_feature_names": ["monitored_feature"]}
+        if build == "_build_default_scheduled_statistics_config":
+            kwargs["feature_names"] = ["monitored_feature"]
+
+        # Act
+        config = getattr(config_engine, build)(
+            name=DEFAULT_NAME,
+            start_date_time=start_date_time,
+            end_date_time=end_date_time,
+            **kwargs,
+        )
+
+        # Assert
+        schedule = config.job_schedule.to_dict()
+        assert schedule["startDateTime"] == util._convert_event_time_to_timestamp(
+            start_date_time
+        )
+        assert schedule["endDateTime"] == util._convert_event_time_to_timestamp(
+            end_date_time
+        )
+        config.json()
 
     def test_valid_categorical_metrics(self):
         # Assert

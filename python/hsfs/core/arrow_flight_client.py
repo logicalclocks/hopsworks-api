@@ -217,6 +217,13 @@ def _is_query_supported(query: query.Query, read_options: dict[str, Any] | None)
     if not instance._should_be_used():
         return False
     if _has_pinned_node(query) and not instance._reads_snapshots:
+        if instance._health_check_failed:
+            raise FeatureStoreException(
+                "This training dataset reads feature groups at recorded snapshots, and the"
+                " Hopsworks Query Service could not be reached when this session started to"
+                " check that it can open them. Log in again once the service is back, or read"
+                " it with the Spark engine."
+            )
         raise FeatureStoreException(
             "This training dataset reads feature groups at recorded snapshots, which the"
             " Hopsworks Query Service of this cluster cannot open. Upgrade Hopsworks, or read"
@@ -263,6 +270,8 @@ class ArrowFlightClient:
 
         self._enabled_on_cluster: bool = False
         self._reads_snapshots: bool = False
+        self._server_version: bytes | None = None
+        self._health_check_failed: bool = False
         self._host_url: str | None = None
         self._connection: pyarrow.flight.FlightClient | None = None
         if disabled_for_session:
@@ -311,6 +320,7 @@ class ArrowFlightClient:
         except Exception as e:
             _logger.debug("Failed to connect to Hopsworks Query Service.")
             _logger.exception(e)
+            self._health_check_failed = True
             warnings.warn(
                 f"Failed to connect to Hopsworks Query Service, got {str(e)}."
                 + ArrowFlightClient.DEFAULTING_TO_DIFFERENT_SERVICE_WARNING

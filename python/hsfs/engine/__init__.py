@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import TypeVar
 
 import hopsworks_common.connection
+from hopsworks_common.spark_connect_utils import _require_pyspark
 from hsfs.client import exceptions
 from hsfs.engine import spark, spark_no_metastore
 
@@ -35,6 +36,7 @@ def _init(engine_type: str) -> None:
         else:
             _stop()
     if not _engine:
+        _require_pyspark(engine_type)
         if engine_type == "spark":
             _engine = spark.Engine()
         elif engine_type == "hive":

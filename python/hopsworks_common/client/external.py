@@ -63,6 +63,10 @@ class Client(base.Client):
         _logger.info("Initializing external client")
         if not host:
             raise exceptions.ExternalClientError("host")
+        if "://" in host:
+            raise ValueError(
+                f"host must be a host name without a scheme, such as 'my.hopsworks.server', got '{host}'."
+            )
 
         self._host = host
         self._port = port
@@ -106,6 +110,10 @@ class Client(base.Client):
         self._provide_project(project)
 
     def _provide_project(self, project, project_id=None):
+        from hopsworks_common.spark_connect_utils import _require_pyspark
+
+        _require_pyspark(self._engine)
+
         self._project_name = project
         _logger.debug("Project name: %s", self._project_name)
 

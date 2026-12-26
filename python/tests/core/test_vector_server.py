@@ -338,6 +338,34 @@ class TestVectorServer:
         assert vector is None
 
 
+class TestClientChoice:
+    def test_both_clients_without_a_default_say_how_to_choose_one(self):
+        server = VectorServer.__new__(VectorServer)
+
+        with pytest.raises(ValueError, match="default_client='sql'"):
+            server._set_default_client(init_rest_client=True, init_sql_client=True)
+
+    def test_both_clients_with_a_default_use_it(self):
+        server = VectorServer.__new__(VectorServer)
+
+        server._set_default_client(
+            init_rest_client=True, init_sql_client=True, default_client="rest"
+        )
+
+        assert server.default_client == "rest"
+
+    def test_forcing_the_sql_client_when_only_rest_was_set_up_says_so(self):
+        server = VectorServer.__new__(VectorServer)
+        # init_serving(init_rest_client=True) leaves the SQL flag at None, not False.
+        server._init_rest_client = True
+        server._init_sql_client = None
+
+        with pytest.raises(ValueError, match="SQL Client is not initialised"):
+            server._which_client_and_ensure_initialised(
+                force_rest_client=False, force_sql_client=True
+            )
+
+
 class TestRequestParametersAreRequestLocal:
     """A caller's dictionaries are read, never written.
 

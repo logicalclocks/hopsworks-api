@@ -104,6 +104,7 @@ class DatasetApi:
             The path to the downloaded file.
 
         Raises:
+            hopsworks.client.exceptions.DatasetException: If the path is a directory.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         _client = client._get_instance()
@@ -139,7 +140,14 @@ class DatasetApi:
                 f"{local_path} already exists, set overwrite=True to overwrite it"
             )
 
-        file_size = int(self._get(path)["attributes"]["size"])
+        metadata = self._get(path)
+        # A top-level dataset is a directory, and its metadata has no inode attributes.
+        if "datasetType" in metadata or metadata["attributes"].get("dir"):
+            raise DatasetException(
+                f"{path} is a directory, and only files can be downloaded. "
+                "Zip it first with zip(), then download the zip file."
+            )
+        file_size = int(metadata["attributes"]["size"])
         with (
             _client._send_request(
                 "GET", path_params, query_params=query_params, stream=True
@@ -228,7 +236,7 @@ class DatasetApi:
 
         destination_path = upload_path + "/" + file_name
 
-        if self.exists(destination_path):
+        if self._exists_if_readable(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -537,12 +545,33 @@ class DatasetApi:
 
         Returns:
             `True` if exists, otherwise `False`.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend cannot tell whether the path exists, for example because the API key lacks a scope or the user may not read the path.
         """
         try:
             self._get(path)
             return True
-        except RestAPIError:
-            return False
+        except RestAPIError as e:
+            # The backend reports a missing path as 400 or 404; anything else is not an answer.
+            if e.response.status_code in (
+                RestAPIError.STATUS_CODE_BAD_REQUEST,
+                RestAPIError.STATUS_CODE_NOT_FOUND,
+            ):
+                return False
+            raise
+
+    def _exists_if_readable(self, path: str) -> bool:
+        """Whether the path exists, or `False` when the key or user may not read it.
+
+        For a check before a write: a key that may write the path but not read it cannot tell, so the write goes ahead and the backend refuses it if it may not.
+        """
+        try:
+            return self.exists(path)
+        except RestAPIError as e:
+            if e.response.status_code == RestAPIError.STATUS_CODE_FORBIDDEN:
+                return False
+            raise
 
     @public
     def path_exists(self, remote_path: str) -> bool:
@@ -769,7 +798,7 @@ class DatasetApi:
             hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self.exists(destination_path):
+        if self._exists_if_readable(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -813,7 +842,7 @@ class DatasetApi:
             hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self.exists(destination_path):
+        if self._exists_if_readable(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -1005,18 +1034,25 @@ class DatasetApi:
 
     @public
     def chmod(self, remote_path: str, permissions: str) -> dict:
-        """Change permissions of a file or a directory in the Hopsworks Filesystem.
+        """Change who in the project may edit the dataset the path belongs to.
 
         Parameters:
-            remote_path: Path to change the permissions of.
-            permissions: Permissions string, for example `"u+x"`.
+            remote_path: Path in the dataset to change the permissions of.
+            permissions: One of `EDITABLE`, `READ_ONLY` or `EDITABLE_BY_OWNERS`.
 
         Returns:
             dict: The updated dataset metadata.
 
         Raises:
+            ValueError: If `permissions` is not one of the allowed values.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
+        # The backend reads the value case-insensitively.
+        if permissions.upper() not in ("EDITABLE", "READ_ONLY", "EDITABLE_BY_OWNERS"):
+            raise ValueError(
+                f"permissions must be one of EDITABLE, READ_ONLY, "
+                f"EDITABLE_BY_OWNERS; got {permissions!r}"
+            )
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "dataset", remote_path]
         headers = {"content-type": "application/json"}

@@ -334,7 +334,10 @@ class Engine:
             )
         else:
             raise ValueError(
-                "Reading data with Hive is not supported when using hopsworks client version >= 4.0"
+                "The Python engine reads offline data through the Hopsworks Query Service, which cannot run this query. "
+                "It reads DELTA, HUDI and ICEBERG feature groups at their latest data or at a training dataset's commits, "
+                "but not time-travel reads with as_of, nor feature groups without a time travel format. "
+                "Read this query with the Spark engine instead."
             )
         if schema:
             result_df = Engine._cast_columns(result_df, schema)
@@ -1477,7 +1480,11 @@ class Engine:
             return [True] * len(dataframe)
         df = dataframe.reset_index(drop=True)
         if event_time:
-            max_idx = df.groupby(pk_cols, sort=False)[event_time].idxmax()
+            # The newest row of each key, the first one among equal times; a key whose rows all lack an event time keeps its first row.
+            newest_first = df.sort_values(
+                event_time, ascending=False, kind="stable", na_position="last"
+            )
+            max_idx = newest_first.groupby(pk_cols, sort=False).head(1).index
         else:
             max_idx = df.groupby(pk_cols, sort=False).tail(1).index
         flags = pd.Series(False, index=df.index)

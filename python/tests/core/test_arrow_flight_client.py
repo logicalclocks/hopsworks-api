@@ -342,6 +342,34 @@ class TestArrowFlightClient:
         assert kwargs.get("override_hostname") == "flyingduck.service.hopsworks.ai"
 
 
+class TestFailedHealthCheck:
+    def test_a_client_whose_health_check_failed_still_reads(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.core.arrow_flight_client.VariableApi")
+        mocker.patch.object(
+            arrow_flight_client.ArrowFlightClient,
+            "_check_cluster_service_enabled",
+            lambda self: setattr(self, "_enabled_on_cluster", True),
+        )
+        mocker.patch.object(arrow_flight_client.ArrowFlightClient, "_retrieve_host_url")
+        mocker.patch.object(
+            arrow_flight_client.ArrowFlightClient, "_initialize_flight_client"
+        )
+        mocker.patch.object(
+            arrow_flight_client.ArrowFlightClient,
+            "_health_check",
+            side_effect=ConnectionError("Connection refused"),
+        )
+
+        with pytest.warns(UserWarning, match="Connection refused"):
+            client = arrow_flight_client.ArrowFlightClient()
+
+        assert client._health_check_failed is True
+        assert client._reads_snapshots is False
+        # Reads ask for the server version to decide which headers to send.
+        assert client._certificates_headers() == []
+
+
 class TestDataSourceError:
     """A refusal from the data source reaches the caller instead of a generic read failure."""
 

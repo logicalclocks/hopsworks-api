@@ -2118,7 +2118,7 @@ class VectorServer:
             raise ValueError(
                 "No client is initialised. Call `init_serving` with initsql_client or init_rest_client set to True before using it."
             )
-        if force_sql_client and (self._init_sql_client is False):
+        if force_sql_client and not self._init_sql_client:
             raise ValueError(
                 "SQL Client is not initialised. Call `init_serving` with init_sql_client set to True before using it."
             )
@@ -2147,6 +2147,11 @@ class VectorServer:
         self._init_sql_client = init_sql_client
 
         if init_rest_client is True and init_sql_client is True:
+            if default_client is None:
+                raise ValueError(
+                    "Both the SQL and the REST client are initialised. "
+                    "Pass default_client='sql' or default_client='rest' to init_serving to choose the one used by default."
+                )
             self.default_client = default_client
 
         elif init_rest_client is True:

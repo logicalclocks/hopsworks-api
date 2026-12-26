@@ -17,6 +17,7 @@
 import datetime
 
 import pytest
+import requests
 from hsfs import training_dataset_feature
 from hsfs.core import online_store_rest_client_engine
 
@@ -462,6 +463,58 @@ class TestOnlineRestClientEngine:
             {"cc_num": 5},
             {"tid": 2, "cc_num": 6},
         ]
+
+
+class TestUnreachableServer:
+    """A server that went down after `init_serving` is reported as the ping at `init_serving` reports it."""
+
+    def _read(self, read):
+        engine = online_store_rest_client_engine.OnlineStoreRestClientEngine(
+            feature_store_name="test_store_featurestore",
+            feature_view_name="test_feature_view",
+            feature_view_version=2,
+            features=[],
+        )
+        if read == "single":
+            engine._get_single_feature_vector(entry={"id": 1})
+        else:
+            engine._get_batch_feature_vectors(entries=[{"id": 1}])
+
+    @pytest.mark.parametrize(
+        ("read", "api_method"),
+        [
+            ("single", ONLINE_STORE_REST_CLIENT_API_GET_SINGLE_RAW_FEATURE_VECTOR),
+            ("batch", ONLINE_STORE_REST_CLIENT_API_GET_BATCH_RAW_FEATURE_VECTORS),
+        ],
+    )
+    def test_a_refused_connection_names_the_sql_client(self, mocker, read, api_method):
+        refused = requests.exceptions.ConnectionError("Connection refused")
+        mocker.patch(api_method, side_effect=refused)
+
+        with pytest.raises(requests.exceptions.ConnectionError) as e_info:
+            self._read(read)
+
+        assert "online feature store REST server" in str(e_info.value)
+        assert "force_sql_client=True" in str(e_info.value)
+        assert e_info.value.__cause__ is refused
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            requests.exceptions.ConnectTimeout("no answer within 2 seconds"),
+            requests.exceptions.SSLError("hostname mismatch"),
+        ],
+    )
+    def test_a_timeout_or_tls_failure_keeps_its_own_error(self, mocker, error):
+        mocker.patch(
+            ONLINE_STORE_REST_CLIENT_API_GET_SINGLE_RAW_FEATURE_VECTOR,
+            side_effect=error,
+        )
+
+        with pytest.raises(type(error)) as e_info:
+            self._read("single")
+
+        assert e_info.value is error
 
 
 class TestRestEngineRowHandling:

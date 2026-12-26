@@ -22,6 +22,7 @@ from pathlib import Path
 
 from hopsworks_apigen import public
 from hopsworks_common import client, decorators, secret
+from hopsworks_common.client.exceptions import _SecretNotFoundError
 from hopsworks_common.core import project_api
 
 
@@ -114,14 +115,21 @@ class SecretsApi:
             The secret value.
 
         Raises:
+            LookupError: If the secret does not exist and there is no terminal to prompt for its value, as in a job.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         secret_obj = self.get_secret(name=name, owner=owner)
         if secret_obj:
             return secret_obj.value
-        secret_input = getpass.getpass(
-            prompt="\nCould not find secret, enter value here to create it: "
-        )
+        try:
+            secret_input = getpass.getpass(
+                prompt="\nCould not find secret, enter value here to create it: "
+            )
+        except EOFError:
+            raise _SecretNotFoundError(
+                f"Secret '{name}' does not exist, or is not shared with this project. "
+                "Create it in the Hopsworks UI under Account settings > Secrets, or with create_secret()."
+            ) from None
         return self.create_secret(name, secret_input).value
 
     @public

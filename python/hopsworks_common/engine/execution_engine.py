@@ -136,6 +136,18 @@ class ExecutionEngine:
                     raise e
         return download_path
 
+    def _logs_exist(self, execution) -> bool:
+        """Whether both log files of the execution are in place.
+
+        A key that may not read datasets, or a failed lookup, reads as not yet, so the execution's own status still decides how the wait ends.
+        """
+        try:
+            return self._dataset_api.exists(
+                execution.stdout_path
+            ) and self._dataset_api.exists(execution.stderr_path)
+        except RestAPIError:
+            return False
+
     def _wait_for_running(self, job, execution, timeout: float = 120) -> Execution:
         """Wait until a Python App execution reaches RUNNING state.
 
@@ -229,9 +241,7 @@ class ExecutionEngine:
 
         # wait for log files to be aggregated, max 6 minutes
         await_time = 6 * 60.0
-        log_aggregation_files_exist = self._dataset_api.exists(
-            updated_execution.stdout_path
-        ) and self._dataset_api.exists(updated_execution.stderr_path)
+        log_aggregation_files_exist = self._logs_exist(updated_execution)
         log_aggregation_files_exist_already = log_aggregation_files_exist
         self._log.info("Waiting for log aggregation to finish.")
         while not log_aggregation_files_exist and await_time >= 0:
@@ -241,9 +251,7 @@ class ExecutionEngine:
             time.sleep(MAX_LAG)
             updated_execution = self._execution_api._get(job, execution.id)
 
-            log_aggregation_files_exist = self._dataset_api.exists(
-                updated_execution.stdout_path
-            ) and self._dataset_api.exists(updated_execution.stderr_path)
+            log_aggregation_files_exist = self._logs_exist(updated_execution)
 
         if not log_aggregation_files_exist_already and (
             not timeout or timeout > passed() + 5
@@ -262,7 +270,9 @@ class ExecutionEngine:
                 raise JobExecutionException("The Hopsworks Job was stopped")
             if status == "FAILED":
                 raise JobExecutionException(
-                    "The Hopsworks Job failed, use the Hopsworks UI to access the job logs"
+                    f"Execution {updated_execution.id} of job {job.name} failed. "
+                    f"Its logs say why: open them at {updated_execution.get_url()}, "
+                    "or download them with the execution's download_logs()."
                 )
             if status == "FRAMEWORK_FAILURE":
                 raise JobExecutionException(

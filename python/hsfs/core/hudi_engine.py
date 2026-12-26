@@ -338,7 +338,7 @@ class HudiEngine:
             return
         # check if the table is already a hudi table. If not, skip migration
         metadata_path = os.path.join(unquote(urlsplit(base_path).path), ".hoodie")
-        if not self._dataset_api.exists(metadata_path):
+        if not self._dataset_api._exists_if_readable(metadata_path):
             return
         write_options = copy.deepcopy(write_options)
         write_options[self.HUDI_BASE_PATH] = base_path
