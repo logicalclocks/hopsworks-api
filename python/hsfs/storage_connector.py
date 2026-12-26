@@ -3233,7 +3233,12 @@ class KafkaConnector(StorageConnector):
                 "sslKeystoreLocation": self._ssl_keystore_location,
                 "sslKeystorePassword": self._ssl_keystore_password,
                 "sslKeyPassword": self._ssl_key_password,
-                "sslEndpointIdentificationAlgorithm": self._ssl_endpoint_identification_algorithm,
+                "sslEndpointIdentificationAlgorithm": (
+                    # Kafka's own default, for a connector created without one
+                    "HTTPS"
+                    if self._ssl_endpoint_identification_algorithm is None
+                    else self._ssl_endpoint_identification_algorithm
+                ),
                 "externalKafka": self._external_kafka,
                 "options": (
                     [{"name": k, "value": v} for k, v in self._options.items()]
