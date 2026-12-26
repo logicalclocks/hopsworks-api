@@ -55,7 +55,7 @@ _RECORDS = [
     {name: {"terms": {"field": field}}} for name, field in _RECORD_FIELDS.items()
 ]
 _FAILED = {"exists": {"field": "log_arguments.failure_type"}}
-# A row OnlineFS applied but could not count, logged instead
+# A row OnlineFS applied in a batch the database then refused, logged instead of counted
 _UNCOUNTED = {"exists": {"field": "log_arguments.uncounted_status"}}
 
 
@@ -203,8 +203,8 @@ class OnlineIngestion:
         Raises:
             Warning: If the timeout is exceeded before completion, if the ingestion completed with failed rows, or if the online ingestion service's logs could not be read.
                 [`get_failures`][hsfs.core.online_ingestion.OnlineIngestion.get_failures] lists which records failed and why.
-                Rows refused over the project's online storage quota are counted as failed.
-                If the online ingestion service could not save the counts of some rows, the wait reads its logs once the counts stop moving, which report each failed row and each row written while its count could not be saved, and completes when every row is counted or reported there.
+                While the project's online storage memory quota is used up, the counts of this ingestion's rows cannot be saved either, so the results miss them.
+                Once the counts stop moving, the wait reads the online ingestion service's logs, which report each row refused over a quota and each row written while its count could not be saved, and completes when every row is counted or reported there.
                 If the logs cannot be read, the wait goes on with the counts alone.
         """
         if options is None:
@@ -251,7 +251,7 @@ class OnlineIngestion:
                     self._warn_failed_rows(failed_rows)
                     break
 
-                # Counts OnlineFS could not save leave the ingestion short; OnlineFS logs the rows of those counts instead.
+                # RonDB refuses the counts of a batch it refused over the memory quota as well, so the counts of such an ingestion stop short; OnlineFS logs each row of that batch instead.
                 if (
                     self.num_entries is not None
                     and rows_processed == last_rows_processed
@@ -444,6 +444,7 @@ class OnlineIngestion:
         [`results`][hsfs.core.online_ingestion.OnlineIngestion.results] reports how many rows failed; this reports which ones and why.
         Each failure identifies a Kafka record by topic, partition and offset, and carries the reason it was rejected: a value too long for its online column, a payload that does not match the schema, a row the database refused, or a write refused because the project's online storage quota is used up.
         Each record is listed once, even when the online ingestion service logged it more than once.
+        Rows refused over the project's online storage memory quota are listed here but not counted in `results`, since the quota also refuses the count.
         The records of a batch refused as a whole, such as one over a vector index quota, are listed here too, and may include records the store took before it refused the rest of the batch.
 
         Use it after an insert to find the rows that need correcting:
