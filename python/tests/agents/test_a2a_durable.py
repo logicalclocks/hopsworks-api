@@ -1423,9 +1423,12 @@ class TestReviewRoundTwo:
 
             async def cancel_first(task_id, fence):
                 # the cancel reaches the other replica between the resume and
-                # the action
-                cancelled = await b.cancel_task(CancelTaskRequest(id=task_id))
-                holder["cancelled"] = state_name(cancelled)
+                # the action, in a task of its own: the SDK can stop this
+                # execution before the cancel has answered
+                holder["cancel"] = asyncio.create_task(
+                    b.cancel_task(CancelTaskRequest(id=task_id))
+                )
+                await asyncio.shield(holder["cancel"])
                 return await real_protect(task_id, fence)
 
             store._protect = cancel_first
@@ -1436,10 +1439,10 @@ class TestReviewRoundTwo:
             )
 
             async def settled():
-                return holder.get("cancelled") and not await lease_rows(first)
+                return "cancel" in holder and not await lease_rows(first)
 
             await wait_for(settled)
-            assert holder["cancelled"] == "TASK_STATE_CANCELED"
+            assert state_name(await holder["cancel"]) == "TASK_STATE_CANCELED"
             assert "acting" not in holder
             final = await b.get_task(GetTaskRequest(id=paused.id))
             assert state_name(final) == "TASK_STATE_CANCELED"
@@ -1466,8 +1469,10 @@ class TestReviewRoundTwo:
             # under load can land anywhere after the cancel.
             async def cancel_first(task_id, fence):
                 holder["execution"] = asyncio.current_task()
-                cancelled = await b.cancel_task(CancelTaskRequest(id=task_id))
-                holder["cancelled"] = state_name(cancelled)
+                holder["cancel"] = asyncio.create_task(
+                    b.cancel_task(CancelTaskRequest(id=task_id))
+                )
+                await asyncio.shield(holder["cancel"])
                 if stopped == "in the check":
                     holder["execution"].cancel()
                     await asyncio.sleep(0)
@@ -1488,14 +1493,46 @@ class TestReviewRoundTwo:
             )
 
             async def settled():
-                return holder.get("cancelled") and not await lease_rows(first)
+                return "cancel" in holder and not await lease_rows(first)
 
             await wait_for(settled)
-            assert holder["cancelled"] == "TASK_STATE_CANCELED"
+            assert state_name(await holder["cancel"]) == "TASK_STATE_CANCELED"
             assert "acting" not in holder
             final = await b.get_task(GetTaskRequest(id=paused.id))
             assert state_name(final) == "TASK_STATE_CANCELED"
             await shut(first, second)
+
+        run(scenario())
+
+    def test_a_write_stopped_during_a_query_does_not_block_the_next_one(
+        self, database, monkeypatch
+    ):
+        if not database.startswith("sqlite"):
+            pytest.skip("the lock is SQLite's")
+        import aiosqlite
+
+        app = replica()
+        real_execute = aiosqlite.Cursor.execute
+
+        async def stop_on_read(cursor, sql, parameters=None):
+            if sql.startswith("SELECT"):
+                asyncio.current_task().cancel()
+            return await real_execute(cursor, sql, parameters)
+
+        async def scenario():
+            stores = app._a2a.stores
+            fence, _ = await held_task(app, "t-f2e")
+            with monkeypatch.context() as patched:
+                patched.setattr(aiosqlite.Cursor, "execute", stop_on_read)
+                stopped = asyncio.create_task(
+                    stores.task_store._protect("t-f2e", fence)
+                )
+                await asyncio.wait([stopped])
+            assert stopped.cancelled()
+
+            settling = stores.leases._settle("t-f2e", fence, pushed=True)
+            await asyncio.wait_for(settling, timeout=SLOW_IO_S / 2)
+            assert not await lease_rows(app)
 
         run(scenario())
 
