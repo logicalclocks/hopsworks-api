@@ -248,6 +248,15 @@ class _Staging:
                 return entries
             offset += len(page)
 
+    def _move(self, source: str, destination: str) -> None:
+        """Move a chunk, replacing an earlier copy of it.
+
+        The source keeps its name until the move, so an execution that dies in between leaves it where the next one looks.
+        """
+        if self._api.exists(destination):
+            self._api.remove(destination)
+        self._api.move(source, destination)
+
     def _adopt_stale_uploads(self) -> list[str]:
         """Complete chunks a pod left in `uploading/` when it was killed before the rename into `pending/`.
 
@@ -265,7 +274,7 @@ class _Staging:
             if time.time() - _modified_at(attributes) < UPLOAD_STALE_SECONDS:
                 continue
             name = path.rsplit("/", 1)[-1]
-            self._api.move(path, f"{self.root}/pending/{name}", overwrite=True)
+            self._move(path, f"{self.root}/pending/{name}")
             adopted.append(name)
         return adopted
 
@@ -304,7 +313,7 @@ class _Staging:
         for name in claim["chunks"]:
             source = f"{self.root}/pending/{name}"
             if self._api.exists(source):
-                self._api.move(source, f"{directory}/{name}", overwrite=True)
+                self._move(source, f"{directory}/{name}")
 
     def _read_manifest(self, claim_id: str) -> dict | None:
         manifest = f"{self._claim_dir(claim_id)}/claim.json"
@@ -354,7 +363,7 @@ class _Staging:
     def _fail(self, path: str, claim_id: str) -> None:
         directory = f"{self.root}/failed/{claim_id}"
         self._mkdirs(directory)
-        self._api.move(path, f"{directory}/{path.rsplit('/', 1)[-1]}", overwrite=True)
+        self._move(path, f"{directory}/{path.rsplit('/', 1)[-1]}")
 
     def _release(self, claim_id: str) -> None:
         self._api.remove(self._claim_dir(claim_id))

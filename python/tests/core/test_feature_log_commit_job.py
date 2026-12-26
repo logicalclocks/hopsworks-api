@@ -139,7 +139,11 @@ class _LocalDatasetApi:
         return str(target)
 
     def remove(self, path):
-        shutil.rmtree(self._p(path))
+        target = self._p(path)
+        if target.is_file():
+            target.unlink()
+        else:
+            shutil.rmtree(target)
 
     def _get(self, path):
         # The released client reports modificationTime as ISO text with a Z suffix.
@@ -317,6 +321,24 @@ class TestClaims:
             "a.arrow",
             "b.arrow",
         ]
+
+    def test_a_crash_while_a_chunk_replaces_its_earlier_copy_loses_nothing(
+        self, tmp_path, mocker
+    ):
+        api, staging = _staging(tmp_path, [("a.arrow", 1, "dep-1")])
+        claimed = f"{staging.root}/claimed/exec-crash/a.arrow"
+        (tmp_path / claimed).parent.mkdir(parents=True)
+        (tmp_path / claimed).write_bytes(b"earlier copy")
+        api.fail_on = ("move", 0)
+        with pytest.raises(OSError):
+            staging._claim("exec-crash", staging._pending())
+        assert staging._pending() == [f"{staging.root}/pending/a.arrow"]
+
+        mocker.patch.object(job.time, "time", return_value=time_far_ahead())
+        (claim,) = staging._recoverable_claims()
+
+        assert staging._chunks(claim) == [claimed]
+        assert (tmp_path / claimed).read_bytes() != b"earlier copy"
 
     def test_a_crash_before_the_manifest_leaves_pending_untouched(self, tmp_path):
         api, staging = _staging(tmp_path, [("a.arrow", 1, "dep-1")])
