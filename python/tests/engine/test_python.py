@@ -2596,6 +2596,7 @@ class TestPython:
             featurestore_id=99,
             primary_key=["class"],
             partition_key=[],
+            time_travel_format="NONE",
         )
         fg._online_topic_name = "test_topic"
         mock_kafka_produce = mocker.patch("hsfs.core.kafka_engine._kafka_produce")

@@ -18,6 +18,7 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
 from hopsworks_common.core.dataset_api import Chunk, DatasetApi, _UploadAnswer
 from hopsworks_common.user import User
@@ -597,13 +598,14 @@ class TestDatasetApiUploadCompletion:
             _response(202),
             _response(201),
         ]
-        sleep = mocker.patch("hopsworks_common.core.dataset_api.time.sleep")
+        # The name in the module, so sleeps of other tests' threads are not counted.
+        time = mocker.patch("hopsworks_common.core.dataset_api.time")
 
         assert DatasetApi()._wait_for_assembly(
             {"flowIdentifier": "id"}, "Resources", "f.bin"
         )
         assert client._send_request.call_count == 3
-        assert sleep.call_count == 2
+        assert time.sleep.call_count == 2
         method, path_params = client._send_request.call_args.args[:2]
         assert method == "GET"
         assert path_params[-2:] == ["upload", "Resources"]
@@ -644,6 +646,57 @@ class TestDatasetApiUploadCompletion:
 
         with pytest.raises(RestAPIError):
             DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
+
+        assert client._send_request.call_count == 1
+
+    def test_wait_for_assembly_tolerates_status_requests_that_fail_in_between(
+        self, mocker
+    ):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        mocker.patch.object(DatasetApi, "UPLOAD_ASSEMBLY_POLL_SECONDS", 0)
+        bad_gateway = _make_rest_api_error(None, 502)
+        dropped = requests.exceptions.ConnectionError("Connection aborted.")
+        # Five failures, but never more than three in a row.
+        client._send_request.side_effect = [
+            bad_gateway,
+            dropped,
+            bad_gateway,
+            _response(202),
+            dropped,
+            bad_gateway,
+            _response(201),
+        ]
+
+        assert DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
+
+    @pytest.mark.parametrize(
+        "last_error",
+        [
+            _make_rest_api_error(110043, 500),
+            requests.exceptions.ConnectionError("Connection refused"),
+        ],
+    )
+    def test_wait_for_assembly_raises_the_last_reason_when_the_status_keeps_failing(
+        self, mocker, last_error
+    ):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        mocker.patch.object(DatasetApi, "UPLOAD_ASSEMBLY_POLL_SECONDS", 0)
+        bad_gateway = _make_rest_api_error(None, 502)
+        client._send_request.side_effect = [
+            bad_gateway,
+            bad_gateway,
+            bad_gateway,
+            last_error,
+        ]
+
+        with pytest.raises(type(last_error)) as raised:
+            DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
+
+        assert raised.value is last_error
 
     def test_upload_feature_group_waits_for_the_file_like_upload(self, mocker):
         api = DatasetApi()

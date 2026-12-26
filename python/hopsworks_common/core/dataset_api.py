@@ -28,6 +28,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, Literal
 
+import requests
 from hopsworks_apigen import also_available_as, public
 from hopsworks_common import client, tag, usage, util
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
@@ -72,6 +73,8 @@ class DatasetApi:
     DEFAULT_UPLOAD_SIMULTANEOUS_CHUNKS = 3
     DEFAULT_UPLOAD_MAX_CHUNK_RETRIES = 1
     UPLOAD_ASSEMBLY_POLL_SECONDS = 2
+    # How many status requests in a row may fail before the upload does.
+    UPLOAD_ASSEMBLY_POLL_RETRIES = 3
 
     DEFAULT_DOWNLOAD_FLOW_CHUNK_SIZE = 1024 * 1024
     # A 400 refuses the chunk itself, so sending it again cannot succeed.
@@ -475,20 +478,44 @@ class DatasetApi:
         It answers the status request with 202 while the file is assembled, 201 once it is in place, an error if assembling it failed, and 204 if it no longer knows the upload.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If assembling the file failed.
+            hopsworks.client.exceptions.RestAPIError: If assembling the file failed, or the status requests kept failing.
+            requests.exceptions.ConnectionError: If the server could not be reached for several status requests in a row.
         """
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "dataset", "upload", upload_path]
         query_params = {**params, "flowChunkNumber": 1, "flowCurrentChunkSize": 0}
         self._log.info("Waiting for the server to assemble %s", file_name)
+        failures = 0
         while True:
-            response = _client._send_request(
-                "GET", path_params, query_params=query_params, stream=True
-            )
-            response.close()
-            if response.status_code != 202:
-                return response.status_code == 201
+            try:
+                response = _client._send_request(
+                    "GET", path_params, query_params=query_params, stream=True
+                )
+            except (RestAPIError, requests.exceptions.ConnectionError) as error:
+                failures += 1
+                if (
+                    not self._is_transient(error)
+                    or failures > self.UPLOAD_ASSEMBLY_POLL_RETRIES
+                ):
+                    raise
+                self._log.info("Could not read the upload status, retrying: %s", error)
+            else:
+                failures = 0
+                response.close()
+                if response.status_code != 202:
+                    return response.status_code == 201
             time.sleep(self.UPLOAD_ASSEMBLY_POLL_SECONDS)
+
+    @staticmethod
+    def _is_transient(
+        error: RestAPIError | requests.exceptions.ConnectionError,
+    ) -> bool:
+        """Whether a failed request may succeed when sent again: the server was not reached, or it answered 5xx."""
+        if isinstance(error, requests.exceptions.ConnectionError):
+            return True
+        return (
+            error.response.status_code >= RestAPIError.STATUS_CODE_INTERNAL_SERVER_ERROR
+        )
 
     def _assert_upload_allowed(self, destination_path: str) -> None:
         """Refuse an upload the cluster policy will not accept, before anything is removed.
