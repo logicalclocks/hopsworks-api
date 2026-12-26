@@ -230,7 +230,7 @@ class Execution:
 
         - `attempt`: the attempt's number, counted from 1.
         - `state` and `final_status`: how the attempt ended, with the same values as [`state`][hopsworks_common.execution.Execution.state] and [`final_status`][hopsworks_common.execution.Execution.final_status].
-        - `reason`: why it failed or was killed, as [`reason`][hopsworks_common.execution.Execution.reason] said then.
+        - `reason`: why the attempt failed or was killed.
         - `start_time` and `stop_time`: when it ran, in milliseconds since the epoch.
         - `logs_path` (the attempt's directory), `stdout_path` and `stderr_path`.
 
