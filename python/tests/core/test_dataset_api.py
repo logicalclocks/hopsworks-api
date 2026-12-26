@@ -65,6 +65,25 @@ class TestDatasetApiUploadChunk:
 
         assert mock_upload.call_count == 1
 
+    # FILE_QUOTA_EXCEEDED, DIRECTORY_ITEM_LIMIT_EXCEEDED, STORAGE_QUOTA_EXCEEDED
+    @pytest.mark.parametrize("error_code", [110059, 110060, 110061])
+    def test_limit_error_raises_dataset_exception_without_retry(
+        self, mocker, error_code
+    ):
+        # A quota or HopsFS limit refuses every retry too, so the first refusal is final and keeps the server's reason.
+        api = DatasetApi()
+        error = _make_rest_api_error(error_code, status_code=400)
+        mock_upload = mocker.patch.object(api, "_upload_request", side_effect=error)
+        chunk = Chunk(b"data", 1, "pending")
+
+        with pytest.raises(DatasetException) as exc_info:
+            api._upload_chunk({}, "/test/path", "file.txt", chunk, None, 2, 0)
+
+        assert str(exc_info.value) == "Upload failed: some user message"
+        assert exc_info.value.__cause__ is error
+        assert mock_upload.call_count == 1
+        assert chunk.status == "failed"
+
     def test_other_500_error_raises_rest_api_error(self, mocker):
         # A different 500 error (e.g. generic UPLOAD_ERROR = 110043) must still
         # propagate as RestAPIError so callers can inspect it.
