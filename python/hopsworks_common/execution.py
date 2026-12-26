@@ -72,6 +72,7 @@ class Execution:
         self._app_id = app_id
         self._hdfs_user = hdfs_user
         self._job = job
+        self._reason = kwargs.get("reason")
 
         self._execution_engine = execution_engine.ExecutionEngine()
         self._execution_api = execution_api.ExecutionApi()
@@ -229,12 +230,13 @@ class Execution:
 
         - `attempt`: the attempt's number, counted from 1.
         - `state` and `final_status`: how the attempt ended, with the same values as [`state`][hopsworks_common.execution.Execution.state] and [`final_status`][hopsworks_common.execution.Execution.final_status].
+        - `reason`: why the attempt failed or was killed.
         - `start_time` and `stop_time`: when it ran, in milliseconds since the epoch.
         - `logs_path` (the attempt's directory), `stdout_path` and `stderr_path`.
 
         Only `attempt` is always there.
         A path is missing when the attempt did not leave the file, and a time when it did not get that far.
-        An attempt that was set aside by a Hopsworks version that did not record outcomes has no `state`, `final_status` or `start_time`.
+        An attempt that was set aside by a Hopsworks version that did not record outcomes has no `state`, `final_status` or `start_time`, and one that did not record reasons has no `reason`.
         The current attempt is not in the list: its outcome is the execution's own `state` and `final_status`.
 
         The list is as of when this object was fetched.
@@ -338,7 +340,7 @@ class Execution:
             stderr: Path to downloaded log for stderr.
 
         Raises:
-            hopsworks.client.exceptions.JobExecutionException: If `path` does not exist, the execution has no such attempt, or an earlier attempt left no log files.
+            hopsworks.client.exceptions.JobExecutionException: If `path` does not exist, the execution has no such attempt, an earlier attempt left no log files, or Hopsworks could not save the logs, for example because the project is out of storage quota.
         """
         return self._execution_engine._download_logs(self, path, attempt)
 
