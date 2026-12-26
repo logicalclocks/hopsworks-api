@@ -18,8 +18,9 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
-from hopsworks_common.core.dataset_api import Chunk, DatasetApi
+from hopsworks_common.core.dataset_api import Chunk, DatasetApi, _UploadAnswer
 from hopsworks_common.user import User
 
 
@@ -487,3 +488,231 @@ class TestDatasetApiList:
         DatasetApi().list("Resources/ontology/sales/graph")
 
         assert listed.call_args.args[0] == "Resources/ontology/sales/graph"
+
+
+def _response(status_code: int, message: str = "") -> MagicMock:
+    response = MagicMock()
+    response.status_code = status_code
+    response.json.return_value = {"successMessage": message}
+    return response
+
+
+class TestDatasetApiUploadCompletion:
+    def test_a_refused_chunk_is_not_sent_again(self, mocker):
+        api = DatasetApi()
+        refused = _make_rest_api_error(110042, 400)
+        upload = mocker.patch.object(api, "_upload_request", side_effect=refused)
+
+        with pytest.raises(RestAPIError):
+            api._upload_chunk(
+                {}, "Resources", "f.bin", Chunk(b"data", 1, "pending"), None, 3, 0
+            )
+
+        assert upload.call_count == 1
+
+    def test_each_upload_has_its_own_flow_identifier(self):
+        api = DatasetApi()
+
+        first = api._get_flow_base_params("f.bin", 1, 10, 10)
+        second = api._get_flow_base_params("f.bin", 1, 10, 10)
+
+        assert first["flowIdentifier"] != second["flowIdentifier"]
+        assert first["flowIdentifier"].startswith("10_f.bin_")
+
+    def test_an_empty_file_is_sent_as_one_chunk(self):
+        params = DatasetApi()._get_flow_base_params("empty", 0, 0, 10)
+
+        assert params["flowTotalChunks"] == 1
+
+    @pytest.mark.parametrize(
+        "status,message,answer",
+        [
+            (200, "Uploading...", _UploadAnswer.STORED),
+            (
+                201,
+                "Successfuly uploaded file to /Projects/p/Resources",
+                _UploadAnswer.COMPLETE,
+            ),
+            (202, "Assembling the uploaded file.", _UploadAnswer.ASSEMBLING),
+            # A server from before 201 said so only in its message.
+            (
+                200,
+                "Successfuly uploaded file to /Projects/p/Resources",
+                _UploadAnswer.COMPLETE,
+            ),
+        ],
+    )
+    def test_upload_request_tells_whether_the_chunk_completed_the_file(
+        self, mocker, status, message, answer
+    ):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        client._send_request.return_value = _response(status, message)
+
+        assert DatasetApi()._upload_request({}, "Resources", "f.bin", b"data") == answer
+
+    @pytest.mark.parametrize(
+        "answers,waits",
+        [
+            (
+                [_UploadAnswer.STORED, _UploadAnswer.STORED, _UploadAnswer.ASSEMBLING],
+                True,
+            ),
+            (
+                [_UploadAnswer.STORED, _UploadAnswer.STORED, _UploadAnswer.COMPLETE],
+                False,
+            ),
+        ],
+    )
+    def test_upload_waits_for_the_file_only_when_it_is_assembled_after_the_request(
+        self, mocker, tmp_path, answers, waits
+    ):
+        api = DatasetApi()
+        local_file = tmp_path / "f.bin"
+        local_file.write_bytes(b"0123456789")
+        mocker.patch.object(api, "_upload_request", side_effect=answers)
+        wait = mocker.patch.object(api, "_wait_for_assembly")
+
+        api._upload_file("f.bin", str(local_file), "Resources", 4, 3, 0, 0)
+
+        assert wait.called == waits
+
+    def test_an_upload_whose_chunks_never_completed_the_file_fails(
+        self, mocker, tmp_path
+    ):
+        api = DatasetApi()
+        local_file = tmp_path / "f.bin"
+        local_file.write_bytes(b"0123456789")
+        mocker.patch.object(api, "_upload_request", return_value=_UploadAnswer.STORED)
+
+        with pytest.raises(DatasetException, match="did not complete on the server"):
+            api._upload_file("f.bin", str(local_file), "Resources", 4, 3, 0, 0)
+
+    def test_wait_for_assembly_polls_until_the_file_is_in_place(self, mocker):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        client._send_request.side_effect = [
+            _response(202),
+            _response(202),
+            _response(201),
+        ]
+        # The name in the module, so sleeps of other tests' threads are not counted.
+        time = mocker.patch("hopsworks_common.core.dataset_api.time")
+
+        assert DatasetApi()._wait_for_assembly(
+            {"flowIdentifier": "id"}, "Resources", "f.bin"
+        )
+        assert client._send_request.call_count == 3
+        assert time.sleep.call_count == 2
+        method, path_params = client._send_request.call_args.args[:2]
+        assert method == "GET"
+        assert path_params[-2:] == ["upload", "Resources"]
+        assert (
+            client._send_request.call_args.kwargs["query_params"]["flowIdentifier"]
+            == "id"
+        )
+
+    # 204: the server no longer knows the upload. 200: it holds the chunk, but not the file.
+    @pytest.mark.parametrize("status_code", [204, 200])
+    def test_wait_for_assembly_says_when_the_server_lost_the_upload(
+        self, mocker, status_code
+    ):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        client._send_request.return_value = _response(status_code)
+
+        assert not DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
+
+    def test_an_upload_lost_while_it_was_assembled_fails(self, mocker, tmp_path):
+        api = DatasetApi()
+        local_file = tmp_path / "f.bin"
+        local_file.write_bytes(b"0123")
+        mocker.patch.object(
+            api, "_upload_request", return_value=_UploadAnswer.ASSEMBLING
+        )
+        mocker.patch.object(api, "_wait_for_assembly", return_value=False)
+
+        with pytest.raises(DatasetException, match="did not complete on the server"):
+            api._upload_file("f.bin", str(local_file), "Resources", 4, 3, 0, 0)
+
+    def test_wait_for_assembly_raises_the_reason_assembling_failed(self, mocker):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        client._send_request.side_effect = _make_rest_api_error(110012, 400)
+
+        with pytest.raises(RestAPIError):
+            DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
+
+        assert client._send_request.call_count == 1
+
+    def test_wait_for_assembly_tolerates_status_requests_that_fail_in_between(
+        self, mocker
+    ):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        mocker.patch.object(DatasetApi, "UPLOAD_ASSEMBLY_POLL_SECONDS", 0)
+        bad_gateway = _make_rest_api_error(None, 502)
+        dropped = requests.exceptions.ConnectionError("Connection aborted.")
+        # Five failures, but never more than three in a row.
+        client._send_request.side_effect = [
+            bad_gateway,
+            dropped,
+            bad_gateway,
+            _response(202),
+            dropped,
+            bad_gateway,
+            _response(201),
+        ]
+
+        assert DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
+
+    @pytest.mark.parametrize(
+        "last_error",
+        [
+            _make_rest_api_error(110043, 500),
+            requests.exceptions.ConnectionError("Connection refused"),
+        ],
+    )
+    def test_wait_for_assembly_raises_the_last_reason_when_the_status_keeps_failing(
+        self, mocker, last_error
+    ):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        mocker.patch.object(DatasetApi, "UPLOAD_ASSEMBLY_POLL_SECONDS", 0)
+        bad_gateway = _make_rest_api_error(None, 502)
+        client._send_request.side_effect = [
+            bad_gateway,
+            bad_gateway,
+            bad_gateway,
+            last_error,
+        ]
+
+        with pytest.raises(type(last_error)) as raised:
+            DatasetApi()._wait_for_assembly({}, "Resources", "f.bin")
+
+        assert raised.value is last_error
+
+    def test_upload_feature_group_waits_for_the_file_like_upload(self, mocker):
+        api = DatasetApi()
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.util._feature_group_name",
+            return_value="fg_1",
+        )
+        mocker.patch.object(
+            api, "_upload_request", return_value=_UploadAnswer.ASSEMBLING
+        )
+        wait = mocker.patch.object(api, "_wait_for_assembly")
+        dataframe = MagicMock()
+        dataframe.to_parquet.return_value = b"parquet"
+
+        api.upload_feature_group(MagicMock(), "Resources", dataframe)
+
+        params = wait.call_args.args[0]
+        assert (params["flowFilename"], params["flowRelativePath"]) == ("fg_1", "fg_1")
+        assert wait.call_args.args[1:] == ("Resources", "fg_1")

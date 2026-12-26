@@ -2348,9 +2348,10 @@ class Engine:
         dataframe: pd.DataFrame | pl.DataFrame,
     ) -> Iterator[dict[str, Any]]:
         if isinstance(dataframe, pd.DataFrame):
-            # itertuples returns Python NamedTuple; convert to dict to serialize via Avro
-            for row in dataframe.itertuples(index=False):
-                yield row._asdict()
+            # Plain tuples, since a namedtuple renames a field named "class" or any other Python keyword.
+            columns = list(dataframe.columns)
+            for values in dataframe.itertuples(index=False, name=None):
+                yield dict(zip(columns, values, strict=True))
         else:
             yield from dataframe.iter_rows(named=True)
 

@@ -28,7 +28,7 @@ import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from .evaluators import SKIPPED, Trace, _ungradable
+from .evaluators import ONE_CONVERSATION, SKIPPED, Trace, _ungradable
 from .judge_config import (
     FAILURE_CATEGORIES,
     JudgeConfig,
@@ -287,6 +287,17 @@ def _judge_unusable(name: str, kind: str, reason: str) -> EvaluatorResult:
     return result
 
 
+def _reply_unusable(name: str, kind: str, reason: str) -> EvaluatorResult:
+    """The judge answered but could not grade this conversation.
+
+    The trial is the harness's failure, as with `_judge_unusable`.
+    The judge may grade the next conversation, so a sample run does not fail for this one.
+    """
+    result = _judge_unusable(name, kind, reason)
+    result.assertions[ONE_CONVERSATION] = True
+    return result
+
+
 def _as_bool(value: Any) -> bool | None:
     """A judge's verdict, or None when it is not one.
 
@@ -308,7 +319,7 @@ def _judged(name: str, kind: str, model: str, raw: str) -> EvaluatorResult:
     """A judge reply turned into a result, or ungradable if it is not usable."""
     parsed = _json_from(raw)
     if parsed is None or "passed" not in parsed:
-        return _judge_unusable(
+        return _reply_unusable(
             name,
             kind,
             "judge did not return usable JSON; scoring zero here would blame the "
@@ -316,7 +327,7 @@ def _judged(name: str, kind: str, model: str, raw: str) -> EvaluatorResult:
         )
     passed = _as_bool(parsed["passed"])
     if passed is None:
-        return _judge_unusable(
+        return _reply_unusable(
             name,
             kind,
             f"judge answered {parsed['passed']!r} for passed, which is not a "
@@ -617,7 +628,7 @@ class LlmJudgeEvaluator:
             # them (an SVG, a type no provider reads). A score from a judge
             # that never saw the answer is not a grade of it, so this is the
             # harness unable to judge, not a verdict either way.
-            return _judge_unusable(
+            return _reply_unusable(
                 self.name,
                 self.type,
                 "the reply is only pictures and none is of a type a judge can be "
@@ -698,7 +709,7 @@ class LlmJudgeEvaluator:
                 if not graded
                 else f"judge did not score {', '.join(missing)}"
             )
-            return _judge_unusable(
+            return _reply_unusable(
                 self.name,
                 self.type,
                 f"{what} in {JUDGE_ATTEMPTS} attempts; scoring zero here would "

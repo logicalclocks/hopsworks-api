@@ -298,6 +298,13 @@ def _pandas_arrow_dtypes():
     return df, _feature_group(fields, ["id"], complex_types)
 
 
+def _pandas_python_keywords():
+    df = pd.DataFrame({"class": [1, 2], "from": [0.5, None], "_id": ["a", "b"]})
+    return df, _feature_group(
+        {"class": "long", "from": "double", "_id": "string"}, ["class"]
+    )
+
+
 def _pandas_empty():
     df = pd.DataFrame({"id": pd.Series([], dtype="int64")})
     return df, _feature_group({"id": "long", "name": "string"}, ["id"])
@@ -349,6 +356,7 @@ NATIVE_CASES = {
     "pandas_complex": _pandas_complex,
     "pandas_embedding": _pandas_embedding,
     "pandas_arrow_dtypes": _pandas_arrow_dtypes,
+    "pandas_python_keywords": _pandas_python_keywords,
     "pandas_empty": _pandas_empty,
 }
 if HAS_POLARS:
@@ -367,8 +375,6 @@ def test_native_rows_match_fastavro_loop(case):
 @pytest.mark.parametrize(
     ("df", "fields", "primary_key"),
     [
-        # itertuples hands `_id` over as `_0`, so the row loop writes it as null.
-        (pd.DataFrame({"_id": [1], "x": [2]}), {"_id": "long", "x": "long"}, ["x"]),
         # str() of a Decimal is not reproduced.
         (
             pd.DataFrame({"id": [decimal.Decimal("1.5")]}),
