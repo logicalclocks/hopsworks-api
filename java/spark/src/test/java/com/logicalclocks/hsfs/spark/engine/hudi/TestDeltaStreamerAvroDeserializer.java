@@ -23,6 +23,7 @@ import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.BinaryEncoder;
 import org.apache.avro.io.DatumWriter;
+import org.apache.avro.io.Encoder;
 import org.apache.avro.io.EncoderFactory;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
@@ -138,11 +139,132 @@ public class TestDeltaStreamerAvroDeserializer {
   }
 
   @Test
+  void testHeaderWithoutValueReadsAsAbsent() throws IOException {
+    Headers noSubject = headers(SUBJECT, FEATURE_GROUP, null);
+    noSubject.add("subjectId", null);
+
+    Assertions.assertNull(deserializer().deserialize(TOPIC, noSubject, encodedRow(2L)));
+
+    for (String key : new String[] {"storage", "operation"}) {
+      Headers headers = headers(SUBJECT, FEATURE_GROUP, null);
+      headers.add(key, null);
+
+      GenericRecord record = deserializer().deserialize(TOPIC, headers, encodedRow(2L));
+
+      Assertions.assertNotNull(record, key + " header without a value must be materialized");
+      Assertions.assertEquals(2L, record.get("id"));
+    }
+  }
+
+  @Test
   void testOtherFeatureGroupIsDropped() throws IOException {
     Headers otherSubject = headers("8", FEATURE_GROUP, null);
     Headers otherFeatureGroup = headers(SUBJECT, "11", null);
 
     Assertions.assertNull(deserializer().deserialize(TOPIC, otherSubject, encodedRow(2L)));
     Assertions.assertNull(deserializer().deserialize(TOPIC, otherFeatureGroup, encodedRow(2L)));
+  }
+
+  private static final String COMPLEX_SCHEMA_STRING =
+      "{\"type\":\"record\",\"name\":\"test_fg\",\"namespace\":\"test_featurestore.db\",\"fields\":["
+      + "{\"name\":\"id\",\"type\":[\"null\",\"long\"]},"
+      + "{\"name\":\"name\",\"type\":[\"null\",\"string\"]},"
+      + "{\"name\":\"tags\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",\"string\"]}]}]}";
+
+  private static final String COMPLEX_ENCODED_SCHEMA_STRING =
+      "{\"type\":\"record\",\"name\":\"test_fg\",\"namespace\":\"test_featurestore.db\",\"fields\":["
+      + "{\"name\":\"id\",\"type\":[\"null\",\"long\"]},"
+      + "{\"name\":\"name\",\"type\":[\"null\",\"string\"]},"
+      + "{\"name\":\"tags\",\"type\":[\"null\",\"bytes\"]}]}";
+
+  private DeltaStreamerAvroDeserializer complexDeserializer() {
+    Map<String, String> configs = new HashMap<>();
+    configs.put(HudiEngine.SUBJECT_ID, SUBJECT);
+    configs.put(HudiEngine.FEATURE_GROUP_ID, FEATURE_GROUP);
+    configs.put(HudiEngine.FEATURE_GROUP_SCHEMA, COMPLEX_SCHEMA_STRING);
+    configs.put(HudiEngine.FEATURE_GROUP_ENCODED_SCHEMA, COMPLEX_ENCODED_SCHEMA_STRING);
+    configs.put(HudiEngine.FEATURE_GROUP_COMPLEX_FEATURES, "[\"tags\"]");
+
+    DeltaStreamerAvroDeserializer deserializer = new DeltaStreamerAvroDeserializer();
+    deserializer.configure(configs, false);
+    return deserializer;
+  }
+
+  private interface RawValue {
+    void write(Encoder encoder) throws IOException;
+  }
+
+  // A value written field by field, so that it can be cut short or carry bytes no writer produces.
+  private static byte[] raw(RawValue value) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    Encoder encoder = EncoderFactory.get().directBinaryEncoder(out, null);
+    value.write(encoder);
+    encoder.flush();
+    return out.toByteArray();
+  }
+
+  // A value of COMPLEX_ENCODED_SCHEMA_STRING with id 2, name "a" and the given encoded tags.
+  private static byte[] withTags(byte[] tags) throws IOException {
+    return raw(encoder -> {
+      encoder.writeIndex(1);
+      encoder.writeLong(2L);
+      encoder.writeIndex(1);
+      encoder.writeString("a");
+      encoder.writeIndex(1);
+      encoder.writeBytes(tags);
+    });
+  }
+
+  @Test
+  void testComplexFeatureDecodesAndBothNullEncodingsAreNull() throws IOException {
+    // arrange - tags ["x"]; null as the absent bytes of the outer union and as the inner union's null branch
+    byte[] tags = raw(encoder -> {
+      encoder.writeIndex(1);
+      encoder.writeArrayStart();
+      encoder.setItemCount(1);
+      encoder.startItem();
+      encoder.writeIndex(1);
+      encoder.writeString("x");
+      encoder.writeArrayEnd();
+    });
+    byte[] absentTags = raw(encoder -> {
+      encoder.writeIndex(1);
+      encoder.writeLong(2L);
+      encoder.writeIndex(0);
+      encoder.writeIndex(0);
+    });
+
+    // act
+    GenericRecord record = complexDeserializer().deserialize(TOPIC, withTags(tags));
+    GenericRecord withEncodedNull = complexDeserializer().deserialize(TOPIC, withTags(new byte[] {0}));
+    GenericRecord withAbsentTags = complexDeserializer().deserialize(TOPIC, absentTags);
+
+    // assert
+    Assertions.assertEquals(2L, record.get("id"));
+    Assertions.assertEquals("[x]", record.get("tags").toString());
+    Assertions.assertNotNull(withEncodedNull);
+    Assertions.assertNull(withEncodedNull.get("tags"));
+    Assertions.assertNotNull(withAbsentTags);
+    Assertions.assertNull(withAbsentTags.get("tags"));
+  }
+
+  @Test
+  void testRecordThatCannotBeDeserializedIsDropped() throws IOException {
+    // arrange - values the schema cannot decode
+    byte[] badUnionIndex = {10};
+    byte[] cutShort = raw(encoder -> {
+      encoder.writeIndex(1);
+      encoder.writeLong(2L);
+      encoder.writeIndex(1);
+      encoder.writeLong(10L);
+    });
+    byte[] badTags = withTags(new byte[] {10});
+
+    // act + assert
+    Assertions.assertNull(complexDeserializer().deserialize(TOPIC, (byte[]) null));
+    Assertions.assertNull(complexDeserializer().deserialize(TOPIC, badUnionIndex));
+    Assertions.assertNull(complexDeserializer().deserialize(TOPIC, cutShort));
+    Assertions.assertNull(complexDeserializer().deserialize(TOPIC, badTags));
+    Assertions.assertNull(complexDeserializer().deserialize(TOPIC, headers(SUBJECT, FEATURE_GROUP, null), badTags));
   }
 }
