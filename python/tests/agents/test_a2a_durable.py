@@ -1368,6 +1368,13 @@ class TestReviewRoundTwo:
 
         return build(), build()
 
+    async def _cancel_on(self, client, task_id, holder):
+        """Cancel in a task of its own: the SDK can stop the caller before the cancel has answered."""
+        holder["cancel"] = asyncio.create_task(
+            client.cancel_task(CancelTaskRequest(id=task_id))
+        )
+        await asyncio.shield(holder["cancel"])
+
     def test_a_cancel_on_another_replica_does_not_land_on_an_approved_action(
         self, database, tmp_path
     ):
@@ -1423,12 +1430,8 @@ class TestReviewRoundTwo:
 
             async def cancel_first(task_id, fence):
                 # the cancel reaches the other replica between the resume and
-                # the action, in a task of its own: the SDK can stop this
-                # execution before the cancel has answered
-                holder["cancel"] = asyncio.create_task(
-                    b.cancel_task(CancelTaskRequest(id=task_id))
-                )
-                await asyncio.shield(holder["cancel"])
+                # the action
+                await self._cancel_on(b, task_id, holder)
                 return await real_protect(task_id, fence)
 
             store._protect = cancel_first
@@ -1469,10 +1472,7 @@ class TestReviewRoundTwo:
             # under load can land anywhere after the cancel.
             async def cancel_first(task_id, fence):
                 holder["execution"] = asyncio.current_task()
-                holder["cancel"] = asyncio.create_task(
-                    b.cancel_task(CancelTaskRequest(id=task_id))
-                )
-                await asyncio.shield(holder["cancel"])
+                await self._cancel_on(b, task_id, holder)
                 if stopped == "in the check":
                     holder["execution"].cancel()
                     await asyncio.sleep(0)

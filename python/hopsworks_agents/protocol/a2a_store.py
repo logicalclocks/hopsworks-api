@@ -28,6 +28,8 @@ import logging
 import os
 import re
 import socket
+import sqlite3
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -1081,33 +1083,28 @@ def _push_config_store() -> type:
     return _TYPES["push"]
 
 
-def _sqlite_connection() -> type:
+class _SQLiteConnection(sqlite3.Connection):
     """A SQLite connection that lets go of the database when it is closed.
 
-    A query whose task is cancelled leaves its cursor open, and SQLite keeps
-    the locks of a closed connection until its last cursor is closed.
+    A query whose task is cancelled leaves its cursor open, and from Python 3.11
+    a closed connection keeps its locks until its last cursor is closed.
+    SQLAlchemy closes that cursor itself from 2.0.59, a version that
+    ``hopsworks_aiomysql`` does not allow yet.
     """
-    if "sqlite" not in _TYPES:
-        import sqlite3  # noqa: PLC0415
-        import weakref  # noqa: PLC0415
 
-        class _SQLiteConnection(sqlite3.Connection):
-            def __init__(self, *args: Any, **kwargs: Any):
-                super().__init__(*args, **kwargs)
-                self._cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
 
-            def cursor(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
-                cursor = super().cursor(*args, **kwargs)
-                self._cursors.add(cursor)
-                return cursor
+    def cursor(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+        cursor = super().cursor(*args, **kwargs)
+        self._cursors.add(cursor)
+        return cursor
 
-            def close(self) -> None:
-                for cursor in list(self._cursors):
-                    cursor.close()
-                super().close()
-
-        _TYPES["sqlite"] = _SQLiteConnection
-    return _TYPES["sqlite"]
+    def close(self) -> None:
+        for cursor in list(self._cursors):
+            cursor.close()
+        super().close()
 
 
 class _DurableStores:
@@ -1126,7 +1123,7 @@ class _DurableStores:
             from sqlalchemy.pool import NullPool  # noqa: PLC0415
 
             options.update(
-                poolclass=NullPool, connect_args={"factory": _sqlite_connection()}
+                poolclass=NullPool, connect_args={"factory": _SQLiteConnection}
             )
         else:
             # A replica holds few connections; RonDB's MySQL servers are shared.
