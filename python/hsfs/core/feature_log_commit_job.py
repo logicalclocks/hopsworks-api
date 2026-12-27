@@ -251,7 +251,7 @@ class _Staging:
     def _move(self, source: str, destination: str) -> None:
         """Move a chunk, replacing an earlier copy of it.
 
-        The source keeps its name until the move, so an execution that dies in between leaves it where the next one looks.
+        Not `overwrite=True`: that renames the source first, and an execution that dies then leaves the chunk under a name no later one looks for.
         """
         if self._api.exists(destination):
             self._api.remove(destination)

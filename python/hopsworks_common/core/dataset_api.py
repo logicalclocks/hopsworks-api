@@ -767,7 +767,7 @@ class DatasetApi:
             overwrite: Overwrite destination if exists. It is removed only once its replacement is stored beside it, so a refused copy leaves it unchanged.
 
         Raises:
-            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
+            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`, or if overwriting it stopped halfway; the message then names the path of the replacement.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         self._copy_or_move("copy", source_path, destination_path, overwrite)
@@ -793,7 +793,7 @@ class DatasetApi:
             overwrite: Overwrite destination if exists. It is removed only once its replacement is stored beside it, so a refused move leaves it unchanged.
 
         Raises:
-            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
+            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`, or if overwriting it stopped halfway; the message then names the path of the replacement.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         self._copy_or_move("move", source_path, destination_path, overwrite)
@@ -822,25 +822,56 @@ class DatasetApi:
         self, action: Literal["copy", "move"], source_path: str, destination_path: str
     ) -> None:
         """Store the source beside the destination before removing the destination, and undo that on a refusal."""
-        folder, name = posixpath.split(destination_path.rstrip("/"))
-        replacement_path = f"{folder}/{uuid.uuid4().hex[:8]}_{name}"
+        folder = posixpath.dirname(destination_path.rstrip("/"))
+        # Not named after the destination: the feature log job would take it for another chunk.
+        replacement_path = f"{folder}/{uuid.uuid4().hex}"
         try:
             self._transfer(action, source_path, replacement_path)
             self.remove(destination_path)
-        except Exception:
-            if self.exists(replacement_path):
-                if action == "move":
-                    self._transfer("move", replacement_path, source_path)
-                else:
-                    self.remove(replacement_path)
-            raise
+        except Exception as e:
+            if self._was_refused(e) and self._undo_transfer(
+                action, source_path, replacement_path
+            ):
+                raise
+            raise DatasetException(
+                f"Overwriting {destination_path} stopped halfway, and its replacement may still be at {replacement_path}"
+            ) from e
 
         try:
             self._transfer("move", replacement_path, destination_path)
         except Exception as e:
             raise DatasetException(
-                f"{destination_path} was removed, but its replacement could not be renamed and is still at {replacement_path}"
+                f"{destination_path} was removed, but renaming its replacement failed, and it may still be at {replacement_path}"
             ) from e
+
+    @staticmethod
+    def _was_refused(error: Exception) -> bool:
+        """Whether the server itself answered with the error.
+
+        After a gateway error or no answer at all, the server may still carry out the request.
+        """
+        return (
+            isinstance(error, RestAPIError)
+            and error.response.status_code
+            <= RestAPIError.STATUS_CODE_INTERNAL_SERVER_ERROR
+        )
+
+    def _undo_transfer(
+        self,
+        action: Literal["copy", "move"],
+        source_path: str,
+        replacement_path: str,
+    ) -> bool:
+        """Take the replacement away again, and return whether that succeeded."""
+        try:
+            if self.exists(replacement_path):
+                if action == "move":
+                    self._transfer("move", replacement_path, source_path)
+                else:
+                    self.remove(replacement_path)
+            return True
+        except Exception:
+            return False
 
     def _transfer(
         self, action: Literal["copy", "move"], source_path: str, destination_path: str
