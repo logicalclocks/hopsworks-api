@@ -313,8 +313,6 @@ class ArrowFlightClient:
             self._reads_snapshots = "read-snapshots" in actions
             if "get-version" in actions:
                 self._server_version = self._get_server_version()
-            else:
-                self._server_version = None
             if self._server_version is None:
                 self._register_certificates()
         except Exception as e:

@@ -1047,11 +1047,11 @@ class DatasetApi:
             ValueError: If `permissions` is not one of the allowed values.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
+        allowed = ("EDITABLE", "READ_ONLY", "EDITABLE_BY_OWNERS")
         # The backend reads the value case-insensitively.
-        if permissions.upper() not in ("EDITABLE", "READ_ONLY", "EDITABLE_BY_OWNERS"):
+        if permissions.upper() not in allowed:
             raise ValueError(
-                f"permissions must be one of EDITABLE, READ_ONLY, "
-                f"EDITABLE_BY_OWNERS; got {permissions!r}"
+                f"permissions must be one of {', '.join(allowed)}; got {permissions!r}"
             )
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "dataset", remote_path]

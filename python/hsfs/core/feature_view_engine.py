@@ -2645,15 +2645,15 @@ class FeatureViewEngine:
         )
         recreated = self._get_feature_logging(fv)
         feature_logging._update(recreated)
+        if recreated is not None and recreated.transport == "job":
+            self._commit_job(fv, recreated)
+        elif was_job:
+            self._unschedule_commit_job(fv)
         if was_job:
             # The backend drops the logging feature group, not the chunks
             # deployments staged in HopsFS. Left there, the next commit job run
             # appends pre-delete rows to the group that replaced it.
             self._discard_staged_chunks(fv)
-        if recreated is not None and recreated.transport == "job":
-            self._commit_job(fv, recreated)
-        elif was_job:
-            self._unschedule_commit_job(fv)
 
     def _discard_staged_chunks(self, fv) -> None:
         """Drop the job transport's staged chunks for the view, claimed or not.

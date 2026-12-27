@@ -1479,8 +1479,11 @@ class Engine:
             return [True] * len(dataframe)
         df = dataframe.reset_index(drop=True)
         if event_time:
-            # The newest row of each key, the first one among equal times; a key whose rows all lack an event time keeps its first row.
-            newest_first = df.sort_values(
+            # Of the rows without an event time, only the last one of a key can be kept.
+            is_last = ~df.duplicated(pk_cols, keep="last")
+            is_candidate = df[event_time].notna() | is_last
+            columns = list({*pk_cols, event_time})
+            newest_first = df.loc[is_candidate, columns].sort_values(
                 event_time, ascending=False, kind="stable", na_position="last"
             )
             max_idx = newest_first.groupby(pk_cols, sort=False).head(1).index

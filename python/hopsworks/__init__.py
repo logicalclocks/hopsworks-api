@@ -372,14 +372,21 @@ def login(
             _initialize_module_apis()
             return _connected_project
         except RestAPIError as e:
-            if e.response.status_code != RestAPIError.STATUS_CODE_UNAUTHORIZED:
-                # As below, a failed project lookup keeps the connection.
-                if not isinstance(e, ProjectException):
-                    logout()
+            if (
+                e.response.status_code == RestAPIError.STATUS_CODE_UNAUTHORIZED
+                or e.error_code == 320004
+            ):
+                print(
+                    'The saved API key is invalid or lacks the "PROJECT" scope, enter a new one.'
+                )
+                logout()
+                os.remove(api_key_path)
+            elif isinstance(e, ProjectException):
+                # Only the project lookup failed: keep the connection, so the caller can create or list projects.
                 raise
-            # The API key is invalid, have the user supply it again
-            logout()
-            os.remove(api_key_path)
+            else:
+                logout()
+                raise
         except SSLError as ssl_e:
             logout()
             _handle_ssl_errors(ssl_e)

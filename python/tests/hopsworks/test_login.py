@@ -620,16 +620,16 @@ class TestLoginAgainstAServer:
             ]
         name = path_params[-1]
         if name in self.refusals:
-            raise self._error(self.refusals[name])
+            raise self.refusals[name]
         if name not in self.projects:
             raise self._error(404)
         return {"projectId": 119, "projectName": name}
 
-    def _error(self, status_code):
+    def _error(self, status_code, error_code=150068):
         response = requests.Response()
         response.status_code = status_code
         response._content = json.dumps(
-            {"errorCode": 150068, "usrMsg": "server reason"}
+            {"errorCode": error_code, "usrMsg": "server reason"}
         ).encode()
         return RestAPIError("https://my.hopsworks.server", response)
 
@@ -664,7 +664,7 @@ class TestLoginAgainstAServer:
     def test_a_refused_project_keeps_the_server_reason_and_the_connection(
         self, status_code, handled
     ):
-        self.refusals["refused"] = status_code
+        self.refusals["refused"] = self._error(status_code)
 
         with pytest.raises(handled, match="server reason") as error:
             self._login("refused")
@@ -675,11 +675,12 @@ class TestLoginAgainstAServer:
             "existing"
         ]
 
-    @pytest.mark.parametrize("project", ["typo", "refused"])
+    @pytest.mark.parametrize("project", ["typo", "refused", "unavailable"])
     def test_a_cached_key_the_server_accepted_keeps_the_connection(
         self, mocker, tmp_path, project
     ):
-        self.refusals["refused"] = 403
+        self.refusals["refused"] = self._error(403)
+        self.refusals["unavailable"] = self._error(503)
         api_key_path = tmp_path / ".hw_api_key"
         api_key_path.write_text("valid-key")
         mocker.patch(
@@ -692,10 +693,15 @@ class TestLoginAgainstAServer:
         assert api_key_path.read_text() == "valid-key"
         assert hopsworks.create_project("new").name == "new"
 
-    def test_a_cached_key_the_server_refused_is_asked_for_again(self, mocker, tmp_path):
-        self.refusals["existing"] = 401
+    @pytest.mark.parametrize(
+        ("status_code", "error_code"), [(401, 320012), (403, 320004)]
+    )
+    def test_a_cached_key_the_server_refused_is_asked_for_again(
+        self, mocker, tmp_path, capsys, status_code, error_code
+    ):
+        self.refusals["existing"] = self._error(status_code, error_code)
         api_key_path = tmp_path / ".hw_api_key"
-        api_key_path.write_text("revoked-key")
+        api_key_path.write_text("refused-key")
         mocker.patch(
             "hopsworks._get_cached_api_key_path", return_value=str(api_key_path)
         )
@@ -712,6 +718,7 @@ class TestLoginAgainstAServer:
 
         assert project.name == "existing"
         assert api_key_path.read_text() == "new-key"
+        assert 'invalid or lacks the "PROJECT" scope' in capsys.readouterr().out
 
     def test_a_refused_project_list_logs_out(self, mocker):
         mocker.patch(

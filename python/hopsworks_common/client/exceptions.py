@@ -411,7 +411,7 @@ class SemanticBuildException(SemanticLayerException):
         self.issues = issues
 
 
-# The errors below are also of the type the SDK raised before it had a better one, so that handlers written for that type still catch them.
+# Each error below is also of an older type that callers may already catch.
 
 
 class _ProjectLookupError(RestAPIError, ProjectException):
