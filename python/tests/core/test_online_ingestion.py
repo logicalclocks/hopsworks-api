@@ -876,10 +876,10 @@ class TestOnlineIngestion:
         assert "may be down" not in messages[0]
         assert ended
 
-    def test_wait_for_completion_timeout_without_processed_rows_says_the_service_may_be_down(
+    def test_wait_for_completion_timeout_without_counted_rows_says_what_may_be_wrong(
         self, mocker
     ):
-        # Arrange - nothing consumes the rows, so nothing is counted
+        # Arrange - the rows were not consumed, or refused together with their counts over the quota
         self._patch_wait(mocker)
         ingestion = online_ingestion.OnlineIngestion(id=5, num_entries=1, results=[])
 
@@ -889,6 +889,8 @@ class TestOnlineIngestion:
         # Assert
         assert len(messages) == 1
         assert messages[0].startswith("Timeout of 0:00:30 was exceeded")
+        assert "No row has been counted yet" in messages[0]
         assert "the online ingestion service may be down or behind" in messages[0]
+        assert messages[0].count("storage quota") == 1
         assert "get_failures()" in messages[0]
         assert ended

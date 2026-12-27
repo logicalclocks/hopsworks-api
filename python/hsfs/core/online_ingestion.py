@@ -297,13 +297,16 @@ class OnlineIngestion:
                     message = f"Timeout of {timeout_delta} was exceeded while waiting for online ingestion completion. "
                     if rows_processed == 0:
                         message += (
-                            "No row was processed yet: the online ingestion service may be down or behind. "
-                            "Contact your administrator if this persists. "
+                            "No row has been counted yet: the project's online storage quota may be used up, "
+                            "or the online ingestion service may be down or behind. "
+                            "get_failures() lists the records the online feature store refused; "
+                            "if it stays empty, contact your administrator."
                         )
-                    message += (
-                        "Records the online feature store refused, for example over the project's storage quota, "
-                        "are listed by get_failures()."
-                    )
+                    else:
+                        message += (
+                            "Records the online feature store refused, for example over the project's storage quota, "
+                            "are listed by get_failures()."
+                        )
                     warnings.warn(message, stacklevel=1)
                     break
 

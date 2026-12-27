@@ -26,7 +26,7 @@ import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import requests
 from hopsworks_apigen import also_available_as, public
@@ -418,20 +418,7 @@ class DatasetApi:
                     or chunk.retries > max_chunk_retries
                 ):
                     chunk.status = "failed"
-                    if re.error_code == DatasetApi.DATASET_ERROR_CODE_UPLOAD_DISK_SPACE:
-                        raise DatasetException(
-                            "Upload failed: HopsFS storage is full. "
-                            "Please contact your administrator to free up disk space."
-                        ) from re
-                    if (
-                        re.error_code
-                        == DatasetApi.DATASET_ERROR_CODE_UPLOAD_NOT_ALLOWED
-                    ):
-                        raise DatasetException(
-                            "Upload failed: uploading files is not allowed on this cluster. "
-                            "Please contact your administrator."
-                        ) from re
-                    raise re
+                    self._raise_upload_error(re)
                 time.sleep(chunk_retry_interval)
                 continue
 
@@ -440,6 +427,21 @@ class DatasetApi:
         if pbar is not None:
             pbar.update(query_params["flowCurrentChunkSize"])
         return answer
+
+    @staticmethod
+    def _raise_upload_error(error: RestAPIError) -> NoReturn:
+        """Raise a DatasetException when the storage is full or uploads are not allowed, else the error itself."""
+        if error.error_code == DatasetApi.DATASET_ERROR_CODE_UPLOAD_DISK_SPACE:
+            raise DatasetException(
+                "Upload failed: HopsFS storage is full. "
+                "Please contact your administrator to free up disk space."
+            ) from error
+        if error.error_code == DatasetApi.DATASET_ERROR_CODE_UPLOAD_NOT_ALLOWED:
+            raise DatasetException(
+                "Upload failed: uploading files is not allowed on this cluster. "
+                "Please contact your administrator."
+            ) from error
+        raise error
 
     def _get_flow_base_params(self, file_name, num_chunks, size, chunk_size):
         return {
@@ -458,11 +460,14 @@ class DatasetApi:
         """Return once the file is complete on the server, from how the server answered its chunks.
 
         Raises:
-            hopsworks.client.exceptions.DatasetException: If the server lost the upload before the file was complete.
-            hopsworks.client.exceptions.RestAPIError: If assembling the file failed.
+            hopsworks.client.exceptions.DatasetException: If the server lost the upload before the file was complete, or HopsFS ran out of space while assembling it.
+            hopsworks.client.exceptions.RestAPIError: If assembling the file failed for another reason.
         """
         if _UploadAnswer.ASSEMBLING in answers:
-            complete = self._wait_for_assembly(params, upload_path, file_name)
+            try:
+                complete = self._wait_for_assembly(params, upload_path, file_name)
+            except RestAPIError as error:
+                self._raise_upload_error(error)
         else:
             complete = _UploadAnswer.COMPLETE in answers
         if not complete:

@@ -649,6 +649,32 @@ class TestDatasetApiUploadCompletion:
 
         assert client._send_request.call_count == 1
 
+    @pytest.mark.parametrize(
+        "error_code, raised",
+        [
+            (DatasetApi.DATASET_ERROR_CODE_UPLOAD_DISK_SPACE, DatasetException),
+            (110043, RestAPIError),
+        ],
+        ids=["storage_full", "other_error"],
+    )
+    def test_an_upload_whose_assembly_failed_raises_like_a_failed_chunk(
+        self, mocker, tmp_path, error_code, raised
+    ):
+        api = DatasetApi()
+        local_file = tmp_path / "f.bin"
+        local_file.write_bytes(b"0123")
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        client._send_request.side_effect = _make_rest_api_error(error_code)
+        mocker.patch.object(DatasetApi, "UPLOAD_ASSEMBLY_POLL_SECONDS", 0)
+        mocker.patch.object(
+            api, "_upload_request", return_value=_UploadAnswer.ASSEMBLING
+        )
+
+        with pytest.raises(raised):
+            api._upload_file("f.bin", str(local_file), "Resources", 4, 3, 0, 0)
+
     def test_wait_for_assembly_tolerates_status_requests_that_fail_in_between(
         self, mocker
     ):

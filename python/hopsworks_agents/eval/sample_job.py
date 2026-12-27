@@ -676,9 +676,7 @@ def _run_sample(
         error_message = (
             f"none of the {len(sampled)} conversations in the window could be read"
         )
-    # Every conversation read and none graded because a check could not run, such as a judge without a key, is the harness failing too.
-    # Reported SUCCEEDED, the watermark moved over traffic that is to be graded once the judge works.
-    # A check that had nothing to judge, or could not grade one conversation, is no such failure: failing for it would offer the same conversations again on every run.
+    # Every conversation was read and none graded because a check could not run (a judge without a key): failed, so the watermark stays.
     elif trials and all(_check_failure(t) for t in trials):
         error_message = (
             f"none of the {len(trials)} conversations could be graded: "
