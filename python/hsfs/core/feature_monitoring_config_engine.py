@@ -1016,6 +1016,24 @@ class FeatureMonitoringConfigEngine:
 
     # builders
 
+    @staticmethod
+    def _schedule_time(
+        value: str | int | date | datetime | pd.Timestamp | None,
+    ) -> int | datetime | None:
+        """Convert what `JobSchedule` does not take, a string or a plain date.
+
+        An integer stays as it is: `JobSchedule` reads it as epoch milliseconds.
+        """
+        if isinstance(value, (str, date)) and not isinstance(value, datetime):
+            return util._convert_event_time_to_timestamp(value)
+        return value
+
+    def _schedule_start(
+        self, value: str | int | date | datetime | pd.Timestamp | None
+    ) -> int | datetime:
+        start = self._schedule_time(value)
+        return datetime.now() if start is None else start
+
     def _build_default_scheduled_statistics_config(
         self,
         name: str,
@@ -1078,11 +1096,8 @@ class FeatureMonitoringConfigEngine:
             description=description,
             feature_statistics_configs=feature_statistics_configs,
             job_schedule={
-                "start_date_time": util._convert_event_time_to_timestamp(
-                    start_date_time
-                )
-                or datetime.now(),
-                "end_date_time": util._convert_event_time_to_timestamp(end_date_time),
+                "start_date_time": self._schedule_start(start_date_time),
+                "end_date_time": self._schedule_time(end_date_time),
                 "cron_expression": cron_expression,
                 "enabled": True,
             },
@@ -1143,11 +1158,8 @@ class FeatureMonitoringConfigEngine:
             feature_monitoring_type=fmc.FeatureMonitoringType.STATISTICS_COMPARISON,
             feature_statistics_configs=[],  # to be appended via the compare_on() method
             job_schedule={
-                "start_date_time": util._convert_event_time_to_timestamp(
-                    start_date_time
-                )
-                or datetime.now(),
-                "end_date_time": util._convert_event_time_to_timestamp(end_date_time),
+                "start_date_time": self._schedule_start(start_date_time),
+                "end_date_time": self._schedule_time(end_date_time),
                 "cron_expression": cron_expression,
                 "enabled": True,
             },

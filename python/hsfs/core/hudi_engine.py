@@ -19,7 +19,7 @@ import copy
 import os
 from urllib.parse import unquote, urlsplit
 
-from hopsworks_common.client.exceptions import FeatureStoreException
+from hopsworks_common.client.exceptions import FeatureStoreException, RestAPIError
 from hsfs import feature_group_commit, util
 from hsfs.core import (
     dataset_api,
@@ -28,6 +28,13 @@ from hsfs.core import (
     partition_transforms,
     training_snapshot,
 )
+from retrying import retry
+
+
+def _is_temporarily_unavailable(exception):
+    return isinstance(exception, RestAPIError) and (
+        exception.response.status_code in (502, 503, 504)
+    )
 
 
 class HudiEngine:
@@ -333,12 +340,20 @@ class HudiEngine:
 
         return hudi_options
 
+    @retry(
+        wait_exponential_multiplier=1000,
+        stop_max_attempt_number=5,
+        retry_on_exception=_is_temporarily_unavailable,
+    )
+    def _is_hudi_table(self, base_path):
+        metadata_path = os.path.join(unquote(urlsplit(base_path).path), ".hoodie")
+        return self._dataset_api._exists_if_readable(metadata_path)
+
     def _migrate_table(self, spark_context, write_options, base_path):
         if spark_context is None:
             return
         # check if the table is already a hudi table. If not, skip migration
-        metadata_path = os.path.join(unquote(urlsplit(base_path).path), ".hoodie")
-        if not self._dataset_api._exists_if_readable(metadata_path):
+        if not self._is_hudi_table(base_path):
             return
         write_options = copy.deepcopy(write_options)
         write_options[self.HUDI_BASE_PATH] = base_path

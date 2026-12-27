@@ -14,9 +14,10 @@
 #   limitations under the License.
 #
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from unittest.mock import MagicMock
 
+import pandas as pd
 import pytest
 from hopsworks_common.client.exceptions import RestAPIError
 from hsfs import util
@@ -216,15 +217,24 @@ class TestFeatureMonitoringConfigEngine:
         ],
     )
     @pytest.mark.parametrize(
-        "start_date_time,end_date_time",
+        "value,expected",
         [
-            ("2026-01-01", "2026-12-31 23:00"),
-            (date(2026, 1, 1), date(2026, 12, 31)),
-            (datetime(2026, 1, 1), 1798671600000),
+            ("2026-12-31 23:00", 1798758000000),
+            (date(2026, 1, 1), 1767225600000),
+            (datetime(2026, 1, 1), 1767225600000),
+            (pd.Timestamp("2026-01-01"), 1767225600000),
+            (1798671600000, 1798671600000),
+            # Integers are milliseconds, however few digits they have.
+            (2_000_000_000, 2_000_000_000),
+            # The Unix epoch is a time like any other, not a missing one.
+            (0, 0),
+            ("1970-01-01", 0),
+            (date(1970, 1, 1), 0),
+            (datetime(1970, 1, 1, tzinfo=timezone.utc), 0),
         ],
     )
     def test_the_schedule_accepts_the_documented_date_types(
-        self, build, start_date_time, end_date_time
+        self, build, value, expected
     ):
         # Arrange
         config_engine = feature_monitoring_config_engine.FeatureMonitoringConfigEngine(
@@ -238,19 +248,15 @@ class TestFeatureMonitoringConfigEngine:
         # Act
         config = getattr(config_engine, build)(
             name=DEFAULT_NAME,
-            start_date_time=start_date_time,
-            end_date_time=end_date_time,
+            start_date_time=value,
+            end_date_time=value,
             **kwargs,
         )
 
         # Assert
         schedule = config.job_schedule.to_dict()
-        assert schedule["startDateTime"] == util._convert_event_time_to_timestamp(
-            start_date_time
-        )
-        assert schedule["endDateTime"] == util._convert_event_time_to_timestamp(
-            end_date_time
-        )
+        assert schedule["startDateTime"] == expected
+        assert schedule["endDateTime"] == expected
         config.json()
 
     def test_valid_categorical_metrics(self):
