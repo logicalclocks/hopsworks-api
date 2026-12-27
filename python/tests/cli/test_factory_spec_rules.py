@@ -105,6 +105,29 @@ def test_an_empty_definition_is_refused(text):
         (_drop("title"), "title must be text"),
         (_set("title", "x" * 256), "title must be text"),
         (_set("description", 3), "description must be text"),
+        (_set("tags", "Spark"), "tags must be a list of at most 8 labels"),
+        (_set("tags", ["Spark", 3]), "tags must be a list"),
+        (_set("tags", [" "]), "tags must be a list"),
+        (_set("tags", ["x" * 33]), "of at most 32 characters each"),
+        (_set("tags", list("abcdefghi")), "tags must be a list of at most 8 labels"),
+        # Counted as the cluster counts: two units for a character outside the basic plane.
+        (_set("tags", ["\U0001f680" * 17]), "tags must be a list"),
+        (_set("languages", "Python"), "languages must be a list of at most 8 labels"),
+        (_set("languages", ["x" * 33]), "languages must be a list"),
+        (
+            _set(
+                "presets",
+                [{"id": "quick", "label": "Quick", "tags": "Spark", "answers": {}}],
+            ),
+            "presets[0].tags must be a list",
+        ),
+        (
+            _set(
+                "presets",
+                [{"id": "quick", "label": "Quick", "languages": [""], "answers": {}}],
+            ),
+            "presets[0].languages must be a list",
+        ),
         (_drop("form"), "form.sections must be a non-empty list"),
         (_set("form", {"sections": []}), "form.sections must be a non-empty list"),
         (_set("form.sections.0", "basics"), "sections[0] must be a mapping"),
@@ -176,6 +199,26 @@ def test_each_definition_rule_names_what_is_wrong(change, problem):
     change(doc)
     found = factory_spec.problems(doc)
     assert any(problem in p for p in found), found
+
+
+def test_tags_and_languages_are_a_few_short_labels():
+    doc = _definition()
+    doc["tags"] = ["Spark", "x" * 32, "\U0001f680" * 16]
+    doc["languages"] = ["Python", "SQL"]
+    doc["presets"] = [
+        {
+            "id": "quick",
+            "label": "Quick",
+            "tags": ["DuckDB"],
+            "languages": ["SQL"],
+            "answers": {},
+        }
+    ]
+    assert factory_spec.problems(doc) == []
+    # Absent or empty is no label at all.
+    doc["tags"] = None
+    doc["languages"] = []
+    assert factory_spec.problems(doc) == []
 
 
 def test_a_duplicate_phase_key_is_refused():
