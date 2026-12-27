@@ -148,8 +148,9 @@ class App:
         self._agent_chat_app = bool(agent_chat_app)
         self._llm = llm
         # Envoy traffic monitoring, {"enabled": ..., "routes": [{"path": ..., "match_type": ...}]}; None from older servers.
-        # The backend's field arrives through kwargs, which keeps the constructor's signature unchanged.
+        # The backend's fields arrive through kwargs, which keeps the constructor's signature unchanged.
         self._monitoring_config = kwargs.get("monitoring_config")
+        self._reason = kwargs.get("reason")
         self._sign_identity = bool(sign_identity)
         # Runtime env-var override; set by AppApi.create_app() and applied on run().
         # Not part of the persisted app config — the backend has no field for it.
@@ -792,6 +793,7 @@ class App:
         """Take the state of `updated`, another reading of this app."""
         self._state = updated._state
         self._final_status = updated._final_status
+        self._reason = updated._reason
         self._serving = updated._serving
         self._app_url = updated._app_url
         self._app_path = updated._app_path
@@ -845,9 +847,10 @@ class App:
                     _logger.info("App is serving at:\n%s", self.app_url)
                 return self
             if self._state in _FAILED_STATES:
-                raise JobExecutionException(
-                    f"App failed to start. State: {self._state}"
-                )
+                message = f"App failed to start. State: {self._state}"
+                if self._reason:
+                    message += f". {self._reason}"
+                raise JobExecutionException(message)
             _logger.info("Waiting for app to start. Current state: %s", self._state)
             time.sleep(SERVING_POLL_INTERVAL)
             elapsed += SERVING_POLL_INTERVAL

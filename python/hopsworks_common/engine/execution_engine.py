@@ -75,24 +75,26 @@ class ExecutionEngine:
         has_stderr = stderr_path is not None and self._dataset_api.exists(stderr_path)
 
         earlier_attempt = attempt is not None and attempt <= execution.rerun_count
-        if earlier_attempt and not has_stdout and not has_stderr:
-            # Nothing more will be written for an attempt that is over, so this is not
-            # "not there yet": say so instead of returning two Nones.
-            message = (
-                f"No log files were kept for attempt {attempt} of execution {execution.id} "
-                f"(looked for stdout at {stdout_path} and stderr at {stderr_path})."
-            )
-            # It says why, e.g. "Logs not saved: ..."
-            reason = next(
-                (
-                    a.get("reason")
-                    for a in execution.attempts
-                    if a["attempt"] == attempt
-                ),
-                None,
-            )
-            raise JobExecutionException(f"{message} {reason}" if reason else message)
-        if not earlier_attempt and not has_stdout and not has_stderr:
+        if not has_stdout and not has_stderr:
+            if earlier_attempt:
+                # Nothing more will be written for an attempt that is over, so this is not
+                # "not there yet": say so instead of returning two Nones.
+                message = (
+                    f"No log files were kept for attempt {attempt} of execution {execution.id} "
+                    f"(looked for stdout at {stdout_path} and stderr at {stderr_path})."
+                )
+                # It says why, e.g. "Logs not saved: ..."
+                reason = next(
+                    (
+                        a.get("reason")
+                        for a in execution.attempts
+                        if a["attempt"] == attempt
+                    ),
+                    None,
+                )
+                raise JobExecutionException(
+                    f"{message} {reason}" if reason else message
+                )
             # The backend says why when it could not save them, possibly after this object was read.
             current = self._execution_api._get(execution._job, execution.id)
             if self._logs_not_saved(current):
@@ -255,9 +257,7 @@ class ExecutionEngine:
             execution_state = updated_execution.state
 
         logs_not_saved = self._logs_not_saved(updated_execution)
-        if logs_not_saved and updated_execution.success:
-            self._log.warning(updated_execution._reason)
-        elif not logs_not_saved:
+        if not logs_not_saved:
             # wait for log files to be aggregated, max 6 minutes
             await_time = 6 * 60.0
             log_aggregation_files_exist = self._dataset_api.exists(
@@ -280,6 +280,8 @@ class ExecutionEngine:
                 not timeout or timeout > passed() + 5
             ):
                 time.sleep(5)  # Helps for log aggregation to flush to filesystem
+        elif updated_execution.success:
+            self._log.warning(updated_execution._reason)
 
         if updated_execution.success is False:
             if is_spark_job:
