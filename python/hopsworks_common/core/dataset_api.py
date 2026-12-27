@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import copy
-import enum
 import logging
 import math
 import os
@@ -26,9 +25,8 @@ import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Literal, NoReturn
+from typing import TYPE_CHECKING, Literal
 
-import requests
 from hopsworks_apigen import also_available_as, public
 from hopsworks_common import client, tag, usage, util
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
@@ -50,15 +48,6 @@ class Chunk:
         self.retries = 0
 
 
-class _UploadAnswer(enum.Enum):
-    """How the server answered one chunk of an upload."""
-
-    STORED = "stored"
-    COMPLETE = "complete"
-    # Every chunk is stored and the server is still assembling the file.
-    ASSEMBLING = "assembling"
-
-
 @public(
     "hopsworks.core.dataset_api.DatasetApi",
     "hsfs.core.dataset_api.DatasetApi",
@@ -72,9 +61,6 @@ class DatasetApi:
     DEFAULT_UPLOAD_SIMULTANEOUS_UPLOADS = 3
     DEFAULT_UPLOAD_SIMULTANEOUS_CHUNKS = 3
     DEFAULT_UPLOAD_MAX_CHUNK_RETRIES = 1
-    UPLOAD_ASSEMBLY_POLL_SECONDS = 2
-    # How many status requests in a row may fail before the upload does.
-    UPLOAD_ASSEMBLY_POLL_RETRIES = 3
 
     DEFAULT_DOWNLOAD_FLOW_CHUNK_SIZE = 1024 * 1024
     # A 400 refuses the chunk itself, so sending it again cannot succeed.
@@ -340,7 +326,7 @@ class DatasetApi:
             except Exception:
                 self._log.exception("Failed to initialize progress bar.")
                 self._log.info("Starting upload")
-            answers = set()
+            completed = False
             with ThreadPoolExecutor(simultaneous_chunks) as executor:
                 all_chunks_processed = False
 
@@ -378,7 +364,7 @@ class DatasetApi:
 
                     try:
                         for future in futures:
-                            answers.add(future.result())
+                            completed = future.result() or completed
                     except Exception:
                         if pbar:
                             pbar.close()
@@ -386,7 +372,7 @@ class DatasetApi:
 
             if pbar is not None:
                 pbar.close()
-            self._finish_upload(answers, base_params, upload_path, file_name)
+            self._check_upload_completed(completed, upload_path, file_name)
             if pbar is None:
                 self._log.info("Upload finished")
 
@@ -407,7 +393,7 @@ class DatasetApi:
         chunk.status = "uploading"
         while True:
             try:
-                answer = self._upload_request(
+                completed = self._upload_request(
                     query_params, upload_path, file_name, chunk.content
                 )
                 break
@@ -418,7 +404,20 @@ class DatasetApi:
                     or chunk.retries > max_chunk_retries
                 ):
                     chunk.status = "failed"
-                    self._raise_upload_error(re)
+                    if re.error_code == DatasetApi.DATASET_ERROR_CODE_UPLOAD_DISK_SPACE:
+                        raise DatasetException(
+                            "Upload failed: HopsFS storage is full. "
+                            "Please contact your administrator to free up disk space."
+                        ) from re
+                    if (
+                        re.error_code
+                        == DatasetApi.DATASET_ERROR_CODE_UPLOAD_NOT_ALLOWED
+                    ):
+                        raise DatasetException(
+                            "Upload failed: uploading files is not allowed on this cluster. "
+                            "Please contact your administrator."
+                        ) from re
+                    raise re
                 time.sleep(chunk_retry_interval)
                 continue
 
@@ -426,22 +425,7 @@ class DatasetApi:
 
         if pbar is not None:
             pbar.update(query_params["flowCurrentChunkSize"])
-        return answer
-
-    @staticmethod
-    def _raise_upload_error(error: RestAPIError) -> NoReturn:
-        """Raise a DatasetException when the storage is full or uploads are not allowed, else the error itself."""
-        if error.error_code == DatasetApi.DATASET_ERROR_CODE_UPLOAD_DISK_SPACE:
-            raise DatasetException(
-                "Upload failed: HopsFS storage is full. "
-                "Please contact your administrator to free up disk space."
-            ) from error
-        if error.error_code == DatasetApi.DATASET_ERROR_CODE_UPLOAD_NOT_ALLOWED:
-            raise DatasetException(
-                "Upload failed: uploading files is not allowed on this cluster. "
-                "Please contact your administrator."
-            ) from error
-        raise error
+        return completed
 
     def _get_flow_base_params(self, file_name, num_chunks, size, chunk_size):
         return {
@@ -456,71 +440,13 @@ class DatasetApi:
             "flowTotalChunks": max(num_chunks, 1),
         }
 
-    def _finish_upload(self, answers, params, upload_path, file_name):
-        """Return once the file is complete on the server, from how the server answered its chunks.
-
-        Raises:
-            hopsworks.client.exceptions.DatasetException: If the server lost the upload before the file was complete, or HopsFS ran out of space while assembling it.
-            hopsworks.client.exceptions.RestAPIError: If assembling the file failed for another reason.
-        """
-        if _UploadAnswer.ASSEMBLING in answers:
-            try:
-                complete = self._wait_for_assembly(params, upload_path, file_name)
-            except RestAPIError as error:
-                self._raise_upload_error(error)
-        else:
-            complete = _UploadAnswer.COMPLETE in answers
-        if not complete:
-            # Every chunk was stored, yet the file is not: the server lost the upload, e.g. on a restart.
+    @staticmethod
+    def _check_upload_completed(completed: bool, upload_path: str, file_name: str):
+        """Raise when no chunk completed the file: the server lost the upload, for example on a restart."""
+        if not completed:
             raise DatasetException(
                 f"The upload of {file_name} to {upload_path} did not complete on the server. Upload it again."
             )
-
-    def _wait_for_assembly(self, params, upload_path, file_name) -> bool:
-        """Wait until the server has assembled an uploaded file from its chunks, and return whether the file is in place.
-
-        The server answers the last chunk with 202 when assembling the file outlasts the request.
-        It answers the status request with 202 while the file is assembled, 201 once it is in place, an error if assembling it failed, and 204 if it no longer knows the upload.
-
-        Raises:
-            hopsworks.client.exceptions.RestAPIError: If assembling the file failed, or the status requests kept failing.
-            requests.exceptions.ConnectionError: If the server could not be reached for several status requests in a row.
-        """
-        _client = client._get_instance()
-        path_params = ["project", _client._project_id, "dataset", "upload", upload_path]
-        query_params = {**params, "flowChunkNumber": 1, "flowCurrentChunkSize": 0}
-        self._log.info("Waiting for the server to assemble %s", file_name)
-        failures = 0
-        while True:
-            try:
-                response = _client._send_request(
-                    "GET", path_params, query_params=query_params, stream=True
-                )
-            except (RestAPIError, requests.exceptions.ConnectionError) as error:
-                failures += 1
-                if (
-                    not self._is_transient(error)
-                    or failures > self.UPLOAD_ASSEMBLY_POLL_RETRIES
-                ):
-                    raise
-                self._log.info("Could not read the upload status, retrying: %s", error)
-            else:
-                failures = 0
-                response.close()
-                if response.status_code != 202:
-                    return response.status_code == 201
-            time.sleep(self.UPLOAD_ASSEMBLY_POLL_SECONDS)
-
-    @staticmethod
-    def _is_transient(
-        error: RestAPIError | requests.exceptions.ConnectionError,
-    ) -> bool:
-        """Whether a failed request may succeed when sent again: the server was not reached, or it answered 5xx."""
-        if isinstance(error, requests.exceptions.ConnectionError):
-            return True
-        return (
-            error.response.status_code >= RestAPIError.STATUS_CODE_INTERNAL_SERVER_ERROR
-        )
 
     def _assert_upload_allowed(self, destination_path: str) -> None:
         """Refuse an upload the cluster policy will not accept, before anything is removed.
@@ -585,24 +511,24 @@ class DatasetApi:
         path_params = ["project", _client._project_id, "dataset", "upload", path]
 
         # Flow configuration params are sent as form data
-        response = _client._send_request(
+        with _client._send_request(
             "POST",
             path_params,
             data=params,
             files={"file": (file_name, chunk)},
             stream=True,
-        )
-        try:
+        ) as response:
             if response.status_code == 202:
-                return _UploadAnswer.ASSEMBLING
+                self._log.warning(
+                    "The server is still assembling %s. It appears in %s once it is complete.",
+                    file_name,
+                    path,
+                )
+                return True
             # Servers before 201 said that a chunk completed the file only in its message.
-            if response.status_code == 201 or response.json().get(
+            return response.status_code == 201 or response.json().get(
                 "successMessage", ""
-            ).startswith("Successfuly uploaded"):
-                return _UploadAnswer.COMPLETE
-            return _UploadAnswer.STORED
-        finally:
-            response.close()
+            ).startswith("Successfuly uploaded")
 
     def _get(self, path: str) -> dict:
         """Get dataset metadata.
@@ -961,7 +887,7 @@ class DatasetApi:
         base_params = self._get_flow_base_params(
             file_name, num_chunks, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE
         )
-        answers = set()
+        completed = False
         chunk_number = 1
         for i in range(0, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE):
             query_params = base_params
@@ -970,17 +896,18 @@ class DatasetApi:
             )
             query_params["flowChunkNumber"] = chunk_number
 
-            answers.add(
+            completed = (
                 self._upload_request(
                     query_params,
                     path,
                     file_name,
                     df_parquet[i : i + self.DEFAULT_FLOW_CHUNK_SIZE],
                 )
+                or completed
             )
 
             chunk_number += 1
-        self._finish_upload(answers, base_params, path, file_name)
+        self._check_upload_completed(completed, path, file_name)
 
     @public
     @usage._method_logger
