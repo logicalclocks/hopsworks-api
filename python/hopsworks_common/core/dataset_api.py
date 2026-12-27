@@ -218,8 +218,9 @@ class DatasetApi:
 
         Raises:
             hopsworks.client.exceptions.DatasetException:
-                If the destination path already exists and overwrite is not set to `True`, if the cluster upload policy does not permit this user to upload, if HopsFS has no disk space left, or, with the server's explanation, if a storage or file quota or the directory's entry limit of HopsFS refuses the upload.
+                If the destination path already exists and overwrite is not set to `True`, if the cluster upload policy does not permit this user to upload, or if HopsFS has no disk space left.
                 With `overwrite=True` the policy is checked before the existing path is removed, so a refusal leaves it untouched.
+                Also raised when a HopsFS quota or directory limit refuses the upload; the message then says which one.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         # local path could be absolute or relative,
