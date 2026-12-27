@@ -683,8 +683,8 @@ def _convert_to_project_rel_path(path, current_proj_name):
 def _validate_job_conf(config, project_name):
     # User is required to set the appPath programmatically after getting the
     # configuration. Ingestion and agent jobs carry no script: an agent task's
-    # instructions are its `prompt`. Docker jobs were removed; their configuration
-    # is passed on so that the backend refuses it with a message saying so.
+    # instructions are its `prompt`. A Docker job, a removed type, is left for the
+    # backend to refuse.
     if (
         config["type"]
         not in (
