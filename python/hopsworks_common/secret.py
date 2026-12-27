@@ -26,7 +26,7 @@ from hopsworks_common.core import secret_api
 class Secret:
     """Represents a secret in Hopsworks.
 
-    Use [`SecretsApi`][hopsworks.core.secret_api.SecretsApi] to manage secrets; namely you can create a secret with [`SecretsApi.create`][hopsworks.core.secret_api.SecretsApi.create_secret] and get secrets with [`SecretsApi.get_secret`][hopsworks.core.secret_api.SecretsApi.get_secret] and [`SecretsApi.get_secrets`][hopsworks.core.secret_api.SecretsApi.get_secrets].
+    Use [`SecretsApi`][hopsworks.core.secret_api.SecretsApi] to manage secrets; namely you can create a secret with [`SecretsApi.create`][hopsworks.core.secret_api.SecretsApi.create_secret], get secrets with [`SecretsApi.get_secret`][hopsworks.core.secret_api.SecretsApi.get_secret] and [`SecretsApi.get_secrets`][hopsworks.core.secret_api.SecretsApi.get_secrets], and change the value of a secret with [`SecretsApi.update_secret`][hopsworks.core.secret_api.SecretsApi.update_secret].
     """
 
     NOT_FOUND_ERROR_CODE = 160048
