@@ -1,7 +1,7 @@
 [project]
 name = "hopsworks"
 dynamic = ["version"]
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.11,<3.15"
 readme = "README.md"
 description = "Hopsworks Python SDK to interact with Hopsworks Platform, Feature Store, Model Registry and Model Serving"
 keywords = [
@@ -28,7 +28,6 @@ classifiers = [
     "Topic :: Utilities",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -60,7 +59,6 @@ dependencies = [
     "hopsworks-apigen>=1.0.4,<2.0.0",
     "click>=8.1",
     "pyyaml",                        # hops factory run and the ML system template read and write system.yaml
-    "tomli>=2.0; python_version < '3.11'",
     "tomli-w>=1.0",
     "build",
 ]
@@ -103,8 +101,8 @@ dev-no-opt = [
     "hopsworks[python,trino,terminal]",
     # Test the newest pyarrow: uv locks one version for every extra, and the
     # NumPy 1 extras hold pyarrow below 26, which only imports with NumPy 2.
-    "pyarrow>=26; python_version >= '3.11'",
-    "numpy>=2; python_version >= '3.11'",
+    "pyarrow>=26",
+    "numpy>=2",
     "httpx",
     "pytest==7.4.4",
     "pytest-mock==3.12.0",
@@ -344,8 +342,8 @@ force-exclude = true
 line-length = 88
 indent-width = 4
 
-# Assume Python 3.10+ syntax.
-target-version = "py310"
+# Assume Python 3.11+ syntax.
+target-version = "py311"
 
 [tool.ruff.lint]
 select = [
@@ -373,6 +371,8 @@ select = [
 ignore = [
     "W505",  # Doc line too long
     "E501",  # Line too long
+    "UP017", # datetime.UTC is only another name for timezone.utc
+    "UP042", # StrEnum changes the str() of the members of public enums
 ]
 
 # Allow fix for all enabled rules (when `--fix`) is provided.
