@@ -420,7 +420,7 @@
 | python/hsfs/core/training\_snapshot.py                                           |       40 |        0 |    100% |           |
 | python/hsfs/core/transformation\_execution\_dag.py                               |      222 |       25 |     89% |110, 325, 334-345, 384, 449-450, 468-482 |
 | python/hsfs/core/transformation\_function\_api.py                                |       26 |       16 |     38% |42-51, 80-95, 108-118 |
-| python/hsfs/core/transformation\_function\_engine.py                             |      581 |       65 |     89% |225-226, 234-244, 268, 299-303, 325, 330-343, 383, 831, 882-883, 902-907, 918-919, 985, 987, 1042-1062, 1075-1091, 1176-1186, 1245, 1329, 1456, 1540-1549, 1951, 1985 |
+| python/hsfs/core/transformation\_function\_engine.py                             |      581 |       63 |     89% |225-226, 234-244, 268, 299-303, 325, 330-343, 383, 831, 882-883, 902-907, 918-919, 1042-1062, 1075-1091, 1176-1186, 1245, 1329, 1456, 1540-1549, 1951, 1985 |
 | python/hsfs/core/transformation\_telemetry.py                                    |      142 |       10 |     93% |156, 227, 260-261, 264-266, 334-335, 343-344 |
 | python/hsfs/core/type\_systems.py                                                |        2 |        0 |    100% |           |
 | python/hsfs/core/util\_sql.py                                                    |       38 |       21 |     45% |37-74, 91-106 |
@@ -564,7 +564,7 @@
 | python/hsml/utils/schema/tensor.py                                               |        8 |        0 |    100% |           |
 | python/hsml/utils/schema/tensor\_schema.py                                       |       34 |        0 |    100% |           |
 | python/hsml/version.py                                                           |        2 |        2 |      0% |     17-22 |
-| **TOTAL**                                                                        | **72885** | **11020** | **85%** |           |
+| **TOTAL**                                                                        | **72885** | **11018** | **85%** |           |
 
 
 ## Setup coverage badge
