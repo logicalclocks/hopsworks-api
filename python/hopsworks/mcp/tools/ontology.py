@@ -146,16 +146,16 @@ class OntologyTools:
         )
 
     async def get_term_metrics(self, system: str, term_id: str) -> Any:
-        """List the metrics of the system's semantic project that read a glossary term's tables, and the dimensions over their columns.
+        """List the metrics of the system's semantic project that read a glossary term's tables, and the fields over their columns.
 
-        Prefer one of these metrics to writing the arithmetic yourself; the dimensions, such as `order__status`, are what a question can group and filter its metrics by.
+        Prefer one of these metrics to writing the arithmetic yourself; the fields, such as `orders.status`, are what a question can group and filter its metrics by.
 
         Parameters:
             system: The ontology system's slug, also its app's name.
             term_id: The term's id, from search_terms.
 
         Returns:
-            `metrics`, each with its name, label, description, type and origin (generated, drafted or authored), and `dimensions`, each with its column, table and group-by name.
+            `metrics`, each with its name, label, description, type and origin (generated, drafted or authored), and `dimensions`, each with its column, table and the `<dataset>.<field>` a statement names it by.
         """
         return await _call(system, ontology_api._term_metrics, term_id)
 
@@ -168,7 +168,7 @@ class OntologyTools:
             system: The ontology system's slug, also its app's name.
 
         Returns:
-            The semantic project's name, the build it serves and its metrics, each with its name, label, description, type and the grains its time can be grouped by.
+            The semantic project's name, the build it serves and its metrics, each with its name (`<table>.<field>`), table, field, label, description, data type, expression and tags; read one with `SELECT AGG(<field>) FROM <table>`.
         """
         try:
             return await run_sdk(ontology_api._metrics, system)

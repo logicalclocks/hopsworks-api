@@ -195,8 +195,29 @@ def _pods(prefixes: dict[str, str]) -> dict[str, list[dict]]:
     return found
 
 
+def _dashboard_state(project: Any, asset: Any) -> dict:
+    """A recorded Superset dashboard's state: PUBLISHED while Superset has it under its id and title, UNPUBLISHED while it is a draft only its owners see, missing when Superset does not have it, UNCHECKED when Superset cannot be read."""
+    try:
+        found = (project.get_superset_api().get_dashboard(asset.id) or {}).get(
+            "result"
+        ) or {}
+    except Exception as exc:  # noqa: BLE001 - an unreadable Superset is reported, not failed
+        if teardown._missing(exc):
+            return {"state": "missing"}
+        return {"state": "UNCHECKED", "detail": f"Superset could not be read: {exc}"}
+    if found.get("dashboard_title") != asset.name:
+        return {"state": "missing"}
+    if found.get("published") is False:
+        return {
+            "state": "UNPUBLISHED",
+            "url": found.get("url"),
+            "detail": "A draft in Superset: only its owners see it.",
+        }
+    return {"state": "PUBLISHED", "url": found.get("url")}
+
+
 def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
-    """The facts of the report: jobs over the last `hours`, what the feature pipelines wrote, deployments and apps with their pods.
+    """The facts of the report: jobs over the last `hours`, what the feature pipelines wrote, deployments and apps with their pods, Superset dashboards.
 
     Args:
         project: The project.
@@ -247,7 +268,16 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
                     "prefix": f"pythonapp-{getattr(project, 'name', '')}--{asset.name}",
                 }
             )
-    pods = _pods({s["name"]: s.pop("prefix") for s in services})
+        elif asset.kind == "dashboard" and asset.id is not None:
+            services.append(
+                {
+                    "kind": "dashboard",
+                    "name": asset.name,
+                    **_dashboard_state(project, asset),
+                }
+            )
+    # A Superset dashboard has no pods of its own.
+    pods = _pods({s["name"]: s.pop("prefix") for s in services if "prefix" in s})
     for service in services:
         service["pods"] = pods.get(service["name"], [])
     # Imported here: pipeline_data reads tables through silver_status, which imports this module.
@@ -269,7 +299,7 @@ def collect(project: Any, doc: dict, slug: str, hours: int = 24) -> dict:
     unhealthy = [
         s["name"]
         for s in services
-        if str(s["state"]).upper() not in ("RUNNING", "IDLE")
+        if str(s["state"]).upper() not in ("RUNNING", "IDLE", "PUBLISHED", "UNCHECKED")
         or any(
             p["restarts"]
             or p["phase"] != "Running"
@@ -481,7 +511,8 @@ const ago = (iso) => { const s = (Date.now() - new Date(iso)) / 1000;
   return s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`; };
 const dur = (s) => s >= 3600 ? `${(s / 3600).toFixed(1)} h` : s >= 60 ? `${Math.round(s / 60)} min` : `${s} s`;
 const failedRun = (r) => ['FAILED', 'KILLED'].includes(r.final_status);
-const healthyState = (s) => ['RUNNING', 'IDLE'].includes(String(s.state).toUpperCase());
+// A Superset dashboard is PUBLISHED, or UNCHECKED when Superset could not be read: neither is a failure.
+const healthyState = (s) => ['RUNNING', 'IDLE', 'PUBLISHED', 'UNCHECKED'].includes(String(s.state).toUpperCase());
 const badge = (variant, text) => el('span', { class: `badge ${variant}` }, text);
 const table = (heads, rows) => el('div', { class: 'table' }, el('table', {}, el('thead', {}, el('tr', {}, heads.map((h) => el('th', {}, h)))), el('tbody', {}, rows)));
 let onlyProblems = false;
@@ -522,10 +553,10 @@ function jobsSection() {
 }
 
 function servicesSection() {
-  const title = el('h2', {}, 'Deployments and apps');
-  if (!facts.services.length) return el('section', { class: 'card' }, title, el('p', { class: 'muted' }, 'This system has no deployment or app.'));
+  const title = el('h2', {}, 'Deployments, apps and dashboards');
+  if (!facts.services.length) return el('section', { class: 'card' }, title, el('p', { class: 'muted' }, 'This system has no deployment, app or dashboard.'));
   const rows = facts.services.filter((s) => !onlyProblems || s.pods.some((p) => p.restarts || p.phase !== 'Running') || !healthyState(s));
-  if (!rows.length) return el('section', { class: 'card' }, title, el('p', { class: 'muted' }, 'Every deployment and app is healthy.'));
+  if (!rows.length) return el('section', { class: 'card' }, title, el('p', { class: 'muted' }, 'Every deployment, app and dashboard is healthy.'));
   return el('section', { class: 'card' }, title,
     rows.map((s) => el('div', { class: 'service' },
       el('div', { class: 'service-head' }, el('span', { style: 'font-weight:500' }, s.name), el('span', { class: 'muted' }, s.kind),
@@ -537,7 +568,7 @@ function servicesSection() {
           el('td', { class: p.restarts ? 'fail-text' : '' }, String(p.restarts)),
           el('td', {}, usage(p.cpu_m, p.cpu_limit_m, 'm')),
           el('td', {}, usage(p.memory_mib, p.memory_limit_mib, 'MiB')))))
-        : el('p', { class: 'muted' }, 'No pods running.'))));
+        : el('p', { class: 'muted' }, s.kind === 'dashboard' ? (s.detail || 'In Superset.') : 'No pods running.'))));
 }
 
 function tablesSection() {
@@ -618,7 +649,7 @@ function draw() {
       (facts.tables ? [[c.runs, `job runs in the last ${period}`], [c.failed_runs, 'failed runs'], [c.tables, 'tables'], [c.table_problems, 'tables with problems']]
         : (facts.pipelines || []).length && !facts.services.length ? [[c.runs, `job runs in the last ${period}`], [c.failed_runs, 'failed runs'],
           [facts.pipelines.reduce((n, p) => n + p.rows_out, 0).toLocaleString(), `rows written in the last ${period}`], [c.pipeline_problems, 'pipelines with problems']]
-        : [[c.runs, `job runs in the last ${period}`], [c.failed_runs, 'failed runs'], [c.services, 'deployments and apps'], [c.unhealthy_services, 'unhealthy']]).map(([v, l], i) =>
+        : [[c.runs, `job runs in the last ${period}`], [c.failed_runs, 'failed runs'], [c.services, 'deployments, apps and dashboards'], [c.unhealthy_services, 'unhealthy']]).map(([v, l], i) =>
         el('div', { class: 'card stat' }, el('div', { class: `v ${(i === 1 || i === 3) && v && v !== '0' ? 'fail-text' : ''}` }, String(v)), el('div', { class: 'l' }, l)))),
     summary ? (() => { const s = el('section', { class: 'card summary' }, el('h2', {}, 'Summary')); const d = el('div'); d.innerHTML = summary; s.append(d); return s; })() : '',
     jobsSection(), ...((facts.pipelines || []).length ? pipelinesSection() : []),

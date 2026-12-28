@@ -24,16 +24,15 @@ cadences:
     args: --mode daily
     tables: [clickstream_customers, clickstream_products, clickstream_orders, clickstream_fct_order_lines]
 semantic:
-  path: dbt               # the dbt project, in the layer's directory
-  time_spine: {start: "2020-01-01", end: "2030-12-31", grains: [day, hour]}
+  path: semantic          # the semantic project's definitions, in the layer's directory
 dashboard:
   program: clickstream_dashboard.py
-# Metrics whose totals the verify phase compares with SQL over the bronze tables, which must agree
-# to the cent: a click counts once, and an order by its latest version.
+# Metrics, as <table>.<field>, whose totals the verify phase compares with SQL over the bronze
+# tables, which must agree to the cent: a click counts once, and an order by its latest version.
 reconcile:
-  clicks: SELECT count(DISTINCT click_id) FROM clickstream_clicks_1
-  sessions: SELECT count(DISTINCT session_id) FROM clickstream_clicks_1
-  purchase_sessions: SELECT count(DISTINCT session_id) FROM clickstream_clicks_1 WHERE event_type = 'purchase'
-  add_to_carts: SELECT count(DISTINCT click_id) FROM clickstream_clicks_1 WHERE event_type = 'add_to_cart'
-  revenue: SELECT sum(total) FROM (SELECT max_by(total_amount, updated_at) AS total, max_by(status, updated_at) AS status FROM clickstream_orders_1 GROUP BY order_id) WHERE status NOT IN ('cancelled', 'returned')
-  all_orders: SELECT count(DISTINCT order_id) FROM clickstream_orders_1
+  sessions.click_count: SELECT count(DISTINCT click_id) FROM clickstream_clicks_1
+  sessions.sessions: SELECT count(DISTINCT session_id) FROM clickstream_clicks_1
+  sessions.purchase_sessions: SELECT count(DISTINCT session_id) FROM clickstream_clicks_1 WHERE event_type = 'purchase'
+  product_activity.add_to_cart_count: SELECT count(DISTINCT click_id) FROM clickstream_clicks_1 WHERE event_type = 'add_to_cart'
+  order_lines.revenue: SELECT sum(total) FROM (SELECT max_by(total_amount, updated_at) AS total, max_by(status, updated_at) AS status FROM clickstream_orders_1 GROUP BY order_id) WHERE status NOT IN ('cancelled', 'returned')
+  order_lines.all_orders: SELECT count(DISTINCT order_id) FROM clickstream_orders_1

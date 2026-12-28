@@ -1178,11 +1178,6 @@ def _recorded(slug: str) -> dict:
     doc = _ontology(slug)
     stem = slug.replace("-", "_")
     doc["env"] = {"status": "met", "name": "ontology-feb80439", "cloned": True}
-    doc["time_spine"] = {
-        "feature_group": "time_spine_day",
-        "version": 1,
-        "created": True,
-    }
     doc["sources"] = {
         "status": "met",
         "catalogs": [
@@ -1218,7 +1213,6 @@ def test_the_inventory_takes_what_an_ontology_systems_jobs_recorded_as_created()
     )
     assert not any("sales_*" in line and "semantic" in line for line in plan)
     assert {
-        "time spine time_spine_day v1",
         "mount sales_orders v1",
         "catalog demo__sales_mysql",
         "shared environment ontology-feb80439",
@@ -1227,9 +1221,9 @@ def test_the_inventory_takes_what_an_ontology_systems_jobs_recorded_as_created()
     assert "mount sales_cities v1" not in plan
     assert "catalog demo__crm" not in plan
     kinds = [a.kind for a in teardown.inventory(_recorded("sales"), "sales")]
-    assert kinds.index("semantic project") < kinds.index("time spine")
     assert (
-        kinds.index("mount")
+        kinds.index("semantic project")
+        < kinds.index("mount")
         < kinds.index("catalog")
         < kinds.index("shared environment")
     )
@@ -1259,7 +1253,6 @@ def test_what_another_system_reads_or_found_is_kept():
     other["sources"]["mounts"] = [
         {"feature_group": "sales_orders", "version": 1, "created": False}
     ]
-    other["time_spine"]["created"] = False
 
     assets, kept = teardown.plan(_recorded("sales"), "sales", {"hr": other})
 
@@ -1267,7 +1260,6 @@ def test_what_another_system_reads_or_found_is_kept():
     for key in [
         ("catalog", "demo__sales_mysql"),
         ("mount", "sales_orders"),
-        ("time spine", "time_spine_day"),
         ("shared environment", "ontology-feb80439"),
     ]:
         assert key not in names
@@ -1379,31 +1371,6 @@ def test_a_mount_recorded_without_its_id_is_kept():
         "so whether the system created this group cannot be told"
     )
     assert deleted == []
-
-
-def test_the_time_spine_stays_while_another_semantic_project_is_left():
-    from hopsworks.cli import teardown
-
-    deleted = []
-    spine = SimpleNamespace(
-        name="time_spine_day", version=1, delete=lambda: deleted.append(1)
-    )
-    projects = [SimpleNamespace(name="s1_wwi")]
-    project = SimpleNamespace(
-        get_semantic_layer_api=lambda: _layer(projects, []),
-        get_feature_store=lambda: SimpleNamespace(
-            get_feature_group=lambda name, version: spine
-        ),
-    )
-    deleter = teardown.Deleter(project)
-    asset = teardown.Asset("time spine", "time_spine_day", 1)
-
-    assert deleter.delete(asset) == (
-        "kept time spine time_spine_day v1: the semantic projects s1_wwi may read it"
-    )
-    projects.clear()
-    assert deleter.delete(asset) == "deleted"
-    assert deleted == [1]
 
 
 @pytest.mark.parametrize(
@@ -1950,31 +1917,21 @@ def test_a_system_that_is_not_an_ontology_system_deletes_its_directory_whole():
     [
         {
             "layer": {"kind": "gold"},
-            "sources": [
-                {"name": "sales_orders", "version": 1},
-                {"name": "time_spine_day", "version": 1},
-            ],
+            "sources": [{"name": "sales_orders", "version": 1}],
         },
-        {"features": {"reads": ["sales_orders", "time_spine_day"]}},
-        {"training": {"parents": ["sales_orders", "time_spine_day"]}},
-        {
-            "inputs": [
-                {"kind": "feature_group", "name": "sales_orders"},
-                {"kind": "feature_group", "name": "time_spine_day"},
-            ]
-        },
+        {"features": {"reads": ["sales_orders"]}},
+        {"training": {"parents": ["sales_orders"]}},
+        {"inputs": [{"kind": "feature_group", "name": "sales_orders"}]},
     ],
 )
-def test_a_mount_or_time_spine_another_system_reads_is_kept(reader):
+def test_a_mount_another_system_reads_is_kept(reader):
     from hopsworks.cli import teardown
 
     assets, kept = teardown.plan(_recorded("sales"), "sales", {"forecast": reader})
 
     names = {(a.kind, a.name) for a in assets}
     assert ("mount", "sales_orders") not in names
-    assert ("time spine", "time_spine_day") not in names
     assert "kept mount sales_orders v1: forecast names it too" in kept
-    assert "kept time spine time_spine_day v1: forecast names it too" in kept
 
 
 def test_a_system_whose_system_yaml_cannot_be_read_keeps_the_recorded_assets_it_may_use():
@@ -1991,7 +1948,6 @@ def test_a_system_whose_system_yaml_cannot_be_read_keeps_the_recorded_assets_it_
     }
     for key in [
         ("mount", "sales_orders"),
-        ("time spine", "time_spine_day"),
         ("catalog", "demo__sales_mysql"),
         ("shared environment", "ontology-feb80439"),
     ]:
@@ -2194,17 +2150,35 @@ def test_the_shared_environment_stays_while_anything_runs_in_it():
 def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
     from hopsworks.cli import teardown
     from hopsworks_common import client
+    from hopsworks_common.client.exceptions import SemanticLayerException
 
     files = {
         "files": [
-            {"path": "dbt_project.yml"},
-            {"path": "models/time_spine.yml"},
             {"path": "models/generated.yml"},
             {"path": "models/drafted/delivered_order_share.yml"},
             {"path": "models/returns.yml"},
             {"path": "models/finance/margin.yml"},
+            {"path": "models/saved/returns_by_month.sql"},
+            {"path": "models/saved/orders_by_city.sql"},
+            {"path": "models/saved/orders_by_region.sql"},
+            {"path": "models/saved/deleted_since.sql"},
         ]
     }
+    saved = {
+        "models/saved/returns_by_month.sql": "{{ config(metricflow=true, label='Returns') }}\n"
+        "SELECT 1",
+        "models/saved/orders_by_city.sql": "{{ config(metricflow=true, label='Orders', "
+        "meta={'ontology': {'system': 'sales'}}) }}\nSELECT 1",
+        # Copied from the project of another system, whose compile does not replace it here.
+        "models/saved/orders_by_region.sql": "{{ config(metricflow=true, label='Orders', "
+        "meta={'ontology': {'system': 'sales-eu'}}) }}\nSELECT 1",
+    }
+
+    def read_file(path):
+        if path not in saved:
+            raise SemanticLayerException(path, status_code=404)
+        return SimpleNamespace(content=saved[path])
+
     asked = []
 
     def send(method, path):
@@ -2218,7 +2192,10 @@ def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
     )
     projects = [
         SimpleNamespace(
-            name="sales", id=4107, root_path="Resources/ontology/sales/semantic"
+            name="sales",
+            id=4107,
+            root_path="Resources/ontology/sales/semantic",
+            read_file=read_file,
         )
     ]
     project = SimpleNamespace(get_semantic_layer_api=lambda: _layer(projects, []))
@@ -2228,14 +2205,18 @@ def test_the_definitions_members_wrote_under_the_root_are_listed(monkeypatch):
         if a.kind == "semantic project"
     ]
 
-    assert teardown.authored_definitions(project, asset) == [
+    assert teardown.authored_definitions(project, asset, "sales") == [
         "models/finance/margin.yml",
         "models/returns.yml",
+        "models/saved/orders_by_region.sql",
+        "models/saved/returns_by_month.sql",
     ]
     assert asked == [["project", 119, "semantic", "projects", 4107, "files"]]
     assert (
         teardown.authored_definitions(
-            project, teardown.Asset("semantic project", "sales_*", owned_by="sales")
+            project,
+            teardown.Asset("semantic project", "sales_*", owned_by="sales"),
+            "sales",
         )
         == []
     )

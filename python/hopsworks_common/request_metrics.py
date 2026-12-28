@@ -73,16 +73,21 @@ class _Series:
         self._last_min_ns = 0
         self._last_max_ns = 0
 
-    def _observe(self, duration_ns: int, now_ns: int) -> None:
+    def _observe(self, duration_ns: int, now_ns: int, count: int = 1) -> None:
+        """Record `count` calls that took `duration_ns` together, as a batch of feature vectors does.
+
+        Each of them counts as a call of the average duration, so `total_ns / calls` and the window extremes stay per call.
+        """
         if now_ns >= self._window_end_ns:
             self._rotate(now_ns)
-        self.calls += 1
+        self.calls += count
         self.total_ns += duration_ns
-        if self._window_calls == 0 or duration_ns < self._window_min_ns:
-            self._window_min_ns = duration_ns
-        if duration_ns > self._window_max_ns:
-            self._window_max_ns = duration_ns
-        self._window_calls += 1
+        each_ns = duration_ns // count
+        if self._window_calls == 0 or each_ns < self._window_min_ns:
+            self._window_min_ns = each_ns
+        if each_ns > self._window_max_ns:
+            self._window_max_ns = each_ns
+        self._window_calls += count
 
     def _rotate(self, now_ns: int) -> None:
         # A window that ended more than a window ago saw no calls in the window after it, so it is not the last complete one.

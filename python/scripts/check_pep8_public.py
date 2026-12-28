@@ -146,6 +146,11 @@ POLYMORPHISM_FALLBACK_QUALNAMES: set[str] = {
     # ``DefaultGrpcServerCallContextBuilder``, and a ``grpc.aio.ServerInterceptor``.
     "_MetadataContextBuilder.build",
     "_PrincipalInterceptor.intercept_service",
+    # The SQLite connection of the A2A stores extends ``sqlite3.Connection``.
+    "_SQLiteConnection.cursor",
+    "_SQLiteConnection.close",
+    # The semantic layer client's streamed Arrow body is the file pyarrow reads.
+    "_Body.read",
 }
 
 # Third-party-API-mirroring re-exports: symbols that intentionally mirror an
