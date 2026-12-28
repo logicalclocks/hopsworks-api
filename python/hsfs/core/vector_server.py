@@ -165,8 +165,7 @@ async def _bounded(awaitable, timeout: float | None):
     """Await a lookup within `timeout` seconds, raising the `TimeoutError` the blocking path raises."""
     try:
         return await asyncio.wait_for(awaitable, timeout)
-    except asyncio.TimeoutError:
-        # Before Python 3.11 asyncio's TimeoutError is not the builtin one.
+    except TimeoutError:
         raise TimeoutError(f"Online feature read took longer than {timeout}s") from None
 
 

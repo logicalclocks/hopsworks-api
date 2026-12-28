@@ -133,7 +133,7 @@ class _AsyncLogWorker(threading.Thread):
             await asyncio.wait_for(
                 self._tasks_queue.join(), max(0.0, deadline - time.monotonic())
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             drained = False
         for worker in self._workers:
             worker.cancel()
@@ -148,7 +148,7 @@ class _AsyncLogWorker(threading.Thread):
                 await asyncio.wait_for(
                     self._close_client(), max(0.001, deadline - time.monotonic())
                 )
-            except (asyncio.TimeoutError, RuntimeError):
+            except (TimeoutError, RuntimeError):
                 drained = False
         self._event_loop.call_soon(self._event_loop.stop)
         return drained

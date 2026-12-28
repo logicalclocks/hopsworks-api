@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 try:
@@ -69,7 +69,7 @@ def parse_duration(text: str | float | None) -> timedelta | None:
 def parse_time(value: object) -> datetime | None:
     """Read a YAML timestamp, which PyYAML leaves as a string without seconds."""
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
     if not value:
         return None
     text = str(value).strip().replace("Z", "+00:00")
@@ -77,7 +77,7 @@ def parse_time(value: object) -> datetime | None:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def fmt_duration(delta: timedelta | None) -> str:
@@ -363,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     while True:
         doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        now = parse_time(args.now) if args.now else datetime.now(timezone.utc)
+        now = parse_time(args.now) if args.now else datetime.now(UTC)
         out = render(doc, now)
         if version_line(doc):
             out += "\n" + version_line(doc)
