@@ -1848,7 +1848,7 @@ async def _mirror_session(project_id: int, write: bool) -> None:
             async with connect(
                 url,
                 ssl=ssl_ctx,
-                additional_headers={"Cookie": f"proxy_session={token}"},
+                additional_headers={"Cookie": f"__Host-proxy_session={token}"},
                 max_size=None,
                 open_timeout=20,
             ) as ws:

@@ -16,7 +16,7 @@
 """Calls to the app of an `ontology` factory system, through the Hopsworks app proxy.
 
 The app serves the Auto-Ontology HTTP API under `/api` at `/hopsworks-api/pythonapp/<project>/<app>/`.
-The proxy admits a client that holds an API key or a JWT when it sends a proxy token, minted for that app, as the `proxy_session` cookie; the proxy then signs the caller's username for the app, which decides what the caller's project role may do.
+The proxy admits a client that holds an API key or a JWT when it sends a proxy token, minted for that app, as the `__Host-proxy_session` cookie; the proxy then signs the caller's username for the app, which decides what the caller's project role may do.
 Only the project copy of the ontology graph is found without the app, through the dataset API, for a member who cannot mint the token, and the system's semantic project through the semantic layer, by its root.
 """
 
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 MAX_ROWS = 100
-_PROXY_COOKIE = "proxy_session"
+_PROXY_COOKIE = "__Host-proxy_session"
 # Hopsworks' error code when it mints no app proxy token for the caller: `hopsable_proxy_enabled` is false, which
 # stops a client with an API key, and on a backend before 5.3 a session too.
 _PROXY_TOKENS_OFF = "120012"
