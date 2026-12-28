@@ -13,8 +13,8 @@ markers = ["integration: needs a Hopsworks connection; run only with pytest test
 [tool.ruff]
 target-version = "py313"
 # The hops CLI loads set.py (and through it the system.yaml rules) and runs
-# status.py with its own Python, which may be 3.10 on an external client.
-per-file-target-version = { "**/set.py" = "py310", "**/status.py" = "py310", "**/tests/unit/test_system_yaml.py" = "py310" }
+# status.py with its own Python, which may be 3.11 on an external client.
+per-file-target-version = { "**/set.py" = "py311", "**/status.py" = "py311", "**/tests/unit/test_system_yaml.py" = "py311" }
 line-length = 100
 extend-exclude = ["runs", "status", ".venv"]
 
