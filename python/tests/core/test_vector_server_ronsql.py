@@ -355,6 +355,53 @@ class TestOverlaidRestReads:
         assert reads[0]["projection"] is None
         assert reads[0]["timeout"] == 2.5
 
+    @pytest.mark.parametrize(
+        "point_read_is_empty, allow_missing, drop_missing",
+        [(False, False, True), (False, True, False), (True, False, False)],
+    )
+    def test_missing_reads_are_dropped_only_when_a_feature_group_is_read(
+        self, point_read_is_empty, allow_missing, drop_missing
+    ):
+        """RonDB reports no read for a view of collects and aggregations only, so there is no status to drop by."""
+        server, reads = self._server()
+        server._point_read_is_empty = point_read_is_empty
+
+        server._read_rest_vector({"user_id": 7}, allow_missing, None, None)
+        server._read_rest_vectors([{"user_id": 7}], allow_missing, None, None, False)
+
+        assert [read["drop_missing"] for read in reads] == [drop_missing] * 2
+
+    @pytest.mark.parametrize(
+        "others, point_read_is_empty",
+        [
+            ([], True),
+            ([{"collect_n": None, "aggregate_feature_names": ["amount_sum"]}], True),
+            ([{"collect_n": None, "query_ronsql": None}], False),
+            ([{"collect_n": None, "snowflake_templates": ["SELECT 1"]}], False),
+        ],
+    )
+    def test_the_point_read_is_empty_when_every_statement_is_a_history(
+        self, monkeypatch, others, point_read_is_empty
+    ):
+        from hsfs.core import feature_view_api
+
+        server = make_server()
+        server._feature_store_id = 1
+        server._feature_view_name = "fv"
+        server._feature_view_version = 1
+        server._inference_helper_col_name = []
+        statements = [make_statement()] + [make_statement(**other) for other in others]
+        monkeypatch.setattr(
+            feature_view_api.FeatureViewApi,
+            "_get_serving_prepared_statement",
+            lambda self, *args, **kwargs: statements,
+        )
+
+        server._get_ronsql_statements()
+
+        assert server._point_read_is_empty is point_read_is_empty
+        assert server._drops_missing_reads(False) is not point_read_is_empty
+
     @pytest.mark.parametrize("entries", [1, 2])
     def test_the_timeout_bounds_the_overlay_fetches_too(self, entries):
         server, _ = self._server()

@@ -569,7 +569,11 @@ class VectorServer:
         # Prepared against the engine's view of the row, so it belongs to the engine that was just built.
         self.__rest_projections = {}
         self.__native_reads = {}
-        for stale in ("_ronsql_statements", "_ronsql_batch_statements"):
+        for stale in (
+            "_ronsql_statements",
+            "_ronsql_batch_statements",
+            "_point_read_is_empty",
+        ):
             if hasattr(self, stale):
                 delattr(self, stale)
         # This logic needs to move to the above engine init
@@ -666,6 +670,14 @@ class VectorServer:
         """Whether collect, aggregate or snowflake features complete this view's REST reads."""
         return bool(self._get_ronsql_statements())
 
+    def _drops_missing_reads(self, allow_missing: bool) -> bool:
+        """Whether the REST point read reports its reads that found no row, so that their features are dropped.
+
+        A view whose feature groups are all collected or aggregated gives the point read no feature group to read, so it reports no read.
+        The overlays supply every feature of such a view.
+        """
+        return not allow_missing and not getattr(self, "_point_read_is_empty", False)
+
     def _read_rest_vector(
         self,
         rondb_entry: dict[str, Any],
@@ -696,7 +708,7 @@ class VectorServer:
         try:
             vector = self.rest_client_engine._get_single_feature_vector(
                 rondb_entry,
-                drop_missing=not allow_missing,
+                drop_missing=self._drops_missing_reads(allow_missing),
                 return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
                 timeout=timeout,
                 projection=projection,
@@ -977,7 +989,7 @@ class VectorServer:
         )
         vectors = self.rest_client_engine._get_batch_feature_vectors(
             entries=rondb_entries,
-            drop_missing=not allow_missing,
+            drop_missing=self._drops_missing_reads(allow_missing),
             return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
             timeout=timeout,
             projection=projection,
@@ -3026,6 +3038,9 @@ class VectorServer:
                 for s in statements
                 if s.query_ronsql is not None or getattr(s, "snowflake_templates", None)
             ]
+            self._point_read_is_empty = bool(statements) and all(
+                s.collect_n is not None or s.aggregate_feature_names for s in statements
+            )
         return self._ronsql_statements
 
     def _get_ronsql_batch_statements(self) -> list[Any]:
