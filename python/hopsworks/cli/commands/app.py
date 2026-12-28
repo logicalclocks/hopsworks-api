@@ -103,6 +103,7 @@ def app_info(ctx: click.Context, name: str) -> None:
         ["Routing", _routing_text(a)],
         ["Readiness", getattr(a, "readiness_probe_path", None) or "Default"],
         ["Database access", "Yes" if getattr(a, "db_access", True) else "No"],
+        ["Agent traces", "Kept" if getattr(a, "agent_tracing", False) else "Off"],
         ["Scale to zero when idle", _idle_text(a)],
         ["Monitoring", _monitoring_state_text(a)],
         ["Monitoring routes", _monitoring_routes_text(a)],
@@ -264,6 +265,15 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     ),
 )
 @click.option(
+    "--agent-tracing/--no-agent-tracing",
+    default=None,
+    help=(
+        "Keep the spans the app's agent exports with OpenTelemetry in the project's agent "
+        "trace feature groups, through the collector agent deployments get. Unset: on for a "
+        "python-agent-pipeline environment, off for others."
+    ),
+)
+@click.option(
     "--idle-scale-to-zero/--no-idle-scale-to-zero",
     default=None,
     help=(
@@ -310,6 +320,14 @@ def app_logs(ctx: click.Context, name: str, stream: str) -> None:
     "app follows the project default.",
 )
 @click.option(
+    "--semantic-access",
+    is_flag=True,
+    help="Let the app query the semantic layer as the member who sends each request: "
+    "the proxy puts a token of theirs in the X-Hopsworks-User-Token header, to which the "
+    "app binds the semantic project with for_member. A public-link visitor and a "
+    "Streamlit app get none. Only a Data owner of the project can turn it on.",
+)
+@click.option(
     "--start",
     is_flag=True,
     help="Start the app immediately after creation (blocks until serving).",
@@ -335,6 +353,7 @@ def app_create(
     app_base_path: str | None,
     readiness_probe_path: str | None,
     db_access: bool,
+    agent_tracing: bool | None,
     idle_scale_to_zero: bool | None,
     idle_cooldown_seconds: int | None,
     cold_start_timeout_seconds: int | None,
@@ -343,6 +362,7 @@ def app_create(
     memory: int,
     cores: float,
     llm: dict[str, str] | None,
+    semantic_access: bool,
     start: bool,
     overwrite: bool,
 ) -> None:
@@ -367,6 +387,7 @@ def app_create(
         readiness_probe_path: Optional readiness probe path override.
         db_access: Whether the app gets the project's online feature store
             database (MYSQL_*). Trino access (TRINO_*) does not depend on it.
+        agent_tracing: Whether the app's agent spans are kept; None leaves it to the environment.
         idle_scale_to_zero: Scale the app to zero when idle and wake it on the next request;
             None leaves the choice to the cluster (on wherever it has KEDA).
         idle_cooldown_seconds: Quiet seconds before an idle app scales to zero.
@@ -376,6 +397,7 @@ def app_create(
         memory: Memory in MB.
         cores: CPU cores.
         llm: The model of the project's LLM gateway the app's code gets, or None to follow the project default.
+        semantic_access: Whether the app gets each member's semantic layer token with their requests; only a Data owner can turn it on.
         start: When True, start the app and wait for serving.
         overwrite: When True, replace the app or job of the same name
             instead of refusing to create the app.
@@ -446,6 +468,8 @@ def app_create(
         create_kwargs["readiness_probe_path"] = readiness_probe_path
     if not db_access:
         create_kwargs["db_access"] = False
+    if agent_tracing is not None:
+        create_kwargs["agent_tracing"] = agent_tracing
     has_idle_timeouts = (
         idle_cooldown_seconds is not None or cold_start_timeout_seconds is not None
     )
@@ -462,6 +486,8 @@ def app_create(
     # The project default is what an app follows without a pick, so only another model is sent.
     if llm is not None and llm["source"] != "DEFAULT":
         create_kwargs["llm"] = llm
+    if semantic_access:
+        create_kwargs["semantic_access"] = True
     if overwrite:
         create_kwargs["overwrite"] = True
     create_kwargs = _accepted_kwargs(apps.create_app, create_kwargs)
@@ -716,6 +742,7 @@ def _app_to_dict(a: Any) -> dict[str, Any]:
         "proxy_path_mode": getattr(a, "proxy_path_mode", None),
         "readiness_probe_path": getattr(a, "readiness_probe_path", None),
         "db_access": bool(getattr(a, "db_access", True)),
+        "agent_tracing": bool(getattr(a, "agent_tracing", False)),
         "idle_scale_to_zero": bool(getattr(a, "idle_scale_to_zero", False)),
         "idle_cooldown_seconds": getattr(a, "idle_cooldown_seconds", None),
         "cold_start_timeout_seconds": getattr(a, "cold_start_timeout_seconds", None),

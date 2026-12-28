@@ -1,0 +1,7 @@
+# Where the queries run: the project's Trino, as the member who started the app.
+type: trino
+catalog: delta
+# Empty: the project's feature store, <project>_featurestore.
+schema: ""
+cache_seconds: 300
+max_rows: 5000

@@ -13,7 +13,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-"""What the semantic layer's agent tools answer with: CSV text, cut at `MAX_RESPONSE_CHARS` characters as dbt-mcp does.
+"""What the semantic layer's agent tools answer with: CSV text, cut at `MAX_RESPONSE_CHARS` characters.
 
 The Hopsworks MCP server and the agent SDK's `semantic_tools` both serve these, so a list or a query result reads the same from either.
 Nothing here imports an MCP or agent framework.
@@ -50,7 +50,7 @@ def _cell(value: Any) -> Any:
 def _cut_notice() -> str:
     return (
         f"... cut at {MAX_RESPONSE_CHARS} characters: "
-        "ask for fewer rows with a limit, filters or fewer group-bys.\n"
+        "ask for less with a LIMIT, a WHERE clause or fewer columns.\n"
     )
 
 
@@ -79,65 +79,94 @@ def _csv(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
     return buffer.getvalue()
 
 
-def _metrics_csv(sp: SemanticProject, tag: list[str] | None = None) -> str:
+def _metrics_csv(
+    sp: SemanticProject, tags: list[str] | None = None, as_member: str | None = None
+) -> str:
+    """The metrics of a semantic project as CSV: read one with `SELECT AGG(<metric>) FROM <table>`."""
     return _csv(
-        ["name", "type", "label", "description", "tags"],
         [
-            [m.name, m.type, m.label, m.description, m.tags]
-            for m in sp.list_metrics(tag=tag)
+            "table",
+            "metric",
+            "label",
+            "description",
+            "datatype",
+            "expr",
+            "group_by",
+            "tags",
         ],
-    )
-
-
-def _saved_queries_csv(sp: SemanticProject) -> str:
-    return _csv(
-        ["name", "label", "description", "metrics", "group_by"],
-        [
-            [q.name, q.label, q.description, q.metrics, q.group_by]
-            for q in sp.list_saved_queries()
-        ],
-    )
-
-
-def _dimensions_csv(sp: SemanticProject, metrics: list[str]) -> str:
-    return _csv(
-        ["name", "type", "granularities", "entity_path", "description"],
         [
             [
-                d.name,
-                d.type,
-                d.queryable_granularities,
-                "__".join(d.entity_path or []),
-                d.description,
+                m["table"],
+                m["field"],
+                m["label"],
+                m["description"],
+                m["datatype"],
+                m["expr"],
+                ", ".join(m["group_by"]),
+                m["tags"],
             ]
-            for d in sp.dimensions(metrics=metrics)
+            for m in sp.list_metrics(tags=tags, as_member=as_member)
         ],
     )
 
 
-def _entities_csv(sp: SemanticProject, metrics: list[str] | None = None) -> str:
+def _catalog_csv(catalog: dict[str, Any]) -> str:
+    """A `SemanticProject.catalog` answer as CSV, one row per field of each table."""
     return _csv(
-        ["name", "entity_path", "description"],
+        ["table", "type", "field", "kind", "datatype", "target", "description"],
         [
-            [e.name, "__".join(e.entity_path or []), e.description]
-            for e in sp.entities(metrics=metrics)
+            [
+                table.get("name"),
+                table.get("type"),
+                declared.get("name"),
+                declared.get("kind"),
+                declared.get("datatype"),
+                declared.get("target"),
+                declared.get("description") or declared.get("label"),
+            ]
+            for table in catalog.get("tables") or []
+            for declared in table.get("fields") or []
         ],
     )
 
 
-def _dimension_values_csv(
-    sp: SemanticProject,
-    dimension: str,
-    metrics: list[str] | None = None,
-    limit: int = 100,
-) -> str:
-    values = sp.dimension_values(dimension, metrics=metrics, limit=limit)
-    return _csv([dimension], [[value] for value in values])
+def _saved_queries_csv(sp: SemanticProject, as_member: str | None = None) -> str:
+    return _csv(
+        ["name", "label", "description", "columns", "sql"],
+        [
+            [
+                q.get("name"),
+                q.get("label"),
+                q.get("description"),
+                q.get("columns"),
+                q.get("sql"),
+            ]
+            for q in sp.list_saved_queries(as_member=as_member)
+        ],
+    )
 
 
-def _query_csv(sp: SemanticProject, **kwargs: Any) -> str:
-    """The rows of a metric query as CSV; `kwargs` are those of `SemanticProject.query`."""
-    return _frame_csv(sp.query(dataframe_type="pandas", **kwargs))
+def _search_csv(answer: dict[str, Any]) -> str:
+    """The results of a `SemanticProject.search` answer as CSV, best match first."""
+    return _csv(
+        ["id", "type", "label", "description", "parent", "score"],
+        [
+            [
+                hit.get("id"),
+                hit.get("type"),
+                hit.get("label"),
+                hit.get("description"),
+                hit.get("parent"),
+                hit.get("score"),
+            ]
+            for hit in answer.get("results") or []
+        ],
+    )
+
+
+def _objects_json(objects: dict[str, Any]) -> str:
+    """A `SemanticProject.get_objects` answer as indented JSON, an id to its definition or to null."""
+    return _capped(json.dumps(objects, indent=2, default=str) + "\n")
 
 
 def _frame_csv(df: pd.DataFrame) -> str:
