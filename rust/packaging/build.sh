@@ -3,7 +3,7 @@
 #   hopsworks-<version>.tar.gz                  sdist
 #   hopsworks-<version>-py3-none-any.whl        pure Python, for every platform without a native wheel
 #   hopsworks-<version>-cp310-abi3-manylinux_2_28_x86_64.whl
-#                                               the same with hopsworks_common._native, for CPython 3.10+ on Linux x86_64
+#                                               the same with hopsworks_common._native, for CPython 3.11+ on Linux x86_64
 #   SHA256SUMS
 # Every step runs in a container pinned by digest, so the agent needs only bash and docker. The build
 # fails unless pip picks the native wheel for Linux x86_64 and hopsworks_common._native imports from it on the
@@ -31,7 +31,7 @@ OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 # glibc 2.28, the same as hops-deltalake, which the python extra installs.
 MANYLINUX=quay.io/pypa/manylinux_2_28_x86_64@sha256:d9d8d09287b28dfe379b4398704f96753344924da416bbabacbdbf953993a05a
 PYTHON_BUILD=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-PYTHON_OLDEST=python:3.10-slim@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d
+PYTHON_OLDEST=python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
 PYTHON_NEWEST=python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 CACHE_VOLUME=hopsworks-native-wheels-${CACHE_SCOPE:-local}
 

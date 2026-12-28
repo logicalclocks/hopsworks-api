@@ -2,7 +2,7 @@
 
 ## Python
 
-Prerequisites: Python 3.10–3.14, `uv` (recommended) or pip.
+Prerequisites: Python 3.11–3.14, `uv` (recommended) or pip.
 
 ```bash
 uv sync --extra dev --all-groups --project python

@@ -1,6 +1,6 @@
 # hopsworks-native
 
-The `hopsworks` wheel for CPython 3.10 and later on Linux x86_64 carries it as `hopsworks_common._native`, a private module of the package; every other platform installs the pure-Python wheel, which works without it.
+The `hopsworks` wheel for CPython 3.11 and later on Linux x86_64 carries it as `hopsworks_common._native`, a private module of the package; every other platform installs the pure-Python wheel, which works without it.
 
 Native code for the `hopsworks` Python client: the encoding of feature group rows for Kafka, and feature vector reads through the RonDB REST server.
 
@@ -61,7 +61,8 @@ Building needs cmake as well, for the librdkafka it builds from source, and Open
 - `SHA256SUMS`.
 
 pip installs the native wheel where its tags match and the pure wheel elsewhere.
-The script fails unless pip picks the native wheel on Linux x86_64 and `hopsworks_common._native` imports from it on Python 3.10 and 3.14.
+The `cp310` tag names the stable ABI the extension is built for; the SDK itself needs Python 3.11 or later.
+The script fails unless pip picks the native wheel on Linux x86_64 and `hopsworks_common._native` imports from it on Python 3.11 and 3.14.
 The extension is built for Linux x86_64 only, the one platform the Jenkins agents run and can import it on.
 
 | Jenkins job | Branches | Publishes |

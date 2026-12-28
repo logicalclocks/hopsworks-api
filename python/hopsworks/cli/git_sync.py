@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import click
@@ -252,10 +253,6 @@ def _repo_state() -> dict | None:
 
 def _prefs() -> dict:
     try:
-        import tomllib
-    except ImportError:  # pragma: no cover - 3.10 path
-        import tomli as tomllib
-    try:
         with config.CONFIG_PATH.open("rb") as f:
             return tomllib.load(f).get("gitsync", {})
     except (OSError, ValueError):
@@ -264,10 +261,6 @@ def _prefs() -> dict:
 
 def _save_prefs(**updates) -> None:
     """Merge ``updates`` into the ``[gitsync]`` table, preserving everything else."""
-    try:
-        import tomllib
-    except ImportError:  # pragma: no cover - 3.10 path
-        import tomli as tomllib
     try:
         with config._locked():
             try:
@@ -294,10 +287,6 @@ def forget_prefs() -> bool:
     Returns:
         Whether anything was remembered.
     """
-    try:
-        import tomllib
-    except ImportError:  # pragma: no cover - 3.10 path
-        import tomli as tomllib
     with config._locked():
         try:
             with config.CONFIG_PATH.open("rb") as f:
