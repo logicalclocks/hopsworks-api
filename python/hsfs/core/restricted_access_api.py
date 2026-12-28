@@ -13,8 +13,8 @@ Unlike cross-project sharing (see `share_api.py`), this grants access to an
 individual member *within the same project* who otherwise has no feature
 store access at all under the `Feature store restricted` role. The target
 user must already hold that role in the project; the backend rejects the
-grant otherwise. Requires Data Owner role in the project; a 403 is reported
-as a `PermissionError`.
+grant otherwise. Granting and revoking require the Data Owner role in the
+project; a 403 is reported as a `PermissionError`.
 """
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ class RestrictedAccessApi:
             One dict per grant, mirroring the backend payload above.
 
         Raises:
-            PermissionError: If the caller lacks Data Owner in the project.
+            PermissionError: If the caller's role is Feature store restricted.
         """
         _client = client._get_instance()
         path_params = [
@@ -151,8 +151,8 @@ class RestrictedAccessApi:
         except RestAPIError as e:
             if getattr(e.response, "status_code", None) == 403:
                 raise PermissionError(
-                    "Listing restricted feature group access requires the "
-                    f"Data Owner role in project '{_client._project_name}'."
+                    "Your role in project "
+                    f"'{_client._project_name}' cannot list restricted feature group access."
                 ) from e
             raise
         return resp.get("items") or []

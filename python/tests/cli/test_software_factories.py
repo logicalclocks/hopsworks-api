@@ -1580,8 +1580,8 @@ class FakeSemanticLayer:
         class Project:
             id = 7
 
-            def sql(self, metrics, group_by=None):
-                layer.calls.append((metrics, group_by))
+            def sql(self, sql=None, *, saved_query=None):
+                layer.calls.append((sql, saved_query))
                 return layer.compiled
 
             def explore_url(self, metric):
@@ -1599,15 +1599,23 @@ class FakeSemanticLayer:
         return Project()
 
 
-def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run():
+@pytest.mark.parametrize(
+    ("source", "asked"),
+    [
+        (
+            {"sql": "SELECT AGG(revenue) AS revenue FROM orders"},
+            ("SELECT AGG(revenue) AS revenue FROM orders", None),
+        ),
+        ({"saved_query": "revenue_by_month"}, (None, "revenue_by_month")),
+    ],
+    ids=["statement", "saved_query"],
+)
+def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run(
+    source, asked
+):
     program, api, semantic = _dashboard_program(), FakeSuperset(), FakeSemanticLayer()
     program.METRIC_DATASETS = [
-        {
-            "name": "revenue_by_month",
-            "semantic_project": "sales",
-            "metrics": ["revenue"],
-            "group_by": ["metric_time__month"],
-        }
+        {"name": "revenue_by_month", "semantic_project": "sales", **source}
     ]
     program.CHARTS = [{**program.CHARTS[0], "dataset": "revenue_by_month"}]
 
@@ -1619,7 +1627,7 @@ def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run
     )
     assert api.datasets[metric_dataset]["sql"] == "SELECT revenue FROM build_1"
     assert next(iter(api.charts.values()))["datasource_id"] == metric_dataset
-    assert semantic.calls == [(["revenue"], ["metric_time__month"])]
+    assert semantic.calls == [asked]
 
     semantic.compiled = "SELECT revenue FROM build_2"
     program.build(api, "p", semantic)
@@ -1632,7 +1640,11 @@ def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run
 
 def test_two_dashboards_with_the_same_metric_dataset_name_keep_their_own():
     first, api, semantic = _dashboard_program(), FakeSuperset(), FakeSemanticLayer()
-    entry = {"name": "revenue_by_month", "semantic_project": "sales", "metrics": ["r"]}
+    entry = {
+        "name": "revenue_by_month",
+        "semantic_project": "sales",
+        "sql": "SELECT AGG(revenue) AS revenue FROM orders",
+    }
     first.METRIC_DATASETS = [entry]
     first.CHARTS = [{**first.CHARTS[0], "dataset": "revenue_by_month"}]
     second = _dashboard_program()
@@ -1662,7 +1674,7 @@ def test_titles_that_differ_only_in_punctuation_name_different_datasets():
 def test_a_metric_dataset_on_an_unknown_semantic_project_fails_the_run():
     program, api = _dashboard_program(), FakeSuperset()
     program.METRIC_DATASETS = [
-        {"name": "x", "semantic_project": "missing", "metrics": ["m"]}
+        {"name": "x", "semantic_project": "missing", "saved_query": "m"}
     ]
     with pytest.raises(RuntimeError, match="No semantic project named missing"):
         program.build(api, "p", FakeSemanticLayer())
@@ -1671,7 +1683,7 @@ def test_a_metric_dataset_on_an_unknown_semantic_project_fails_the_run():
 SALES_METRICS = {
     "name": "sales_metrics",
     "semantic_project": "sales",
-    "metric": "revenue",
+    "metric": "orders.revenue",
 }
 
 
@@ -1681,7 +1693,7 @@ def _revenue_chart():
         "dataset": "sales_metrics",
         "viz_type": "echarts_timeseries_line",
         "params": {
-            "x_axis": "metric_time__day",
+            "x_axis": "ordered_at",
             "time_grain_sqla": "P1M",
             "metrics": ["revenue"],
         },
@@ -1708,7 +1720,7 @@ def test_a_chart_of_metrics_reads_the_dataset_hopsworks_names_in_its_explore_lin
     assert charts["Revenue"]["datasource_id"] == 51
     assert charts["Revenue"]["datasource_type"] == "table"
     assert json.loads(charts["Revenue"]["params"])["metrics"] == ["revenue"]
-    assert semantic.explored == ["revenue"]
+    assert semantic.explored == ["orders.revenue"]
 
     program.delete(api, "p")
     assert {50, 51} <= set(api.datasets), "Hopsworks' datasets are not the program's"

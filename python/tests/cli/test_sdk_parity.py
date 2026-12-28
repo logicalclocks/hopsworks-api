@@ -25,6 +25,7 @@ from hopsworks_agents.eval.sdk._transport import AgentServingError
 from hopsworks_agents.eval.sdk.agent import Agent
 from hopsworks_common import client, util
 from hopsworks_common.connection import Connection
+from hopsworks_common.core import project_members_api
 from hsfs.constructor.query import Query
 from hsfs.core import arrow_flight_client
 from hsfs.feature import Feature
@@ -459,6 +460,7 @@ def test_single_in_memory_split_uses_the_same_computation_as_the_full_sdk_read(
     stats = Mock()
     monkeypatch.setattr(engine, "_get_training_data", compute)
     monkeypatch.setattr(fv_engine, "_compute_training_dataset_statistics", stats)
+    monkeypatch.setattr(project_members_api, "_my_team_role", lambda: "Data scientist")
     with pytest.raises(ValueError, match="get_train_validation_test_split"):
         view.get_train_test_split(1)
     full = view.get_train_validation_test_split(1, dataframe_type="pandas")

@@ -2751,6 +2751,35 @@ class TestPython:
         assert kwargs["transformation_context"] == {"k": "v"}
         assert kwargs["n_processes"] == 3
 
+    @pytest.mark.parametrize("splits", [{}, {"train": 0.8, "test": 0.2}])
+    @pytest.mark.parametrize(("version", "is_read"), [(1, True), (None, False)])
+    def test_only_an_existing_version_is_a_read(self, mocker, splits, version, is_read):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine.python.Engine._random_split")
+        mocker.patch("hsfs.core.seeded_split._identity")
+        fit = mocker.patch(
+            "hsfs.core.transformation_function_engine.TransformationFunctionEngine._fit_and_transform"
+        )
+        td = training_dataset.TrainingDataset(
+            name="test",
+            version=1,
+            data_format="CSV",
+            featurestore_id=99,
+            splits=splits,
+            id=10,
+        )
+
+        python.Engine()._get_training_data(
+            training_dataset_obj=td,
+            feature_view_obj=mocker.Mock(),
+            query_obj=mocker.Mock(),
+            read_options={},
+            dataframe_type="default",
+            training_dataset_version=version,
+        )
+
+        assert fit.call_args.kwargs["is_read"] is is_read
+
     def test_prepare_transform_split_df_returns_fit_and_transform_result(self, mocker):
         # The split frames are handed to _fit_and_transform as one dictionary;
         # its result is the training data.

@@ -20,6 +20,7 @@ import json
 from hopsworks_apigen import public
 from hopsworks_common import client
 from hopsworks_common import project_member as project_member_mod
+from hopsworks_common.client import exceptions
 
 
 _ROLES = ("Data owner", "Data scientist", "Observer", "Feature store restricted")
@@ -38,6 +39,17 @@ def _project_role_names() -> list[str]:
     path_params = ["project", _client._project_id, "roles"]
     response = _client._send_request("GET", path_params) or {}
     return [item["name"] for item in response.get("items", [])]
+
+
+def _my_team_role() -> str | None:
+    """The caller's base role in the project, or None when the server does not answer."""
+    _client = client._get_instance()
+    path_params = ["project", _client._project_id, "roles", "mine"]
+    try:
+        response = _client._send_request("GET", path_params) or {}
+    except exceptions.RestAPIError:
+        return None
+    return response.get("teamRole")
 
 
 def _resolve_roles(roles: list[str]) -> list[str]:

@@ -285,6 +285,9 @@ public class FeatureGroupApi {
     featureGroup.setLocation(apiFG.getLocation());
     featureGroup.setStatisticsConfig(apiFG.getStatisticsConfig());
     featureGroup.setOnlineTopicName(apiFG.getOnlineTopicName());
+    // A backend that stores no partition key order returns none and created the offline table in feature
+    // order; null makes the writers use that order instead of the requested one.
+    featureGroup.setPartitionKeys(apiFG.getPartitionKeys());
 
     /* if hudi precombine key was not provided and TimeTravelFormat is HUDI, retrieve from backend and set */
     if (hudiPrecombineKey == null) {

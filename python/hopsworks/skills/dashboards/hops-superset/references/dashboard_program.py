@@ -35,15 +35,17 @@ from urllib.parse import parse_qs, urlparse
 
 TITLE = "Customers Overview"
 FEATURE_GROUPS = [{"name": "customers", "version": 1, "format": "delta"}]
-# The caller's dataset of a semantic project's metrics on their own semantic connection
-# (hops-superset/references/semantic_layer.md), such as
-# {"name": "sales_metrics", "semantic_project": "sales", "metric": "revenue"}; a chart names one as its
-# dataset, and reads metrics by name, such as "metrics": ["revenue"].
+# The caller's dataset of the table that holds a semantic project's metric, on their own semantic
+# connection (hops-superset/references/semantic_layer.md), such as
+# {"name": "sales_orders", "semantic_project": "sales", "metric": "orders.revenue"}; a chart names one as
+# its dataset, and reads metrics by name, such as "metrics": ["revenue"].
 SEMANTIC_DATASETS: list[dict] = []
 # Where Superset has no semantic connection (SEMANTIC_DATASETS fails with "use METRIC_DATASETS instead"):
-# datasets over metric queries on the Trino connection, such as
-# {"name": "revenue_by_month", "semantic_project": "sales", "metrics": ["revenue"],
-#  "group_by": ["metric_time__month"]}; a chart names one as its dataset like a feature group.
+# datasets on the Trino connection over the SQL a MetricFlow SQL statement or a saved query compiles to,
+# such as {"name": "revenue_by_month", "semantic_project": "sales",
+#  "sql": "SELECT DATE_TRUNC('month', ordered_at) AS month, AGG(revenue) AS revenue FROM orders GROUP BY 1"}
+# or {"name": "by_country", "semantic_project": "sales", "saved_query": "revenue_by_country"}; a chart
+# names one as its dataset like a feature group.
 METRIC_DATASETS: list[dict] = []
 # The code of SEMANTIC_LAYER_DASHBOARDS_DISABLED: Superset has no semantic connections in this project.
 NO_SEMANTIC_CONNECTION = 600014
@@ -149,15 +151,15 @@ def metric_dataset_name(entry: dict) -> str:
 
 
 def ensure_metric_dataset(api, database_id: int, schema: str, semantic, entry: dict) -> int:
-    """Write the SQL the semantic layer compiles now into the metric query's dataset, creating it if needed."""
+    """Write the SQL the semantic layer compiles now into the entry's dataset, creating it if needed."""
     semantic_project = semantic.get_project(entry["semantic_project"])
     if semantic_project is None:
         raise RuntimeError(f"No semantic project named {entry['semantic_project']}")
-    sql = semantic_project.sql(entry["metrics"], group_by=entry.get("group_by"))
+    sql = semantic_project.sql(entry.get("sql"), saved_query=entry.get("saved_query"))
     for ds in list_all(api, "dataset"):
         if ds.get("table_name") == metric_dataset_name(entry) and ds.get("schema") == schema:
             api.update_dataset(ds["id"], sql=sql)
-            # A changed group-by changes the columns, which Superset reads only on a refresh.
+            # A changed statement can change the columns, which Superset reads only on a refresh.
             api._request("PUT", f"/api/v1/dataset/{ds['id']}/refresh")
             return ds["id"]
     return api.create_dataset(
@@ -166,10 +168,10 @@ def ensure_metric_dataset(api, database_id: int, schema: str, semantic, entry: d
 
 
 def semantic_dataset(semantic, entry: dict) -> int:
-    """The caller's dataset of a semantic project's metrics table, on their own semantic connection.
+    """The caller's dataset of the table that holds the entry's metric, on their own semantic connection.
 
-    Hopsworks creates it, or refreshes its columns, when it makes an Explore link: each metric becomes a saved
-    metric of the dataset and the time columns are marked temporal. The link's form data names the dataset.
+    Hopsworks creates it, or refreshes its columns and metrics, when it makes an Explore link of the metric,
+    `<table>.<field>`. The link's form data names the dataset.
     """
     semantic_project = semantic.get_project(entry["semantic_project"])
     if semantic_project is None:
