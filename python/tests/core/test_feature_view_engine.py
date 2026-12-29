@@ -141,12 +141,6 @@ fg4._feature_store_name = "test_fs4"
 query = fg1.select_all()
 
 
-@pytest.fixture(autouse=True)
-def _own_arrow_flight_client(monkeypatch):
-    # The client is kept for the whole process: one that a test enables would still be there for the next.
-    monkeypatch.setattr(arrow_flight_client, "_arrow_flight_instance", None)
-
-
 class TestFeatureViewEngine:
     def test_save(self, mocker):
         # Arrange

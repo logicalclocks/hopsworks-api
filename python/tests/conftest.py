@@ -24,8 +24,13 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import hopsworks
 import py4j.clientserver
 import pytest
+from hopsworks_common import client, connection
+from hopsworks_common.client import online_store_rest_client
+from hsfs import engine
+from hsfs.core import arrow_flight_client
 
 
 pytest_plugins = [
@@ -41,6 +46,9 @@ os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 # Once a test has started Spark, a py4j thread calls time.sleep(1) in a loop for the rest of the process.
 # With a sleep of its own it does not call the one a later test puts in its place, which would move that test's fake clock.
 py4j.clientserver.time = SimpleNamespace(sleep=time.sleep)
+
+# The engine of a test that names none. Test files also build feature groups when they are imported.
+connection._hsfs_engine_type = "python"
 
 # set hadoop home if on windows
 if os.name == "nt":
@@ -85,16 +93,43 @@ def _environment_is_restored():
     os.chdir(directory)
 
 
+# What a connection, or a test that stands in for one, sets for the whole process.
+_CONNECTION_STATE = [
+    (hopsworks, "_hw_connection"),
+    (client, "_client"),
+    (client, "_connection"),
+    (client, "_kserve_installed"),
+    (client, "_knative_domain"),
+    (client, "_serving_num_instances_limits"),
+    (connection, "_hsfs_engine_type"),
+    (engine, "_engine"),
+    (engine, "_engine_type"),
+    (arrow_flight_client, "_arrow_flight_instance"),
+    (online_store_rest_client, "_online_store_rest_client"),
+]
+
+
 @pytest.fixture(autouse=True)
-def _spark_workers_run_this_interpreter(monkeypatch):
+def _connection_is_restored():
+    """Every test starts without a connection and on the Python engine, whatever the tests before it set."""
+    before = [getattr(module, name) for module, name in _CONNECTION_STATE]
+    yield
+    for (module, name), value in zip(_CONNECTION_STATE, before, strict=True):
+        setattr(module, name, value)
+
+
+# These two do not use monkeypatch: it would be set up before every test's mocker and undone after it.
+# A test that patches with monkeypatch what a fixture mocks with mocker would then leave the mock in place.
+@pytest.fixture(autouse=True)
+def _spark_workers_run_this_interpreter(_environment_is_restored):
     # PySpark reads PYSPARK_PYTHON when a test builds the SparkContext that every later test of the xdist worker shares.
     # Without it the workers run the first python3 on PATH, the runner's system Python (PYTHON_VERSION_MISMATCH), so it is set again before each test in case an earlier test dropped it.
-    monkeypatch.setenv("PYSPARK_PYTHON", sys.executable)
-    monkeypatch.setenv("PYSPARK_DRIVER_PYTHON", sys.executable)
+    os.environ["PYSPARK_PYTHON"] = sys.executable
+    os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
 
 @pytest.fixture(autouse=True)
-def _fastavro_kafka_encoding(monkeypatch):
+def _fastavro_kafka_encoding(_environment_is_restored):
     # Tests of the Kafka insert mock the fastavro row loop, which hopsworks-native would bypass when installed.
     # tests/core/test_kafka_engine_native.py turns it back on.
-    monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "1")
+    os.environ["HOPSWORKS_DISABLE_NATIVE"] = "1"

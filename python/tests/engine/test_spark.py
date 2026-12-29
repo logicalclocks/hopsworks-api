@@ -91,7 +91,6 @@ from pyspark.sql.types import (
 )
 
 
-hopsworks_common.connection._hsfs_engine_type = "spark"
 _PANDAS_UNSUPPORTED_BY_PYSPARK = tuple(
     int(part) for part in pd.__version__.split(".")[:2]
 ) < (2, 2)
