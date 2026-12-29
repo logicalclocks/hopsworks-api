@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING
 
 from hopsworks_common import util
@@ -1078,7 +1078,7 @@ class FeatureMonitoringConfigEngine:
             description=description,
             feature_statistics_configs=feature_statistics_configs,
             job_schedule={
-                "start_date_time": start_date_time or datetime.now(),
+                "start_date_time": start_date_time or datetime.now(timezone.utc),
                 "end_date_time": end_date_time,
                 "cron_expression": cron_expression,
                 "enabled": True,
@@ -1140,7 +1140,7 @@ class FeatureMonitoringConfigEngine:
             feature_monitoring_type=fmc.FeatureMonitoringType.STATISTICS_COMPARISON,
             feature_statistics_configs=[],  # to be appended via the compare_on() method
             job_schedule={
-                "start_date_time": start_date_time or datetime.now(),
+                "start_date_time": start_date_time or datetime.now(timezone.utc),
                 "end_date_time": end_date_time,
                 "cron_expression": cron_expression,
                 "enabled": True,
