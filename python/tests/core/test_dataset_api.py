@@ -598,26 +598,125 @@ class TestDatasetApiChmod:
 
 
 class TestDatasetApiDownload:
+    @pytest.fixture
+    def client(self, mocker):
+        client = mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance"
+        ).return_value
+        response = client._send_request.return_value
+        response.__enter__.return_value = response
+        response.iter_content.return_value = [b"new"]
+        return client
+
+    @pytest.fixture
+    def destination(self, tmp_path):
+        """A local directory with a file, and a subdirectory named as the remote one."""
+        (tmp_path / "Resources").mkdir()
+        (tmp_path / "Resources" / "nested.txt").write_bytes(b"old")
+        (tmp_path / "a.csv").write_bytes(b"old")
+        return tmp_path
+
+    @staticmethod
+    def _files(directory):
+        return {
+            file.relative_to(directory).as_posix(): file.read_bytes()
+            for file in directory.rglob("*")
+            if file.is_file()
+        }
+
+    @pytest.mark.parametrize("overwrite", [True, False])
+    @pytest.mark.parametrize("in_working_directory", [True, False])
     @pytest.mark.parametrize(
         "path, metadata",
         [
-            # A top-level dataset: its metadata has no inode attributes.
-            ("Resources", {"datasetType": "DATASET", "attributes": {}}),
-            ("Resources/my_dir", {"attributes": {"dir": True}}),
+            ("Resources", {"datasetType": "DATASET"}),
+            ("Resources/", {"datasetType": "DATASET"}),
+            ("Models/Resources", {"attributes": {"dir": True, "size": 0}}),
+            ("Models/Resources/", {"attributes": {"dir": True, "size": 0}}),
         ],
     )
-    def test_a_directory_cannot_be_downloaded(self, mocker, tmp_path, path, metadata):
-        client_instance = MagicMock()
-        mocker.patch(
-            "hopsworks_common.core.dataset_api.client._get_instance",
-            return_value=client_instance,
-        )
+    def test_a_directory_is_refused_and_removes_nothing(
+        self,
+        mocker,
+        monkeypatch,
+        client,
+        destination,
+        path,
+        metadata,
+        in_working_directory,
+        overwrite,
+    ):
         mocker.patch.object(DatasetApi, "_get", return_value=metadata)
+        monkeypatch.chdir(destination)
+        before = self._files(destination)
 
         with pytest.raises(DatasetException, match=f"{path} is a directory"):
-            DatasetApi().download(path, str(tmp_path))
+            DatasetApi().download(
+                path,
+                None if in_working_directory else str(destination),
+                overwrite=overwrite,
+            )
 
-        client_instance._send_request.assert_not_called()
+        assert self._files(destination) == before
+        client._send_request.assert_not_called()
+
+    # A file path with a trailing slash has no name of its own, so it resolves to the destination itself.
+    @pytest.mark.parametrize("path", ["Models/Resources", "Models/a.csv/"])
+    def test_a_file_does_not_replace_a_local_directory(
+        self, mocker, client, destination, path
+    ):
+        mocker.patch.object(
+            DatasetApi, "_get", return_value={"attributes": {"dir": False, "size": 3}}
+        )
+        before = self._files(destination)
+
+        with pytest.raises(IsADirectoryError):
+            DatasetApi().download(path, str(destination), overwrite=True)
+
+        assert self._files(destination) == before
+
+    def test_a_failed_metadata_lookup_keeps_the_local_file(
+        self, mocker, client, destination
+    ):
+        mocker.patch.object(
+            DatasetApi, "_get", side_effect=_make_rest_api_error(110011, 404)
+        )
+        before = self._files(destination)
+
+        with pytest.raises(RestAPIError):
+            DatasetApi().download("Models/a.csv", str(destination), overwrite=True)
+
+        assert self._files(destination) == before
+
+    def test_a_refused_download_keeps_the_local_file(self, mocker, client, destination):
+        mocker.patch.object(
+            DatasetApi, "_get", return_value={"attributes": {"dir": False, "size": 3}}
+        )
+        client._send_request.side_effect = _make_rest_api_error(110050, 403)
+        before = self._files(destination)
+
+        with pytest.raises(RestAPIError):
+            DatasetApi().download("Models/a.csv", str(destination), overwrite=True)
+
+        assert self._files(destination) == before
+
+    def test_an_existing_file_is_replaced_only_with_overwrite(
+        self, mocker, client, destination
+    ):
+        mocker.patch.object(
+            DatasetApi, "_get", return_value={"attributes": {"dir": False, "size": 3}}
+        )
+        before = self._files(destination)
+
+        with pytest.raises(OSError, match="set overwrite=True"):
+            DatasetApi().download("Models/a.csv", str(destination))
+        assert self._files(destination) == before
+
+        downloaded = DatasetApi().download(
+            "Models/a.csv", str(destination), overwrite=True
+        )
+        assert downloaded == str(destination / "a.csv")
+        assert self._files(destination) == {**before, "a.csv": b"new"}
 
 
 class _FakeDatasets:

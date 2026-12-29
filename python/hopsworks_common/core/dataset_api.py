@@ -21,7 +21,6 @@ import logging
 import math
 import os
 import posixpath
-import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -106,6 +105,7 @@ class DatasetApi:
 
         Raises:
             hopsworks.client.exceptions.DatasetException: If the path is a directory.
+            OSError: If the local file exists and overwrite is not set to `True`, or if the local destination is a directory.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         _client = client._get_instance()
@@ -131,16 +131,6 @@ class DatasetApi:
         if os.path.isdir(local_path):
             local_path = os.path.join(local_path, os.path.basename(path))
 
-        if overwrite:
-            if os.path.isfile(local_path):
-                os.remove(local_path)
-            elif os.path.isdir(local_path):
-                shutil.rmtree(local_path)
-        elif os.path.exists(local_path):
-            raise OSError(
-                f"{local_path} already exists, set overwrite=True to overwrite it"
-            )
-
         metadata = self._get(path)
         # A top-level dataset is a directory, and its metadata has no inode attributes.
         if "datasetType" in metadata or metadata["attributes"].get("dir"):
@@ -148,13 +138,24 @@ class DatasetApi:
                 f"{path} is a directory, and only files can be downloaded. "
                 "Zip it first with zip(), then download the zip file."
             )
+
+        if os.path.isdir(local_path):
+            raise IsADirectoryError(
+                f"{local_path} is a directory, and a downloaded file cannot replace it"
+            )
+        if not overwrite and os.path.exists(local_path):
+            raise OSError(
+                f"{local_path} already exists, set overwrite=True to overwrite it"
+            )
+
         file_size = int(metadata["attributes"]["size"])
-        with (
-            _client._send_request(
-                "GET", path_params, query_params=query_params, stream=True
-            ) as response,
-            open(local_path, "wb") as f,
-        ):
+        response = _client._send_request(
+            "GET", path_params, query_params=query_params, stream=True
+        )
+        # Only now that the server has answered, so a failed request keeps the local file.
+        if os.path.isfile(local_path):
+            os.remove(local_path)
+        with response, open(local_path, "wb") as f:
             pbar = None
             try:
                 pbar = tqdm(
