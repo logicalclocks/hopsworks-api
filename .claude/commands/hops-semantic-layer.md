@@ -1,5 +1,5 @@
 ---
-description: Hopsworks semantic layer builder. Builds the semantic layer blueprint that system.yaml describes, from its generator program to offline Delta feature groups, the dbt project registered and compiled as a semantic project whose metric totals reconcile with SQL over the tables, a chat app that turns questions into metric queries through an LLM, and the daily job. Phases can be run alone.
+description: Hopsworks semantic layer builder. Builds the semantic layer blueprint that system.yaml describes, from its generator program to offline Delta feature groups, the metric definitions registered and compiled as a semantic project whose metric totals reconcile with SQL over the tables, a chat app that turns questions into metric queries through an LLM, and the daily job. Phases can be run alone.
 argument-hint: "[<slug>] [code|backfill|semantic|verify|app|schedule]"
 ---
 
@@ -11,6 +11,10 @@ Already known, no need to look again before the first question:
 - Feature groups: !`hops fg list 2>&1 | head -40`
 - Semantic projects: !`hops semantic list 2>&1 | head -20`
 - Python environments: !`hops env list 2>&1 | head -20`
+- Your role in each project, `*` marking this one: !`hops project list 2>&1 | head -20`
+
+**Data owners only.** Check this first, before any phase or change request: the app phase creates the chat app with `--semantic-access`, which only a Data owner of the project can turn on.
+When your role in this project is not `Data owner`, change nothing and reply that only a Data owner of the project `<project>` can build this semantic layer, because its chat app queries the semantic layer as each member who opens it, and that a Data owner of the project builds it; then stop.
 
 ## Dispatch
 
@@ -29,7 +33,7 @@ Find a skill at `.claude/skills/<name>/` in the repository, else `~/.claude/skil
 
 - **Change requests.** A `changes` entry with `status: pending` in `system.yaml` is a change the Factory recorded: before anything else, carry out each, oldest first, following its `instructions` with its `answers`, then set its `status: done` and `finished` (UTC), or `status: failed` with a `reason`, and commit `[<slug>] <label>`. Delete a job or a feature group only with `hops factory system delete-assets <slug> --job <name> --table <name>:<version>`, before removing it from `system.yaml`.
 - **system.yaml is the record.** Set `layer.status` to `building` when you start and `built` or `failed` when you end; set each phase's `status`, `started` and `finished` (UTC, from `date -u`) as it runs, and `progress.now` to one line on what you are doing. The Factory reads it every few seconds.
-- **The blueprint is given.** The generator, its tests, the dbt project and the app were copied from the hops-analytics references. Run them as they are; change one only to fix a failure, recording the fix and why in `decisions`.
+- **The blueprint is given.** The generator, its tests, the metric definitions and the app were copied from the hops-analytics references. Run them as they are; change one only to fix a failure, recording the fix and why in `decisions`.
 - **Ask, never guess.** When a feature group the generator writes, the semantic project or the app already exists and was not made by this layer, or a Python environment is missing, ask with `AskUserQuestion` (one call, up to four questions, two to four concrete options each with the recommended one first). Record every answer and every choice you make yourself in `decisions` (`at`, `by: user` or `by: claude`, `what`, `why`).
 - **Commit each phase** in the layer's git work tree: `[<slug>] <phase>: <what>`, `system.yaml` with the code.
 - **The repository.** A `layer.repo.url` of `local` keeps the code in Hopsworks only: commit as below, never add a remote, `gh repo create` or push.
@@ -62,32 +66,34 @@ Record each in `outputs.tables` (`name`, `version`, `cadence`, `primary_key`, `e
 
 ### semantic
 
-The cumulative and year-over-year metrics need the day time spine: unless `hops fg list` shows `time_spine_day`, write it with `hops semantic time-spine create --start <semantic_project.time_spine.start> --end <semantic_project.time_spine.end>`.
-Register the dbt project in `semantic_project.path` as the semantic project `semantic_project.name`: `hops semantic create <name> --path "$(pwd)/<semantic_project.path>"`, then `hops semantic compile <name> --wait`.
+The metrics are `knowledge:` YAML and the saved queries `.sql` files in `semantic_project.path`, over the feature groups the generator writes.
+Register that directory as the semantic project `semantic_project.name`: `hops semantic create <name> --path "$(pwd)/<semantic_project.path>"`, then `hops semantic compile <name> --wait`.
 An `INVALID` build lists each issue at its file and line: fix the definitions, record why in `decisions`, and compile again.
-Then `hops semantic test <name>`, which runs every metric once on Trino and exits 1 on any failure.
+Then `hops semantic test <name>`, which runs every metric once on Trino, compiles every saved query and exits 1 on any failure.
 Record `outputs.semantic_project` (`name`, `id` from `hops --json semantic show <name>`, the serving `build`, the number of `metrics` from `hops semantic metrics <name>`, and `created: true` when a build of this layer created it).
 
 ### verify
 
-For each metric in `reconcile`, query its total over all time (`hops semantic query <name> --metrics <metric> -o json`) and run its SQL on Trino (`hops trino query --catalog delta --schema <project>_featurestore "<sql>"`); the two must be equal, to the cent for money.
+For each metric in `reconcile`, named `<table>.<field>`, query its total over all time (`hops semantic query <name> "SELECT AGG(<field>) AS total FROM <table>" -o json`) and run its SQL on Trino (`hops trino query --catalog delta --schema <project>_featurestore "<sql>"`); the two must be equal, to the cent for money.
 Record each in `outputs.reconciled` (`metric`, `semantic`, `sql`, `match`); a mismatch is a defect in the definitions or the generator: find it, fix it, and verify again.
-Then run the saved queries (`hops semantic saved-queries <name>`, then `hops semantic query <name> --saved-query <saved query> --limit 5`) and two of the app's example questions by hand, as metric queries (`app/app.json`, `examples`), checking that each returns rows and that the year-over-year growth for the last full month is about 0.3, the generator's trend.
+Then run the saved queries (`hops semantic saved-queries <name>`, then `hops semantic query <name> --saved-query <saved query> -o csv | head -3`, its header and first two rows) and two of the app's example questions by hand, as MetricFlow SQL (`app/app.json`, `examples`), checking that each returns rows and that the year-over-year growth for the last full month is about 0.3, the generator's trend.
 
 ### app
 
 The chat app's LLM is a model of the project's LLM gateway, which Hopsworks gives the app and the app calls with its own serving key: never ask for an endpoint or an API key, and set no account variable.
 `app.llm` in `system.yaml` is the form's pick: `{source: DEFAULT}`, or no `llm` at all, for the project default model, which an app follows without being told, and otherwise `{source, id}` as `ModelServing.get_llm_models()` lists it, which the app is created with as `--llm <source>:<id>`.
-Before deploying, run the app here and smoke-test it: `uv pip install -r <app.path>/app-requirements.txt` when a package is missing, `APP_PORT=18080 python <app.path>/app.py &` (a Terminal's own server holds 8080), then with `curl` on `http://localhost:18080`: `/health` answers, `/api/catalog` lists the semantic project's metrics, and `/api/run` with `{"query": {"metrics": ["revenue"], "group_by": ["metric_time__month"]}}` returns rows; stop it afterwards.
-A deployed app is given the gateway's address and its model in `HOPSWORKS_LLM_OPENAI_BASE_URL` and `HOPSWORKS_LLM_MODEL`; a Terminal is not, so export both before the run here: `export HOPSWORKS_LLM_OPENAI_BASE_URL="$(python -c "import hopsworks; print(hopsworks.login().get_model_serving().get_openai_url() or '')" | tail -1)" HOPSWORKS_LLM_MODEL=default`, and when `app.llm` names another model, the `gateway_url` and `gateway_name` `get_llm_models()` lists for it in place of that URL and `default`, since a `SHARED` model is served by its owner's gateway.
-`/api/catalog` then says whether the model is usable (`llm.configured`, and `llm.problem` when it is not). When it is, `/api/ask` with one example question returns `"kind": "answer"`.
-When it is not, go on, since the app's Build a query form works without an LLM, and say in the report what `llm.problem` says and who fixes it: a cluster administrator publishes the LLM gateway, and a Data owner sets the project default model or registers a provider in the project settings, under LLM Gateway; the app then answers questions within five minutes, with no restart.
+Before deploying, run the app here and smoke-test it: `uv pip install -r <app.path>/app-requirements.txt` when a package is missing, `APP_PORT=18080 python <app.path>/app.py &` (a Terminal's own server holds 8080), then with `curl` on `http://localhost:18080`: `/health` answers, and `/api/catalog` answers 401, since a request that did not come through the Hopsworks proxy has no member to read the data as; stop it afterwards.
 Deploy the app from this directory, as **hops-app** says for a custom app, after looking for it with `hops app info <app.name>`.
-When there is no app of that name, create it with its path relative to the project (the terminal's `/hopsfs/` mount is the project's root, and an app path is not read through it): `hops app create <app.name> --path "${PWD#/hopsfs/}/<app.path>/app.py" --app-kind custom --entrypoint-command "python app.py" --app-port 8080 --readiness-probe-path /health --environment <app.environment> --start`, with `--llm <source>:<id>` when `app.llm` names a model other than the default, adding `app-requirements.txt` to the environment only when **hops-app**'s reuse rule says the environment lacks them.
-When there is one and `outputs.app` records it as this layer's, update it: run the same `hops app create` with `--overwrite` and without `--start`, so it takes this build's path, environment and LLM, then restart it on the files just written, by the state `hops app info` shows: `hops app start <app.name>` when its run has ended (`STOPPED`, `FINISHED`, `KILLED`, `FAILED` or another failure such as `INITIALIZATION_FAILED`), and `hops app redeploy <app.name>` in any other state, such as `RUNNING`, `IDLE` or `REDEPLOYING` (start refuses an app whose run has not ended, and redeploy one whose run has).
+When there is no app of that name, create it with its path relative to the project (the terminal's `/hopsfs/` mount is the project's root, and an app path is not read through it): `hops app create <app.name> --path "${PWD#/hopsfs/}/<app.path>/app.py" --app-kind custom --entrypoint-command "python app.py" --app-port 8080 --readiness-probe-path /health --semantic-access --environment <app.environment> --start`, with `--llm <source>:<id>` when `app.llm` names a model other than the default, adding `app-requirements.txt` to the environment only when **hops-app**'s reuse rule says the environment lacks them.
+`--semantic-access` has the proxy hand the app each member's semantic layer token, and the app queries as that member; only a Data owner of the project can turn it on. Never leave it out, and never change the app to query with its own login: each member sees what they can read themselves.
+When there is one and `outputs.app` records it as this layer's, update it: run the same `hops app create` with `--overwrite` and without `--start`, so it takes this build's path, environment, LLM and semantic access, then restart it on the files just written, by the state `hops app info` shows: `hops app start <app.name>` when its run has ended (`STOPPED`, `FINISHED`, `KILLED`, `FAILED` or another failure such as `INITIALIZATION_FAILED`), and `hops app redeploy <app.name>` in any other state, such as `RUNNING`, `IDLE` or `REDEPLOYING` (start refuses an app whose run has not ended, and redeploy one whose run has).
 When there is one that `outputs.app` does not record as this layer's, it is not this layer's to replace: never create it again with `--overwrite`, and never start, redeploy or stop it; follow the user's answer from the code phase, or ask as the rules say, and when the user picks another name, set `app.name` to it and deploy under that name.
 `--start`, `hops app start` and `hops app redeploy` return once the readiness probe on `/health` passes; check that it serves with `hops app info <app.name>` (`kubectl port-forward` is refused in a Hopsworks terminal).
 When it fails, read `hops app logs <app.name>`, fix the cause, and start or redeploy it by its state, as above.
+Once it serves, ask it as yourself through the proxy, as `hops-analytics/references/semantic-app-check.md` shows: its catalog lists the semantic project's tables, `/api/run` returns rows and `/api/ask` answers.
+A 401 saying the app answers only project members means it lacks `--semantic-access`: create it again with `--overwrite`, as above; any other 401 is your session's: log in again.
+`llm.configured` in the app's `/api/catalog` answer says whether the model is usable, and `llm.problem` why not.
+When it is not, go on, since the app's Build a query form works without an LLM, and say in the report what `llm.problem` says and who fixes it: a cluster administrator publishes the LLM gateway, and a Data owner sets the project default model or registers a provider in the project settings, under LLM Gateway; the app then answers questions within five minutes, with no restart.
 Record `outputs.app` (`name`, `id` from `hops --json app info <app.name>`, `url` from `hops app url <app.name>`, and `created: true` when a build of this layer created it).
 
 ### schedule

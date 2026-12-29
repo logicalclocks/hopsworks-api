@@ -1,0 +1,216 @@
+# The clickstream semantic layer: traffic, conversion and sales of a web shop. It is defined on the
+# three fact tables clickstream.py keeps current, one row per key, and never on the bronze tables:
+# those hold clicks delivered twice and every earlier version of an order, so a metric on them
+# counts things more than once.
+#
+# Sales are in EUR and count an order on the day it was placed, by its latest status. An order that
+# was cancelled or returned counts in no sales metric, so a past day changes when an order of it does.
+# The purchases of a session are clicks on the confirmation page; the data does not link them to orders.
+#
+# A ratio divides by NULLIF(..., 0), so a group without the denominator answers NULL, and casts a
+# count to DOUBLE, since Trino divides two integers as integers.
+knowledge:
+  datasets:
+    - name: sessions
+      label: Sessions
+      description: >-
+        One row per browsing session, with its events of each type. device is mobile, desktop or
+        tablet; country the visitor's ISO 3166 code, from the IP address; referrer direct, google,
+        instagram, newsletter, tiktok or affiliate; visitor customer when logged in, else anonymous.
+      source: ref('clickstream_fct_sessions')
+      meta: {hopsworks: {version: 1}}
+      primary_key: [session_id]
+      calculations:
+        - name: sessions
+          label: Sessions
+          description: Browsing sessions, counted when they start.
+          expr: COUNT(*)
+        - name: visitors
+          label: Visitors
+          description: Distinct browsers, by the cookie id.
+          expr: COUNT(DISTINCT anonymous_id)
+        - name: page_view_count
+          label: Page views
+          description: Views of pages other than product pages.
+          expr: SUM(page_views)
+        - name: click_count
+          label: Clicks
+          description: Events of every type, each counted once however often it was delivered.
+          expr: SUM(clicks)
+        - name: clicks_per_session
+          label: Clicks per session
+          expr: CAST(AGG(click_count) AS DOUBLE) / NULLIF(AGG(sessions), 0)
+        - name: session_seconds
+          label: Time in sessions
+          description: Seconds from each session's first event to its last, added up.
+          expr: SUM(duration_s)
+        - name: average_session_seconds
+          label: Average session duration
+          description: Seconds from a session's first event to its last, on average.
+          expr: AGG(session_seconds) / NULLIF(AGG(sessions), 0)
+        # Conversion: the sessions that reached each step, and their share of all sessions
+        - name: product_view_sessions
+          label: Sessions with a product view
+          expr: COUNT(*) FILTER (WHERE product_views > 0)
+        - name: cart_sessions
+          label: Sessions with an add to cart
+          expr: COUNT(*) FILTER (WHERE add_to_carts > 0)
+        - name: checkout_sessions
+          label: Sessions with a checkout
+          expr: COUNT(*) FILTER (WHERE checkouts > 0)
+        - name: purchase_sessions
+          label: Sessions with a purchase
+          expr: COUNT(*) FILTER (WHERE purchases > 0)
+        - name: cart_rate
+          label: Cart rate
+          description: Share of sessions that put a product in the cart, from 0 to 1.
+          expr: CAST(AGG(cart_sessions) AS DOUBLE) / NULLIF(AGG(sessions), 0)
+        - name: checkout_rate
+          label: Checkout rate
+          description: Share of sessions that began a checkout, from 0 to 1.
+          expr: CAST(AGG(checkout_sessions) AS DOUBLE) / NULLIF(AGG(sessions), 0)
+        - name: conversion_rate
+          label: Conversion rate
+          description: Share of sessions that ended in a purchase, from 0 to 1.
+          expr: CAST(AGG(purchase_sessions) AS DOUBLE) / NULLIF(AGG(sessions), 0)
+
+    - name: product_activity
+      label: Product activity
+      description: One row per product and hour, with its views and cart events.
+      source: ref('clickstream_fct_product_activity')
+      meta: {hopsworks: {version: 1}}
+      primary_key: [product_id, hour]
+      calculations:
+        - name: product_view_count
+          label: Product views
+          expr: SUM(views)
+        - name: add_to_cart_count
+          label: Adds to cart
+          expr: SUM(add_to_carts)
+        - name: view_to_cart_rate
+          label: View to cart rate
+          description: Adds to cart per product view, from 0.
+          expr: CAST(AGG(add_to_cart_count) AS DOUBLE) / NULLIF(AGG(product_view_count), 0)
+
+    - name: order_lines
+      label: Order lines
+      description: >-
+        One row per product in an order, with the order's latest status: placed, paid, shipped,
+        delivered, cancelled or returned. payment_method is card, paypal, klarna or apple_pay;
+        customer_segment new, regular, loyal or vip; category shoes, apparel, electronics, home,
+        beauty or sports. Group by order_ts, or by order_date for the trailing and week-over-week
+        metrics.
+      source: ref('clickstream_fct_order_lines')
+      meta: {hopsworks: {version: 1}}
+      primary_key: [order_id, line_number]
+      calculations:
+        - name: order_date
+          label: Order date
+          description: The day the order was placed (UTC).
+          expr: CAST(order_ts AS DATE)
+        - name: revenue
+          label: Revenue
+          description: Value of the orders placed and neither cancelled nor returned, in EUR.
+          expr: SUM(amount) FILTER (WHERE status NOT IN ('cancelled', 'returned'))
+        - name: units_sold
+          label: Units sold
+          description: Units in orders neither cancelled nor returned.
+          expr: SUM(quantity) FILTER (WHERE status NOT IN ('cancelled', 'returned'))
+        - name: orders
+          label: Orders
+          description: Orders placed and neither cancelled nor returned.
+          expr: COUNT(DISTINCT order_id) FILTER (WHERE status NOT IN ('cancelled', 'returned'))
+        - name: all_orders
+          label: All orders
+          description: Every order placed, the cancelled and returned ones included.
+          expr: COUNT(DISTINCT order_id)
+        - name: cancelled_orders
+          label: Cancelled orders
+          expr: COUNT(DISTINCT order_id) FILTER (WHERE status = 'cancelled')
+        - name: returned_orders
+          label: Returned orders
+          expr: COUNT(DISTINCT order_id) FILTER (WHERE status = 'returned')
+        - name: buyers
+          label: Buyers
+          description: Distinct customers with an order neither cancelled nor returned.
+          expr: COUNT(DISTINCT customer_id) FILTER (WHERE status NOT IN ('cancelled', 'returned'))
+        - name: average_order_value
+          label: Average order value
+          description: Revenue per order, in EUR.
+          expr: AGG(revenue) / NULLIF(AGG(orders), 0)
+        - name: revenue_per_buyer
+          label: Revenue per buyer
+          description: Revenue per distinct buyer, in EUR.
+          expr: AGG(revenue) / NULLIF(AGG(buyers), 0)
+        - name: cancellation_rate
+          label: Cancellation rate
+          description: Cancelled orders as a share of all orders, from 0 to 1.
+          expr: CAST(AGG(cancelled_orders) AS DOUBLE) / NULLIF(AGG(all_orders), 0)
+        - name: return_rate
+          label: Return rate
+          description: Returned orders as a share of all orders, from 0 to 1.
+          expr: CAST(AGG(returned_orders) AS DOUBLE) / NULLIF(AGG(all_orders), 0)
+        # Trends: each window reads the days before, so group these by order_date
+        - name: revenue_trailing_7d
+          label: Revenue, trailing 7 days
+          description: Revenue over the 7 days up to each day, in EUR; group it by order_date.
+          expr: >-
+            SUM(AGG(revenue)) OVER (
+              PARTITION BY EXCLUDING order_date
+              ORDER BY order_date
+              RANGE BETWEEN INTERVAL '6' DAY PRECEDING AND CURRENT ROW)
+        - name: revenue_growth_wow
+          label: Revenue growth, week over week
+          description: >-
+            Revenue against the same day 7 days earlier, as a share (0.1 is 10% growth); group it
+            by order_date.
+          expr: >-
+            AGG(revenue) / NULLIF(SUM(AGG(revenue)) OVER (
+              PARTITION BY EXCLUDING order_date
+              ORDER BY order_date
+              RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND INTERVAL '7' DAY PRECEDING), 0) - 1
+
+  constellations:
+    - name: traffic_and_sales
+      label: Traffic and sales
+      description: >-
+        Sessions and orders side by side, by the time they started or were placed, for the metrics
+        that divide one by the other. Group by occurred_at only: sessions and orders share no other
+        field.
+      roles:
+        - {name: occurred_at, label: Time, datatype: TIMESTAMP}
+      facts:
+        - dataset: sessions
+          roles:
+            - {name: occurred_at, expr: started_at}
+        - dataset: order_lines
+          roles:
+            - {name: occurred_at, expr: order_ts}
+      metrics:
+        - name: sessions
+          label: Sessions
+          description: Browsing sessions, counted when they start.
+          expr: AGG(sessions.sessions)
+        - name: purchase_sessions
+          label: Sessions with a purchase
+          expr: AGG(sessions.purchase_sessions)
+        - name: conversion_rate
+          label: Conversion rate
+          description: Share of sessions that ended in a purchase, from 0 to 1.
+          expr: AGG(sessions.conversion_rate)
+        - name: orders
+          label: Orders
+          description: Orders placed and neither cancelled nor returned.
+          expr: AGG(order_lines.orders)
+        - name: revenue
+          label: Revenue
+          description: Value of the orders placed and neither cancelled nor returned, in EUR.
+          expr: AGG(order_lines.revenue)
+        - name: average_order_value
+          label: Average order value
+          description: Revenue per order, in EUR.
+          expr: AGG(order_lines.average_order_value)
+        - name: revenue_per_session
+          label: Revenue per session
+          description: Revenue of the orders placed in a period per session started in it, in EUR.
+          expr: AGG(revenue) / NULLIF(AGG(sessions), 0)

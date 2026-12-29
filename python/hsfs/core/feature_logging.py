@@ -66,6 +66,8 @@ class LoggingMetaData:
     """Class that holds the data for feature logging."""
 
     def __init__(self):
+        # The version whose statistics transformed the features.
+        self.training_dataset_version: int | None = None
         self.untransformed_features: list[list[Any]] | None = []
         self.transformed_features: list[list[Any]] = []
         self.serving_keys: list[dict[str, Any]] = []
@@ -75,7 +77,8 @@ class LoggingMetaData:
 
     def __repr__(self):
         return (
-            f"LoggingMetaData(untransformed_features={self.untransformed_features}, \n"
+            f"LoggingMetaData(training_dataset_version={self.training_dataset_version}, \n"
+            f"untransformed_features={self.untransformed_features}, \n"
             f"transformed_features={self.transformed_features}, \n"
             f"serving_keys={self.serving_keys}, \n"
             f"request_parameters={self.request_parameters}, \n"

@@ -2562,6 +2562,60 @@ class TestChatStream:
         assert tool.name == "lookup" and tool.failed
 
 
+class TestTheTurnsState:
+    """`state` reaches the agent's handler as `request.state`, on either route, apart from `context`."""
+
+    STATE = {"ontology_session": "s-1"}
+
+    @staticmethod
+    def handler():
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+        from hopsworks_agents.protocol import AgentApp
+
+        seen = []
+        app = AgentApp()
+
+        @app.chat
+        def chat(request):
+            seen.append((request.state, request.context))
+            return "ok"
+
+        return TestClient(app), seen
+
+    def test_chat_sends_it_in_the_request(self):
+        _, agent7, session = agent(
+            MANIFEST,
+            Reply({"conversation_id": "c", "message": {"content": []}}),
+            Reply({"conversation_id": "c", "message": {"content": []}}),
+        )
+        agent7.chat("q")
+        assert "state" not in session.sent[1][3]
+
+        agent7.chat("q", state=self.STATE, context={"k": 1})
+        body = session.sent[2][3]
+        assert body["state"] == self.STATE and body["context"] == {"k": 1}
+        client, seen = self.handler()
+        assert client.post("/v1/chat", json=body).status_code == 200
+        assert seen == [(self.STATE, {"k": 1})]
+
+    def test_chat_stream_sends_it_in_the_run_not_its_forwarded_props(self):
+        _, agent7, session = agent(
+            MANIFEST,
+            Reply(lines=sse(started(), finished())),
+            Reply(lines=sse(started(), finished())),
+        )
+        agent7.chat_stream("q")
+        assert "state" not in session.sent[1][3]
+
+        agent7.chat_stream("q", state=self.STATE)
+        body = session.sent[2][3]
+        assert body["state"] == self.STATE and body["forwardedProps"] == {}
+        client, seen = self.handler()
+        assert client.post("/v1/run", json=body).status_code == 200
+        assert seen == [(self.STATE, {})]
+
+
 class TestModels:
     def test_timestamps_read_as_the_api_sends_them(self):
         assert as_datetime("2026-09-10T08:00:00Z") == datetime(

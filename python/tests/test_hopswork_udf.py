@@ -42,7 +42,7 @@ class TestHopsworksUdf:
 
         assert (
             str(exception.value)
-            == "Ivalid execution mode `invalid` for UDF. Please use `default`, `python` or `pandas` instead."
+            == "Invalid execution mode `invalid` for UDF. Please use `default`, `python`, `pandas` or `arrow` instead."
         )
 
     def test_udf_creation_default_execution_mode(self):
@@ -1852,7 +1852,7 @@ class TestTransformationContextIsRequestLocal:
         with hopsworks_udf._serving_transformation_context({"scope": "request"}):
             pass
 
-        assert function._transformation_context == {}
+        assert function._static_context.variables == {}
 
     def test_an_empty_request_context_falls_back_to_the_object(self):
         function = self._udf()

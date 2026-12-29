@@ -97,6 +97,16 @@ class ServingKey:
             return self._prefix + self._feature_name
         return self._join_on
 
+    def _value_in(self, entry: dict[str, Any]) -> Any:
+        """Value of this key in a lookup entry, under its required name or else its feature name.
+
+        The required name wins whenever the entry has it, also with a value such as `0` or `""`.
+        Returns `None` when the entry has neither name.
+        """
+        if self.required_serving_key in entry:
+            return entry[self.required_serving_key]
+        return entry.get(self._feature_name)
+
     @public
     @property
     def feature_name(self) -> str:

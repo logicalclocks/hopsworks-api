@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -25,9 +26,45 @@ def _load(name: str):
 cs = _load("clickstream")
 dash = _load("clickstream_dashboard")
 END = datetime(2026, 10, 7)
-SEMANTIC = yaml.safe_load((LAYER / "dbt/models/clickstream.yml").read_text())
+MODELS = LAYER / "semantic" / "models"
+KNOWLEDGE = yaml.safe_load((MODELS / "clickstream.yml").read_text())["knowledge"]
+DATASETS = {d["name"]: d for d in KNOWLEDGE["datasets"]}
+CONSTELLATIONS = {c["name"]: c for c in KNOWLEDGE.get("constellations") or []}
+SAVED = sorted((MODELS / "saved").glob("*.sql"))
 # The reference keeps its tables and reconcile checks in bronze.yaml, a layer built from it in system.yaml.
 SPEC = next(p for p in (LAYER / "bronze.yaml", LAYER / "system.yaml") if p.exists())
+# In these definitions SQL words are upper case, so the lower case words of an expression are names.
+_NAMES = re.compile(r"\b[a-z_][a-z0-9_]*\b")
+_AGGREGATE = re.compile(r"\b(SUM|COUNT|AVG|MIN|MAX|AGG)\(")
+
+
+def _names(expr: str) -> set[str]:
+    return set(_NAMES.findall(re.sub(r"'[^']*'", "", expr)))
+
+
+def _features(dataset: dict) -> set[str]:
+    table = re.fullmatch(r"ref\('clickstream_(\w+)'\)", dataset["source"]).group(1)
+    return set(cs.TABLES[table]["features"])
+
+
+def _metrics(table: str) -> set[str]:
+    if table in DATASETS:
+        calculations = DATASETS[table].get("calculations") or []
+        return {c["name"] for c in calculations if _AGGREGATE.search(c["expr"])}
+    return {m["name"] for m in CONSTELLATIONS[table]["metrics"]}
+
+
+def _fields(table: str) -> set[str]:
+    """What a query groups and filters a table by: a dataset's columns and scalar calculations, a constellation's roles."""
+    if table in DATASETS:
+        dataset = DATASETS[table]
+        scalar = {
+            c["name"]
+            for c in dataset.get("calculations") or []
+            if not _AGGREGATE.search(c["expr"])
+        }
+        return _features(dataset) | scalar
+    return {r["name"] for r in CONSTELLATIONS[table]["roles"]}
 
 
 @pytest.fixture(scope="module")
@@ -110,44 +147,80 @@ def test_a_later_version_is_not_read_as_of_an_earlier_time():
     ]
 
 
-def test_every_model_reads_a_fact_table_with_the_columns_it_names():
-    for model in SEMANTIC["semantic_models"]:
-        table = model["model"].removeprefix("ref('clickstream_").removesuffix("')")
-        columns = set(cs.TABLES[table]["features"])
-        named = {d.get("expr", d["name"]) for d in model["dimensions"]}
-        named |= {m["expr"] for m in model["measures"] if m["expr"].isidentifier()}
-        assert named <= columns, (table, named - columns)
-        assert table in [t.removeprefix("clickstream_") for t in _blueprint_tables()]
-
-
 def _blueprint_tables():
     return [t["name"] for t in yaml.safe_load(SPEC.read_text())["tables"]]
 
 
-def _group_bys() -> set[str]:
-    found = {dash.TIME}
-    for model in SEMANTIC["semantic_models"]:
-        entity = next(e["name"] for e in model["entities"] if e["type"] == "primary")
-        found |= {f"{entity}__{d['name']}" for d in model["dimensions"]}
-    return found
+def test_every_dataset_reads_a_fact_table_with_the_columns_it_names():
+    facts = [t for t in yaml.safe_load(SPEC.read_text())["tables"] if t.get("layer") == "gold"]
+    assert sorted(d["source"] for d in DATASETS.values()) == sorted(
+        f"ref('{t['name']}')" for t in facts
+    )
+    for name, dataset in DATASETS.items():
+        columns = _features(dataset)
+        assert set(dataset["primary_key"]) <= columns, name
+        calculations = {c["name"] for c in dataset.get("calculations") or []}
+        for calculation in dataset.get("calculations") or []:
+            unknown = _names(calculation["expr"]) - columns - calculations
+            assert not unknown, (name, calculation["name"], unknown)
 
 
-def test_the_dashboard_charts_metrics_and_group_bys_the_semantic_layer_defines():
-    metrics = {m["name"] for m in SEMANTIC["metrics"]}
+def test_every_constellation_reads_the_datasets_and_metrics_it_names():
+    for name, constellation in CONSTELLATIONS.items():
+        roles = {r["name"] for r in constellation["roles"]}
+        for fact in constellation["facts"]:
+            dataset = DATASETS[fact["dataset"]]
+            assert {r["name"] for r in fact["roles"]} == roles, (name, fact["dataset"])
+            for role in fact["roles"]:
+                assert _names(role["expr"]) <= _features(dataset), (name, role)
+        for metric in constellation["metrics"]:
+            for table, field in re.findall(r"AGG\((\w+)\.(\w+)\)", metric["expr"]):
+                assert field in _metrics(table), (name, metric["name"])
+
+
+def test_every_saved_query_reads_metrics_and_fields_its_table_defines():
+    assert {p.stem for p in SAVED} == {
+        "daily_overview",
+        "funnel_by_device_and_referrer",
+        "category_sales_weekly",
+    }
+    for path in SAVED:
+        text = path.read_text()
+        assert re.match(r"\{\{ config\(\s*metricflow=true,", text), path.name
+        query = text.split("}}", 1)[1]
+        table = re.search(r"\bFROM (\w+)", query).group(1)
+        assert set(re.findall(r"AGG\((\w+)\)", query)) <= _metrics(table), path.name
+        grouped = re.findall(r"^\s+(?:DATE_TRUNC\('\w+', )?(\w+)\)?(?: AS \w+)?,$", query, re.M)
+        assert set(grouped) <= _fields(table), (path.name, set(grouped) - _fields(table))
+
+
+def test_the_dashboard_charts_metrics_and_fields_the_semantic_layer_defines():
     for chart in dash.CHARTS:
-        assert set(chart["metrics"]) <= metrics, chart["name"]
-        assert set(dash.group_by(chart)) <= _group_bys(), chart["name"]
-    saved = SEMANTIC["saved_queries"]
-    assert all(set(q["query_params"]["metrics"]) <= metrics for q in saved)
+        table = chart["table"]
+        assert set(chart["metrics"]) <= _metrics(table), chart["name"]
+        assert set(dash.group_by(chart)) <= _fields(table), chart["name"]
+
+
+def test_a_charts_statement_names_each_column_as_its_chart_reads_it():
+    line = next(c for c in dash.CHARTS if c["name"] == "traffic_daily")
+    assert dash.statement(line) == (
+        "SELECT DATE_TRUNC('day', occurred_at) AS occurred_at, AGG(sessions) AS sessions, "
+        "AGG(purchase_sessions) AS purchase_sessions, AGG(orders) AS orders "
+        "FROM traffic_and_sales GROUP BY 1"
+    )
+    number = next(c for c in dash.CHARTS if c["name"] == "revenue")
+    assert dash.statement(number) == "SELECT AGG(revenue) AS revenue FROM order_lines"
 
 
 def test_the_reconciled_metrics_exist():
     reconcile = yaml.safe_load(SPEC.read_text())["reconcile"]
-    assert set(reconcile) <= {m["name"] for m in SEMANTIC["metrics"]}
+    for metric in reconcile:
+        table, field = metric.split(".")
+        assert field in _metrics(table), metric
 
 
 @pytest.mark.parametrize("semantic", [True, False])
-def test_charts_read_saved_metrics_or_the_metric_querys_columns(semantic):
+def test_charts_read_saved_metrics_or_their_statements_columns(semantic):
     for chart in dash.CHARTS:
         form = dash.params(chart, semantic)
         metrics = form.get("metrics") or [form["metric"]]
@@ -178,7 +251,8 @@ class _Superset:
     def _request(self, method, path, json_data=None):
         if path == "/api/v1/chart/data":
             self.queried.append(json_data)
-            return {"result": [{"rowcount": 0 if "session__referrer" in str(json_data) else 3}]}
+            grouped = json_data["queries"][0]["columns"]
+            return {"result": [{"rowcount": 0 if "referrer" in grouped else 3}]}
         kind = path.split("/")[3]
         store = {"chart": self.charts, "dashboard": self.dashboards, "dataset": self.datasets}
         return {"result": list(store[kind].values())} if method == "GET" else {}
@@ -226,20 +300,27 @@ class _Superset:
         del self.datasets[ident]
 
 
+# The caller's dataset of each table on the semantic connection.
+_TABLE_DATASETS = {"sessions": 41, "order_lines": 42, "product_activity": 43, "traffic_and_sales": 44}
+
+
 class _Semantic:
     def __init__(self, connected):
         self.connected = connected
+        self.explored = []
 
     def explore_url(self, metric):
+        self.explored.append(metric)
         if not self.connected:
             error = RuntimeError("no semantic connection")
             error.error_code = dash.NO_SEMANTIC_CONNECTION
             raise error
-        form = json.dumps({"datasource": "42__table", "metrics": [metric]})
+        table, field = metric.split(".")
+        form = json.dumps({"datasource": f"{_TABLE_DATASETS[table]}__table", "metrics": [field]})
         return f"https://h/superset/explore/?form_data={form}"
 
-    def sql(self, metrics, group_by=None):
-        return f"SELECT {metrics} BY {group_by}"
+    def sql(self, statement):
+        return f"-- compiled\n{statement}"
 
 
 class _Project:
@@ -259,10 +340,18 @@ def test_a_rerun_updates_the_dashboard_in_place(connected):
     assert all(c["dashboards"] == [7] for c in api.charts.values())
     used = {c["datasource_id"] for c in api.charts.values()}
     if connected:
-        assert used == {42} and not api.datasets
+        # Each chart reads the dataset of its own table.
+        assert all(
+            c["datasource_id"] == _TABLE_DATASETS[chart["table"]]
+            for c, chart in zip(sorted(api.charts.values(), key=lambda c: c["id"]), dash.CHARTS)
+        )
+        assert used == set(_TABLE_DATASETS.values()) and not api.datasets
     else:
         assert len(api.datasets) == len(dash.CHARTS) == len(used)
         assert all(d["database_id"] == 1 for d in api.datasets.values())
+        assert {d["sql"] for d in api.datasets.values()} == {
+            f"-- compiled\n{dash.statement(chart)}" for chart in dash.CHARTS
+        }
 
 
 def test_a_chart_on_no_dashboard_is_the_programs_by_its_mark_and_not_by_its_title():
@@ -288,7 +377,7 @@ def test_a_chart_on_no_dashboard_is_the_programs_by_its_mark_and_not_by_its_titl
     assert sorted(removed["charts"]) == sorted(built) and removed["dashboards"] == []
 
 
-def test_delete_removes_the_metric_query_datasets_and_no_other():
+def test_delete_removes_the_statement_datasets_and_no_other():
     api, title = _Superset(), "Shop: traffic"
     dash.build(api, _Project(), _Semantic(False), title)
     members = api.create_dataset(table_name="shop_metrics", schema="shop_featurestore")["id"]

@@ -79,6 +79,13 @@ def factory_enabled():
 
 
 @pytest.fixture(autouse=True)
+def data_owner_for_semantic_access():
+    """Run `hops factory run` as a Data owner, whom a factory whose app has semantic access needs; test_factory_run_paths checks the check."""
+    with mock.patch.object(factory, "_check_semantic_access"):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def copilot_signed_in():
     """Start GitHub Copilot as a signed-in Terminal does, whatever `gh` on this machine says; test_agents checks the check."""
     with mock.patch.object(agents, "copilot_signed_in", return_value=True):
