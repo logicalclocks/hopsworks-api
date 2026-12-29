@@ -365,7 +365,7 @@ class _Rendezvous:
             self._all_here.set()
         try:
             await asyncio.wait_for(self._all_here.wait(), timeout=5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         finally:
             self._arrived -= 1

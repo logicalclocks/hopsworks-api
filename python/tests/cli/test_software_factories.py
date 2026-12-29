@@ -33,11 +33,6 @@ from hopsworks.cli.main import cli
 
 yaml = pytest.importorskip("yaml")
 
-needs_cluster_python = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="the system code runs on the cluster's Python 3.13 and imports datetime.UTC",
-)
-
 SKILLS = Path(scaffold.__file__).resolve().parents[1] / "skills"
 TEMPLATES = Path(scaffold.__file__).resolve().parent / "templates"
 REQS = SKILLS / "ml" / "hops-reqs" / "references"
@@ -854,7 +849,6 @@ def test_new_system_names_the_package_after_the_slug(tmp_path):
         new_system.create(target)
 
 
-@needs_cluster_python
 def test_a_generated_system_passes_its_own_unit_tests(tmp_path):
     target = _new_system(tmp_path)
     done = subprocess.run(
@@ -909,7 +903,6 @@ def _git(target: Path, *args: str) -> None:
     )
 
 
-@needs_cluster_python
 def test_a_bundle_is_checked_against_its_manifest(tmp_path, monkeypatch):
     target = _new_system(tmp_path)
     _git(target, "init", "-q")
@@ -965,7 +958,6 @@ def test_a_bundle_refuses_uncommitted_changes(tmp_path):
 # region The synthetic data generator
 
 
-@needs_cluster_python
 def test_the_generator_is_seeded_and_tells_its_story():
     pytest.importorskip("polars")
     generator = _load(GENERATOR, "generator_under_test")
@@ -988,7 +980,6 @@ def test_the_generator_is_seeded_and_tells_its_story():
     assert churner_share < 0.2
 
 
-@needs_cluster_python
 def test_a_live_tick_writes_its_rate_inside_the_tick():
     pytest.importorskip("polars")
     generator = _load(GENERATOR, "generator_under_test")
@@ -1001,7 +992,6 @@ def test_a_live_tick_writes_its_rate_inside_the_tick():
     assert tick.equals(generator.tick(entities, now, 10, 5, 7))
 
 
-@needs_cluster_python
 def test_an_offline_source_gets_an_offline_delta_group():
     pytest.importorskip("polars")
     generator = _load(GENERATOR, "generator_under_test")
@@ -1192,7 +1182,6 @@ def test_the_ranker_learns_from_earlier_purchases_and_labels_the_latest():
     assert all(type(v) is float for v in metrics.values())
 
 
-@needs_cluster_python
 def test_the_deployment_serves_requests_at_once():
     import asyncio
     import threading
@@ -1220,7 +1209,6 @@ def test_the_deployment_serves_requests_at_once():
     assert len({r["predictions"][0]["generator"] for r in replies}) == 4
 
 
-@needs_cluster_python
 def test_the_deployment_ranks_by_taste_what_the_customer_has_not_bought():
     pd = pytest.importorskip("pandas")
     predictor = _load(RECS / "predictor.py", "recs_predictor_under_test")
@@ -1279,7 +1267,6 @@ def test_session_embeddings_are_centered_and_unit_length():
     assert session[0] @ session[2] < -0.9
 
 
-@needs_cluster_python
 def test_the_session_steers_retrieval_and_ranking_and_leaves_room_to_explore():
     pytest.importorskip("pandas")
     predictor = _load(RECS / "predictor.py", "recs_predictor_under_test")
@@ -1325,7 +1312,6 @@ def test_the_session_steers_retrieval_and_ranking_and_leaves_room_to_explore():
     assert len(predictor.select(items()[:3], {}, None, 5, rng)) == 3
 
 
-@needs_cluster_python
 def test_the_storefront_records_clicks_purchases_and_ignores(monkeypatch):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
@@ -2021,7 +2007,6 @@ def test_the_rules_label_every_situation_with_a_move_the_hops_can_make(monkeypat
         rules.query({"lane": "up"})
 
 
-@needs_cluster_python
 def test_the_game_asks_kumo_and_keeps_one_board(monkeypatch, tmp_path):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
@@ -2159,7 +2144,6 @@ def test_kumo_is_registered_under_the_systems_name(monkeypatch):
 # endregion
 
 
-@needs_cluster_python
 def test_the_template_metrics_handle_ties_and_probabilities():
     evaluate = _load(TEMPLATE / "src" / "slug_pkg" / "evaluate.py", "template_metrics")
     # Tied scores give one threshold, whatever the row order.

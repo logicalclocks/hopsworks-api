@@ -21,6 +21,7 @@ import posixpath
 import re
 import tempfile
 import tokenize
+import tomllib
 import zipfile
 from typing import TYPE_CHECKING, Any
 
@@ -36,12 +37,6 @@ from hsml.core.openai_client import _build_openai_client
 from hsml.deployment import Deployment
 from hsml.predictor import Predictor
 from hsml.transformer import Transformer
-
-
-try:
-    import tomllib
-except ImportError:
-    import tomli as tomllib
 
 
 _LLM_BASE_URL_ENV = "HOPSWORKS_LLM_OPENAI_BASE_URL"

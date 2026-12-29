@@ -12,10 +12,9 @@ import json
 import re
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Self, TypeVar
 
 from hopsworks_apigen import public
-from typing_extensions import Self
 
 
 if TYPE_CHECKING:

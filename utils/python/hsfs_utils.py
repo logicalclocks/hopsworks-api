@@ -796,8 +796,7 @@ if __name__ == "__main__":
     )
 
     def parse_isoformat_date(da: str) -> datetime:
-        # 'Z' is supported in Python 3.11+ so we need to replace it in 3.10
-        return datetime.fromisoformat(da.replace("Z", "+00:00"))
+        return datetime.fromisoformat(da)
 
     parser.add_argument(
         "-start_time",

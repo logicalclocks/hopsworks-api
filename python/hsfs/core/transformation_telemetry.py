@@ -43,10 +43,10 @@ from hopsworks_common import request_metrics, tracing
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from typing import Self
 
     from hsfs import transformation_function
     from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
-    from typing_extensions import Self
 
 
 _logger = logging.getLogger(__name__)

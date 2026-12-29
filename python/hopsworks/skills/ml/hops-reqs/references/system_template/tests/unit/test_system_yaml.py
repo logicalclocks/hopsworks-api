@@ -223,17 +223,17 @@ def _check_names(problems: list[str], doc: dict) -> None:
 
 def _parse_time(value: object):
     """A `started`/`finished` value as an aware UTC datetime, or None when absent or unreadable."""
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
     if not isinstance(value, str) or not value:
         return None
     try:
         when = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
 def _check_times(problems: list[str], doc: dict) -> None:

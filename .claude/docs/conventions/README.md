@@ -4,7 +4,7 @@
 
 Docstrings follow Google style: one sentence per line, no types or defaults (those go in signatures), every public entity documented with intent not just name, `Warning:`/`Danger:` admonitions must explain consequences not just flag risk.
 
-Code style is enforced by Ruff (line length 88, double quotes, Python 3.9+).
+Code style is enforced by Ruff (line length 88, double quotes, Python 3.11+).
 Annotation-only imports go in `if TYPE_CHECKING:` blocks.
 Logger is always `_logger = logging.getLogger(__name__)`.
 
