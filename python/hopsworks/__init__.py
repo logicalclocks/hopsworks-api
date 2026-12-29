@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import getpass
+import hashlib
 import importlib
 import logging
 import os
 import sys
 import tempfile
+import threading
 import warnings
 from pathlib import Path
 from typing import Literal
@@ -192,6 +194,24 @@ def _make_connection(*args, **kwargs):  # type: ignore[no-untyped-def]
 # create a fresh connection regardless of prior auth state.
 _hw_connection = _make_connection
 
+# login() and logout() replace process-wide state (the client, the connection), so they run
+# one at a time; a login with the same arguments as the live one returns it, since a new
+# login closes the client every other thread of the process is still using.
+_login_lock = threading.RLock()
+_login_key = None
+_LOGIN_ENV = (
+    "REST_ENDPOINT",
+    "HOPSWORKS_ENGINE",
+    "HOPSWORKS_API_KEY",
+    "HOPSWORKS_PROJECT",
+    "HOPSWORKS_PROJECT_ID",
+    "HOPSWORKS_HOST",
+    "HOPSWORKS_PORT",
+    "HOPSWORKS_HOSTNAME_VERIFICATION",
+    "HOPSWORKS_TRUST_STORE_PATH",
+    "HOPSWORKS_CERT_FOLDER",
+)
+
 # Logs go to stderr so stdout carries only a command's payload.
 # A library writing INFO to stdout breaks any caller that parses stdout (the
 # `hops` CLI `--json` output, shell pipelines): the banner lands in the data.
@@ -242,6 +262,8 @@ def login(
 
     The function arguments do however take precedence over the environment variables in case both are set.
 
+    A call with the same arguments and environment as the live login returns its project, so threads of one process share one client; call `hopsworks.logout()` first to connect again.
+
     Parameters:
         host: The hostname of the Hopsworks instance.
         port: The port on which the Hopsworks instance can be reached.
@@ -273,6 +295,66 @@ def login(
         hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         hopsworks.client.exceptions.HopsworksSSLClientError: If SSLError is raised from underlying requests library.
     """
+    global _login_key
+
+    with _login_lock:
+        key = _login_arguments(
+            host,
+            port,
+            project,
+            api_key_value,
+            api_key_file,
+            hostname_verification,
+            trust_store_path,
+            cert_folder,
+            engine,
+            api_key_file=api_key_file,
+        )
+        if (
+            key == _login_key
+            and _connected_project is not None
+            and _is_connection_active()
+        ):
+            return _connected_project
+        connected = _login(
+            host=host,
+            port=port,
+            project=project,
+            api_key_value=api_key_value,
+            api_key_file=api_key_file,
+            hostname_verification=hostname_verification,
+            trust_store_path=trust_store_path,
+            cert_folder=cert_folder,
+            engine=engine,
+        )
+        _login_key = key if connected is not None else None
+        return connected
+
+
+def _login_arguments(*args, api_key_file=None):  # type: ignore[no-untyped-def]
+    """What a login depends on: its arguments, the environment it reads and the key file's content, secrets only as hashes."""
+    environment = tuple(os.environ.get(name) for name in _LOGIN_ENV)
+    key_file = None
+    if api_key_file is not None and os.path.exists(api_key_file):
+        key_file = Path(api_key_file).read_text()
+    return tuple(
+        hashlib.sha256(value.encode()).hexdigest() if isinstance(value, str) else value
+        for value in (*args, *environment, key_file)
+    )
+
+
+def _login(
+    host: str | None = None,
+    port: int = 443,
+    project: str | None = None,
+    api_key_value: str | None = None,
+    api_key_file: str | None = None,
+    hostname_verification: bool = False,
+    trust_store_path: str | None = None,
+    cert_folder: str | None = None,
+    engine: Literal["spark", "python", "training", "spark-no-metastore", "spark-delta"]
+    | None = None,
+) -> project.Project:
     global _connected_project
 
     # If already logged in, should reset connection and follow login procedure as Connection may no longer be valid
@@ -513,17 +595,20 @@ def logout():
     global _env_vars_api
     global _users_api
     global _costs_api
+    global _login_key
 
-    if _is_connection_active():
-        _hw_connection._close()
+    with _login_lock:
+        if _is_connection_active():
+            _hw_connection._close()
 
-    client._stop()
-    _project_api = None
-    _secrets_api = None
-    _env_vars_api = None
-    _users_api = None
-    _costs_api = None
-    _hw_connection = _make_connection
+        client._stop()
+        _project_api = None
+        _secrets_api = None
+        _env_vars_api = None
+        _users_api = None
+        _costs_api = None
+        _hw_connection = _make_connection
+        _login_key = None
 
 
 def _is_connection_active():
