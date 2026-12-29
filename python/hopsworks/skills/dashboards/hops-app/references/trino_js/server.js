@@ -54,7 +54,7 @@ const routes = {
   },
 };
 
-const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
 const STATIC = join(import.meta.dirname, "static");
 
 function send(response, status, type, body) {
