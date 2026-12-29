@@ -14,6 +14,7 @@ from unittest import mock
 
 import pytest
 from hopsworks.cli.commands import session
+from hopsworks_common.core.inode import Inode
 
 
 def test_cwd_slug_matches_claude_code_mapping(monkeypatch):
@@ -245,10 +246,10 @@ class _FakeDataset:
         self._dirs = dirs
         self._files = files
 
-    def list(self, path: str) -> list[str]:
+    def _list_all(self, path: str) -> list[Inode]:
         if path not in self._dirs:
             raise RuntimeError(f"no such dir: {path}")
-        return self._dirs[path]
+        return [Inode({"name": Path(p).name}) for p in self._dirs[path]]
 
     def download(self, remote: str, local_path: str, overwrite: bool = False):
         if remote not in self._files:
@@ -400,7 +401,7 @@ def _rest_error(status: int):
 
 def test_remote_session_ids_missing_dir_is_empty(_fixed_root):
     class _DS:
-        def list(self, path):
+        def _list_all(self, path):
             raise _rest_error(400)
 
     assert session._remote_session_ids(_DS(), "-slug") == []
@@ -409,7 +410,7 @@ def test_remote_session_ids_missing_dir_is_empty(_fixed_root):
 def test_remote_session_ids_real_failure_surfaces(_fixed_root):
     # An auth/network failure must not read as "nothing staged".
     class _DS:
-        def list(self, path):
+        def _list_all(self, path):
             raise _rest_error(500)
 
     with pytest.raises(Exception, match="500"):
@@ -418,7 +419,7 @@ def test_remote_session_ids_real_failure_surfaces(_fixed_root):
 
 def test_scan_slugs_missing_root_is_empty(_fixed_root):
     class _DS:
-        def list(self, path):
+        def _list_all(self, path):
             raise _rest_error(404)
 
     assert session._scan_slugs(_DS()) == []
@@ -426,7 +427,7 @@ def test_scan_slugs_missing_root_is_empty(_fixed_root):
 
 def test_scan_slugs_real_failure_surfaces(_fixed_root):
     class _DS:
-        def list(self, path):
+        def _list_all(self, path):
             raise _rest_error(500)
 
     with pytest.raises(Exception, match="500"):
@@ -516,6 +517,13 @@ class _PushDataset:
         Path(local_path).write_text(
             value if isinstance(value, str) else json.dumps(value)
         )
+
+    def _list_all(self, path: str) -> list[Inode]:
+        return [
+            Inode({"name": Path(p).name})
+            for p in self._files
+            if p.startswith(path + "/")
+        ]
 
     def list(self, path: str) -> list[str]:
         return [p for p in self._files if p.startswith(path + "/")]

@@ -972,6 +972,38 @@ class DatasetApi:
 
         return items["count"], cls.from_response_json(items)
 
+    def _list_all(self, path: str) -> list[inode.Inode]:
+        """Every entry of a directory, however many pages it takes.
+
+        The pages are sorted by ID: by NAME, `A.txt` and `a.txt` are equal to the backend and can change places between two pages.
+        A directory that changes between two pages can hide an entry, so it is listed again until the entries are as many as the backend counts.
+
+        Parameters:
+            path: Path to the directory to list the contents of.
+
+        Returns:
+            The files and directories in `path`.
+
+        Raises:
+            hopsworks.client.exceptions.DatasetException: If the directory changed during each of five listings.
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+        """
+        for _ in range(5):
+            entries, offset = {}, 0
+            count, page = self._list_dataset_path(path, inode.Inode)
+            total = count
+            while page and total == count:
+                entries.update((entry.path, entry) for entry in page)
+                offset += len(page)
+                if offset >= count:
+                    break
+                total, page = self._list_dataset_path(path, inode.Inode, offset)
+            if len(entries) == total == count:
+                return list(entries.values())
+        raise DatasetException(
+            f"The files of '{path}' could not all be listed: the directory changed during each of five tries."
+        )
+
     @public
     @usage._method_logger
     def read_content(self, path: str, dataset_type: str = "DATASET") -> dict | None:

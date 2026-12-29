@@ -487,3 +487,68 @@ class TestDatasetApiList:
         DatasetApi().list("Resources/ontology/sales/graph")
 
         assert listed.call_args.args[0] == "Resources/ontology/sales/graph"
+
+
+class _Folder:
+    """A client whose backend holds one folder, and pages it as Hopsworks does: sorted by ID, at most `limit` entries, with the full count."""
+
+    _project_id = 1
+    _project_backing_name = "demo"
+
+    def __init__(self, names, change=None):
+        self.entries = dict(enumerate(names))
+        self.change = change
+        self.calls = 0
+
+    def _send_request(self, method, path_params, query_params):
+        assert query_params["sort_by"] == "ID:asc"
+        self.calls += 1
+        if self.change:
+            self.change(self)
+        offset = query_params["offset"]
+        page = sorted(self.entries.items())[offset : offset + query_params["limit"]]
+        return {
+            "count": len(self.entries),
+            "items": [
+                {"attributes": {"name": n, "path": f"/Projects/demo/m/{n}"}}
+                for _, n in page
+            ],
+        }
+
+
+class TestListAll:
+    def _names(self, mocker, folder):
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=folder,
+        )
+        return sorted(entry.name for entry in DatasetApi()._list_all("m"))
+
+    @pytest.mark.parametrize(
+        "files, calls", [(0, 1), (1, 1), (1000, 1), (1001, 2), (2500, 3)]
+    )
+    def test_reads_every_page(self, mocker, files, calls):
+        names = [f"shard-{i:04d}" for i in range(files)]
+        folder = _Folder(names)
+
+        assert self._names(mocker, folder) == names
+        assert folder.calls == calls
+
+    def test_lists_again_when_the_folder_changes_between_two_pages(self, mocker):
+        def delete_one(folder):
+            # Without a second listing the entry at offset 1000 is skipped.
+            if folder.calls == 2:
+                del folder.entries[0]
+
+        names = [f"shard-{i:04d}" for i in range(2500)]
+
+        assert self._names(mocker, _Folder(names, delete_one)) == names[1:]
+
+    def test_raises_when_the_folder_never_stands_still(self, mocker):
+        def grow(folder):
+            folder.entries[len(folder.entries)] = f"new-{folder.calls}"
+
+        folder = _Folder([f"shard-{i:04d}" for i in range(1500)], grow)
+
+        with pytest.raises(DatasetException, match="changed during each of five"):
+            self._names(mocker, folder)
