@@ -14,7 +14,9 @@
 #   limitations under the License.
 #
 
+import base64
 import contextlib
+import multiprocessing
 import os
 import shutil
 import stat
@@ -24,6 +26,7 @@ import tempfile
 import pytest
 from hopsworks_common import constants
 from hopsworks_common.client.external import Client
+from hopsworks_common.client.hopsworks import Client as HopsworksClient
 from hopsworks_common.constants import CLIENT
 
 
@@ -1071,3 +1074,77 @@ class TestCertFolderParameter:
         assert expected == connection.CERT_FOLDER_DEFAULT
         # Verify connection module's alias points to the same constant
         assert CLIENT.CERT_FOLDER_DEFAULT == connection.CERT_FOLDER_DEFAULT
+
+
+def _in_processes(target, *roles):
+    """Run `target(barrier, role)` once for each role, all from one moment, and return what each raised."""
+    context = multiprocessing.get_context("fork")
+    barrier, results = context.Barrier(len(roles)), context.Queue()
+
+    def run(role):
+        try:
+            target(barrier, role)
+            results.put(None)
+        except BaseException as e:  # noqa: BLE001
+            results.put(repr(e))
+
+    processes = [context.Process(target=run, args=(role,)) for role in roles]
+    for process in processes:
+        process.start()
+    raised = [results.get(timeout=30) for _ in processes]
+    for process in processes:
+        process.join()
+    return [error for error in raised if error]
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="forks")
+class TestLoginsAtTheSameMoment:
+    def _client(self, folder):
+        client = Client.__new__(Client)
+        client._host, client._username, client._project_id = "host", "me", "1"
+        client._project_name = "project"
+        client._cert_folder_base, client._cert_folder = folder, None
+        client._connected = True
+        content = base64.b64encode(b"x" * 4000).decode()
+        client._get_credentials = lambda _: {
+            "kStore": content,
+            "tStore": content,
+            "password": "x",
+        }
+        return client
+
+    def test_programs_that_log_in_at_once_all_get_their_certificates(
+        self, tmp_path, monkeypatch
+    ):
+        def log_in(barrier, _):
+            client = self._client(CLIENT.CERT_FOLDER_DEFAULT)
+            barrier.wait()
+            client._materialize_certs()
+            assert os.path.getsize(client._get_jks_key_store_path()) == 4000
+
+        for round_ in range(20):
+            folder = str(tmp_path / str(round_))
+            os.mkdir(folder)
+            monkeypatch.setattr(CLIENT, "CERT_FOLDER_DEFAULT", folder)
+
+            assert _in_processes(log_in, *range(5)) == []
+            assert stat.S_IMODE(os.stat(f"{folder}/host").st_mode) == 0o1777
+            assert stat.S_IMODE(os.stat(f"{folder}/host/project/me").st_mode) == 0o700
+
+    def test_a_certificate_is_whole_while_another_login_writes_it(self, tmp_path):
+        path = str(tmp_path / "client_cert.pem")
+        contents = ["a" * 6000, "b" * 6000]
+        client = HopsworksClient.__new__(HopsworksClient)
+        client._write_pem_file(contents[0], path)
+
+        def read_or_write(barrier, role):
+            barrier.wait()
+            for i in range(300):
+                if role == "write":
+                    client._write_pem_file(contents[i % 2], path)
+                else:
+                    with open(path) as f:
+                        assert f.read() in contents
+
+        assert _in_processes(read_or_write, "write", "read", "read") == []
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600

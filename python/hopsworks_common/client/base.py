@@ -119,9 +119,9 @@ class Client:
         """
         return self._send_request("GET", ["project", project_id, "credentials"])
 
-    def _write_pem_file(self, content: str, path: str) -> None:
-        with open(path, "w") as f:
-            f.write(content)
+    def _write_pem_file(self, content: str | bytes, path: str, mode: str = "w") -> None:
+        """Write file with secure permissions (owner read/write only); another process may be reading it."""
+        self._replace_file(path, content, mode)
 
     @_connected
     def _send_request(
@@ -517,7 +517,7 @@ class Client:
         return ca_chain_path, client_cert_path, client_key_path
 
     @staticmethod
-    def _replace_file(path, content):
+    def _replace_file(path, content, mode="w"):
         """Write `content` to `path` so that a reader sees the old file or the new one, never a partial one.
 
         The PEM paths are derived from the project and connector id only, so every connector object for the same Kafka connector in a process writes the same files.
@@ -525,13 +525,16 @@ class Client:
         The file is created with mode 0600 whatever the umask, since one of them is an unencrypted private key in the shared temp directory.
         A file that already holds `content` is left alone: the stores rarely change, and Windows refuses to replace a file another handle has open.
         """
-        with contextlib.suppress(OSError), open(path) as f:
+        with (
+            contextlib.suppress(OSError, UnicodeDecodeError),
+            open(path, mode.replace("w", "r")) as f,
+        ):
             if f.read() == content:
                 return
         directory, name = os.path.split(path)
         fd, temp_path = tempfile.mkstemp(dir=directory or None, prefix=f".{name}.")
         try:
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, mode) as f:
                 f.write(content)
             for attempt in range(50):
                 try:

@@ -200,8 +200,7 @@ def _hash_string(input_string):
 
 
 def _create_hopsworks_dir_if_not_exist():
-    if not os.path.exists(HOPSWORKS_DIR):
-        os.makedirs(HOPSWORKS_DIR)
+    os.makedirs(HOPSWORKS_DIR, exist_ok=True)
     return HOPSWORKS_DIR
 
 
