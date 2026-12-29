@@ -1249,9 +1249,7 @@ class VectorDbClient:
         fg_entry = {}
         complete = True
         for sk in self.serving_key_by_serving_index[join_index]:
-            fg_entry[sk.feature_name] = entry.get(sk.required_serving_key) or entry.get(
-                sk.feature_name
-            )  # fallback to use raw feature name
+            fg_entry[sk.feature_name] = sk._value_in(entry)
             if fg_entry[sk.feature_name] is None:
                 complete = False
                 break

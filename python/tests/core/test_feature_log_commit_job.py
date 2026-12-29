@@ -26,6 +26,8 @@ from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
+from hopsworks_common.core import feature_logging_file as flf
+from hopsworks_common.core.dataset_api import DatasetApi
 from hsfs.core import feature_log_commit_job as job
 
 
@@ -91,10 +93,14 @@ class TestChunks:
         assert frame["items"].iloc[0] == [2**60 + 1, None]
 
 
-class _LocalDatasetApi:
+class _LocalDatasetApi(DatasetApi):
+    """The real `move` over a local directory."""
+
     def __init__(self, root: Path):
+        super().__init__()
         self.root = root
-        self.fail_on = None  # ("upload"|"move", occurrence) to inject a crash
+        # ("upload"|"move"|"remove", occurrence) to inject a crash; a removal has happened by then
+        self.fail_on = None
 
     def _p(self, path):
         return self.root / path.lstrip("/")
@@ -119,8 +125,8 @@ class _LocalDatasetApi:
         )
         return entries[offset : offset + limit]
 
-    def move(self, source, destination, overwrite=False):
-        self._maybe_fail("move")
+    def _transfer(self, action, source, destination):
+        self._maybe_fail(action)
         self._p(source).rename(self._p(destination))
 
     def upload(self, local_path, upload_path, overwrite=False):
@@ -139,7 +145,12 @@ class _LocalDatasetApi:
         return str(target)
 
     def remove(self, path):
-        shutil.rmtree(self._p(path))
+        target = self._p(path)
+        if target.is_file():
+            target.unlink()
+        else:
+            shutil.rmtree(target)
+        self._maybe_fail("remove")
 
     def _get(self, path):
         # The released client reports modificationTime as ISO text with a Z suffix.
@@ -317,6 +328,24 @@ class TestClaims:
             "a.arrow",
             "b.arrow",
         ]
+
+    def test_a_crash_while_a_chunk_replaces_its_earlier_copy_loses_nothing(
+        self, tmp_path, mocker
+    ):
+        api, staging = _staging(tmp_path, [("a.arrow", 1, "dep-1")])
+        claimed = f"{staging.root}/claimed/exec-crash/a.arrow"
+        (tmp_path / claimed).parent.mkdir(parents=True)
+        (tmp_path / claimed).write_bytes(b"earlier copy")
+        api.fail_on = ("remove", 0)
+        with pytest.raises(OSError):
+            staging._claim("exec-crash", staging._pending())
+        assert staging._pending() == [f"{staging.root}/pending/a.arrow"]
+
+        mocker.patch.object(job.time, "time", return_value=time_far_ahead())
+        (claim,) = staging._recoverable_claims()
+
+        assert staging._chunks(claim) == [claimed]
+        assert (tmp_path / claimed).read_bytes() != b"earlier copy"
 
     def test_a_crash_before_the_manifest_leaves_pending_untouched(self, tmp_path):
         api, staging = _staging(tmp_path, [("a.arrow", 1, "dep-1")])
@@ -497,6 +526,22 @@ def test_a_complete_chunk_stranded_in_uploading_is_adopted_once_stale(tmp_path, 
         "inflight.arrow",
         "inflight.arrow.temp",
     ]
+
+
+def test_a_pod_that_dies_while_uploading_a_chunk_again_leaves_it_to_be_adopted(
+    tmp_path, mocker
+):
+    api, staging = _staging(tmp_path, [("a.arrow", 1, "dep-1")])
+    chunk = _chunk(tmp_path / "ready" / "a.arrow", 1, "dep-1")
+    options = flf._FileLogOptions("view", 1, buffer_dir=str(tmp_path / "buffer"))
+    api.fail_on = ("remove", 0)
+    with pytest.raises(OSError):
+        flf._DatasetUploader(options, dataset_api=api)._upload(chunk)
+    assert staging._pending() == []
+
+    mocker.patch.object(job.time, "time", return_value=time_far_ahead())
+    assert staging._adopt_stale_uploads() == ["a.arrow"]
+    assert staging._pending() == [f"{staging.root}/pending/a.arrow"]
 
 
 def test_modification_times_are_read_in_both_wire_forms():

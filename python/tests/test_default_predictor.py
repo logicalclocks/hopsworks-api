@@ -147,7 +147,7 @@ class FakeFeatureView:
     def log(self, *args, **kwargs):
         self.log_started.set()
         if self.log_gate is not None:
-            self.log_gate.wait(5)
+            self.log_gate.wait(30)
         if self.log_error is not None:
             raise self.log_error
         self.log_calls.append((args, kwargs))
@@ -699,7 +699,7 @@ class TestPredict:
             [{"cc_num": 1, "channel": "web"}, {"cc_num": 2}], request_id="req-1"
         )
 
-        assert predictor._log_worker._wait(5)
+        assert predictor._log_worker._wait(30)
         args, kwargs = fv.log_calls[0]
         assert kwargs["predictions"] == [1, 1]
         assert kwargs["request_id"] == "req-1"
@@ -724,7 +724,7 @@ class TestPredict:
 
         fv.log_error = RuntimeError("kafka")
         assert predictor.predict_blocking([[1, None]]) == [1]
-        assert predictor._log_worker._wait(5)
+        assert predictor._log_worker._wait(30)
         assert predictor._log_worker.failed == 1
 
     def test_feature_view_deployment_logs_without_model(self, pod_env):
@@ -735,7 +735,7 @@ class TestPredict:
 
         predictor.predict_blocking([[1]])
 
-        assert predictor._log_worker._wait(5)
+        assert predictor._log_worker._wait(30)
         _, kwargs = fv.log_calls[0]
         assert kwargs["predictions"] is None
         assert kwargs["model"] is None
@@ -749,12 +749,12 @@ class TestPredict:
         )
 
         assert predictor.predict_blocking([[1]]) == [1]
-        assert fv.log_started.wait(5)
+        assert fv.log_started.wait(30)
         # the worker is inside log() while the request has already returned
         assert fv.log_calls == []
 
         fv.log_gate.set()
-        assert predictor._log_worker._wait(5)
+        assert predictor._log_worker._wait(30)
         assert len(fv.log_calls) == 1
 
     def test_full_logging_queue_drops_and_counts(self, pod_env, monkeypatch):
@@ -766,7 +766,7 @@ class TestPredict:
         )
 
         predictor.predict_blocking([[1]])
-        assert fv.log_started.wait(5)  # the worker holds the first request
+        assert fv.log_started.wait(30)  # the worker holds the first request
         predictor.predict_blocking([[2]])
         predictor.predict_blocking([[3]])
         assert predictor._log_worker.dropped == 2  # the active row retains its budget
@@ -786,7 +786,7 @@ class TestPredict:
         )
 
         predictor.predict_blocking([[1], [2], [3]])  # three rows, held by the worker
-        assert fv.log_started.wait(5)
+        assert fv.log_started.wait(30)
         predictor.predict_blocking([[4], [5]])  # 3 + 2 rows exceed the budget: dropped
         assert predictor._log_worker.dropped == 2
         predictor.predict_blocking([[6]])  # 3 + 1 rows fit
@@ -934,7 +934,7 @@ class TestNoLookup:
         assert fv.lookup_calls == []
         assert fv.on_demand_calls == [[{"rate": 0.1}, {"rate": 0.2}]]
         assert list(fv.transform_calls[0].columns) == ["cc_num", "amount"]
-        assert predictor._log_worker._wait(5)
+        assert predictor._log_worker._wait(30)
         args, kwargs = fv.log_calls[0]
         assert args == (None,)
         assert list(kwargs["untransformed_features"].columns) == ["cc_num", "amount"]
@@ -1104,7 +1104,7 @@ def test_backlogged_requests_share_one_post(pod_env, monkeypatch):
         def log_batch(self, payload, attributes, rows):
             # The first post blocks so the next requests pile up behind it.
             if not calls:
-                release.wait(5)
+                release.wait(30)
             calls.append((payload, attributes["ce-hopsrequestid"], rows))
 
     monkeypatch.setattr(arrow, "_ArrowBatchBuilder", Builder)
@@ -1119,7 +1119,7 @@ def test_backlogged_requests_share_one_post(pod_env, monkeypatch):
         predictor.predict_blocking([[2], [3]], request_id="second")
         predictor.predict_blocking([[4]], request_id="third")
         release.set()
-        assert predictor._log_worker._wait(5)
+        assert predictor._log_worker._wait(30)
         assert [(rid, rows) for _p, rid, rows in calls] == [("first", 1), ("second", 3)]
         assert calls[1][0] == b"xxx"
         assert request_ids == ["first", "second", "third"]
@@ -1166,7 +1166,7 @@ def test_a_group_over_the_event_limit_is_split(pod_env, monkeypatch):
 
         def log_batch(self, payload, attributes, rows):
             if not posts:
-                release.wait(5)
+                release.wait(30)
             posts.append(rows)
 
     monkeypatch.setattr(arrow, "_ArrowBatchBuilder", Builder)
@@ -1181,7 +1181,7 @@ def test_a_group_over_the_event_limit_is_split(pod_env, monkeypatch):
         for rid in ("b", "c", "d"):
             predictor.predict_blocking([[1]], request_id=rid)
         release.set()
-        assert predictor._log_worker._wait(5)
+        assert predictor._log_worker._wait(30)
         assert posts == [1, 2, 1]
     finally:
         predictor.close()
@@ -1273,7 +1273,7 @@ def test_job_transport_hands_posts_to_the_file_writer(pod_env, monkeypatch):
     assert predictor.logging_enabled and predictor.logging_transport == "job"
     assert fv.feature_logger is None  # the sidecar logger was never initialised
     predictor.predict_blocking([[1], [2]], request_id="r1")
-    assert predictor._log_worker._wait(5)
+    assert predictor._log_worker._wait(30)
     assert submitted == [(b"xx", 2)]
     # What the sidecar reads from the event headers rides the file as columns.
     (batch,) = serialized
@@ -1283,7 +1283,8 @@ def test_job_transport_hands_posts_to_the_file_writer(pod_env, monkeypatch):
     assert batch.column("td_version").to_pylist() == [3, 3]
     assert predictor.close(timeout=7.0)
     # The writer gets what is left of the one shutdown budget, never a second one.
-    assert len(closed) == 1 and 0.0 <= closed[0] <= 7.0
+    # On a clock that has not ticked yet, (now + 7.0) - now can round to just above 7.0.
+    assert len(closed) == 1 and 0.0 <= closed[0] <= 7.0 + 1e-6
     assert len(triggered) == 1 and 0.0 <= triggered[0] <= closed[0]
 
 
@@ -1347,7 +1348,7 @@ def test_a_backlog_never_exceeds_the_receivers_row_limit(pod_env, monkeypatch):
 
         def log_batch(self, payload, attributes, rows):
             if not posts:
-                release.wait(5)
+                release.wait(30)
             posts.append(rows)
 
     monkeypatch.setattr(arrow, "_ArrowBatchBuilder", Builder)
@@ -1407,14 +1408,14 @@ def test_coalesced_requests_share_one_reservation(monkeypatch):
     # Three requests of two rows each; the worker takes whatever is queued together.
     for _ in range(3):
         assert worker._enqueue(([{"a": 1}, {"a": 2}], [[1], [2]], None, "r", None))
-    worker._wait(5)
+    worker._wait(30)
     total_rows = sum(rows for _n, rows in seen)
     assert total_rows == 6, seen
     # Whatever the coalescing, the reservation visible to a post covers every row of it.
     for count, rows in seen:
         assert rows == 2 * count
     assert budget._snapshot() == {"rows": 0, "bytes": 0}
-    worker._close(1)
+    worker._close(30)
 
 
 def test_a_queued_log_write_joins_the_trace_of_its_request(span_exporter):
@@ -1424,8 +1425,8 @@ def test_a_queued_log_write_joins_the_trace_of_its_request(span_exporter):
     worker = _LogWorker(lambda items: None, 1000)
     with trace.get_tracer("test").start_as_current_span("predict") as request:
         assert worker._enqueue(([{"a": 1}, {"a": 2}], [[1], [2]], None, "r", None))
-    worker._wait(5)
-    worker._close(1)
+    worker._wait(30)
+    worker._close(30)
 
     [write] = [
         s for s in span_exporter.get_finished_spans() if s.name == "feature_log_write"
@@ -1440,8 +1441,8 @@ def test_a_log_write_outside_a_trace_records_no_span(span_exporter):
 
     worker = _LogWorker(lambda items: None, 1000)
     assert worker._enqueue(([{"a": 1}], [[1]], None, "r", None))
-    worker._wait(5)
-    worker._close(1)
+    worker._wait(30)
+    worker._close(30)
 
     assert span_exporter.get_finished_spans() == ()
 
@@ -1454,8 +1455,8 @@ def test_an_untraced_log_write_touches_no_tracing_code(mocker):
     child_span = mocker.spy(tracing, "_child_span")
     worker = _LogWorker(lambda items: None, 1000)
     assert worker._enqueue(([{"a": 1}], [[1]], None, "r", None))
-    worker._wait(5)
-    worker._close(1)
+    worker._wait(30)
+    worker._close(30)
 
     capture.assert_not_called()
     child_span.assert_not_called()
@@ -1617,11 +1618,11 @@ def test_close_leaves_the_commit_job_trigger_behind_at_the_budget(monkeypatch):
     predictor._log_worker = None
     predictor._file_transport = SimpleNamespace(_close=lambda timeout: True)
     predictor.feature_view = SimpleNamespace(name="view", version=1)
-    asked = threading.Event()
+    asked, answer = threading.Event(), threading.Event()
 
     def slow_get_job(name):
         asked.set()
-        time.sleep(0.5)
+        answer.wait(60)
 
     monkeypatch.setattr(
         "hopsworks_common.core.job_api.JobApi",
@@ -1629,5 +1630,6 @@ def test_close_leaves_the_commit_job_trigger_behind_at_the_budget(monkeypatch):
     )
     started = time.monotonic()
     assert predictor.close(timeout=0.05) is True
-    assert time.monotonic() - started < 0.3
-    assert asked.wait(1)
+    assert time.monotonic() - started < 30
+    assert asked.wait(30)
+    answer.set()

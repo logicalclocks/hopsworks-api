@@ -1869,7 +1869,7 @@ class AgentApp(FastAPI):
                     while True:
                         try:
                             kind, payload = await run._next(timeout=SSE_KEEP_ALIVE_S)
-                        except asyncio.TimeoutError:
+                        except TimeoutError:
                             if await raw.is_disconnected():
                                 _mark_cancelled(span)
                                 run._hangup()

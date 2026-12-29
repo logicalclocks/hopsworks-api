@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-from hopsworks.cli import agents, config, output, session, system_doc
+from hopsworks.cli import agents, config, output, system_doc
 from hopsworks.cli.commands import factory
 
 
@@ -72,17 +72,22 @@ def reset_output_mode(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def factory_enabled():
+def factory_enabled(monkeypatch):
     """Run `hops factory` commands as on a cluster with the Factory enabled; test_factory_enabled checks the check."""
-    with mock.patch.object(factory, "_require_enabled"):
-        yield
+    monkeypatch.setattr(factory, "_require_enabled", mock.MagicMock())
 
 
 @pytest.fixture(autouse=True)
-def copilot_signed_in():
+def data_owner_for_semantic_access(monkeypatch):
+    """Run `hops factory run` as a Data owner, whom a factory whose app has semantic access needs; test_factory_run_paths checks the check."""
+    monkeypatch.setattr(factory, "_check_semantic_access", mock.MagicMock())
+
+
+@pytest.fixture(autouse=True)
+def copilot_signed_in(monkeypatch):
     """Start GitHub Copilot as a signed-in Terminal does, whatever `gh` on this machine says; test_agents checks the check."""
-    with mock.patch.object(agents, "copilot_signed_in", return_value=True):
-        yield
+    signed_in = mock.MagicMock(return_value=True)
+    monkeypatch.setattr(agents, "copilot_signed_in", signed_in)
 
 
 @pytest.fixture
@@ -120,8 +125,8 @@ def authed_config(tmp_home):
 
 
 @pytest.fixture
-def mock_project(authed_config):
-    """Yield a fake ``Project`` wired into ``session.get_project``.
+def mock_project(authed_config, monkeypatch):
+    """Return a fake ``Project`` wired into ``session.get_project``.
 
     Tests can reach into the returned mock to set return values on feature
     store, job api, model registry, and model serving before invoking the
@@ -153,18 +158,17 @@ def mock_project(authed_config):
     fs.get_feature_groups.side_effect = versions_of(fs.get_feature_group)
     fs.get_feature_views.side_effect = versions_of(fs.get_feature_view)
 
-    with (
-        mock.patch.object(session, "get_project", return_value=project),
-        mock.patch.object(session, "get_feature_store", return_value=fs),
+    for target, value in {
+        "hopsworks.cli.session.get_project": project,
+        "hopsworks.cli.session.get_feature_store": fs,
         # A logged-in session has a client; these tests have none, and run as
         # if inside the cluster unless a test says otherwise.
-        mock.patch("hopsworks_common.client._is_external", return_value=False),
+        "hopsworks_common.client._is_external": False,
         # No feature store is shared with the project.
-        mock.patch(
-            "hsfs.core.feature_store_api.FeatureStoreApi._get_all", return_value=[]
-        ),
-    ):
-        yield project
+        "hsfs.core.feature_store_api.FeatureStoreApi._get_all": [],
+    }.items():
+        monkeypatch.setattr(target, mock.MagicMock(return_value=value))
+    return project
 
 
 @pytest.fixture

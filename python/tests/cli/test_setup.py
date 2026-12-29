@@ -12,10 +12,12 @@ import sys
 from unittest import mock
 
 import pytest
+import requests
 from click.testing import CliRunner
 from hopsworks.cli import config
 from hopsworks.cli.commands import setup as setup_mod
 from hopsworks.cli.main import cli
+from hopsworks_common.client.exceptions import RestAPIError
 
 
 @pytest.fixture(autouse=True)
@@ -499,6 +501,37 @@ def test_setup_signs_in_again_when_the_cached_key_is_dead(tmp_home):
     assert verify.call_count == 2  # the dead cached key, then the fresh one
     assert "signing in again" in result.output
     assert config.load().api_key == "NEW.KEY"
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (
+            b'{"errorCode": 150068, "usrMsg": "Not a member of demo"}',
+            "Not a member of demo",
+        ),
+        (b'{"errorCode": 320001, "errorMsg": "Invalid API key"}', "Invalid API key"),
+        (b"<html>Forbidden</html>", "HTTP 403 Forbidden"),
+    ],
+)
+def test_setup_says_why_the_server_refused_the_cached_key(
+    monkeypatch, capsys, body, reason
+):
+    response = requests.Response()
+    response.status_code = 403
+    response.reason = "Forbidden"
+    response._content = body
+    refused = RestAPIError("https://c.app.hopsworks.ai/hopsworks-api/api", response)
+    monkeypatch.setattr(setup_mod.auth, "verify", mock.Mock(side_effect=refused))
+    cfg = config.HopsConfig(host="c.app", api_key="CACHED.KEY", project="demo")
+
+    assert setup_mod._cached_key_works(cfg, hostname_verification=False) is False
+
+    printed = capsys.readouterr()
+    assert (
+        f"Cached key for c.app no longer works ({reason}); signing in again."
+        in printed.out + printed.err
+    )
 
 
 def test_setup_success_prints_a_single_line(tmp_home, isolated_cwd):

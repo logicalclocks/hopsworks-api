@@ -1690,7 +1690,7 @@ class RemoteAgent:
             raise self._timed_out()
         try:
             return await asyncio.wait_for(waited, left)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             raise self._timed_out() from None
 
     @staticmethod

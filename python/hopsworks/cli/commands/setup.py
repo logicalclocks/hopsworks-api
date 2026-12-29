@@ -584,6 +584,19 @@ def _reason(exc: object) -> str:
     return text if len(text) <= 160 else text[:157] + "..."
 
 
+def _server_reason(exc: Exception) -> str | None:
+    """Why the server refused, which a REST error's text only says after its first line."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+    try:
+        body = response.json()
+        message = body.get("usrMsg") or body.get("errorMsg")
+    except Exception:  # noqa: BLE001 - not the server's JSON, such as a proxy's page
+        message = None
+    return message or f"HTTP {response.status_code} {response.reason}"
+
+
 def _failed(host: str, exc: object) -> click.ClickException:
     """The one line every failing path of this command prints.
 
@@ -630,7 +643,7 @@ def _cached_key_works(
         output.info(
             "Cached key for %s no longer works (%s); signing in again.",
             cfg.host or "?",
-            _reason(exc),
+            _server_reason(exc) or _reason(exc),
         )
         return False
     output.success(

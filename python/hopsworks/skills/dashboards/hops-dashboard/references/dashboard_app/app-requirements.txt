@@ -1,0 +1,2 @@
+# Nothing to add: python-agent-pipeline ships fastapi, uvicorn, openai, pyyaml and the trino client
+# (through hopsworks[trino]). An app on a clone of python-app-pipeline needs fastapi and uvicorn here.

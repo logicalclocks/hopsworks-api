@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import requests
-from hopsworks_common import client
+from hopsworks_common import client, semantic_layer
 from hopsworks_common.client.exceptions import RestAPIError, SemanticLayerException
 from hopsworks_common.core import dataset_api, semantic_layer_api
 
@@ -385,7 +385,7 @@ def _confirm_draft(
 
 
 def _term_metrics(app_name: str, term_id: str) -> dict[str, Any]:
-    """The metrics of the system's served build that read a term's tables, and the group-bys over their columns.
+    """The metrics of the system's served build that read a term's tables, and the fields over their columns.
 
     Returns:
         `metrics` (`id`, `name`, `label`, `description`, `type`, `origin`) and `dimensions` (`column_id`, `column_name`, `table_id`, `table_name`, `dimension`).
@@ -413,8 +413,6 @@ def _semantic_project(app_name: str) -> Any:
             return found
     header = _GENERATED_HEADER.format(app_name)
     for found in projects:
-        if found.format != "DBT":
-            continue
         try:
             generated = found.read_file(_GENERATED).content or ""
         except SemanticLayerException as exc:
@@ -439,17 +437,19 @@ def _metrics(app_name: str) -> dict[str, Any]:
     """Every metric the system's semantic project serves, read from the semantic layer.
 
     Returns:
-        `project`, `build` (the build served) and `metrics`, each with `name`, `label`, `description`, `type`, `agg`, `queryable_granularities`, `requires_metric_time`, `filter` and `tags`.
+        `project`, `build` (the build that answered) and `metrics`, each with `name` (`<table>.<field>`), `table`, `field`, `label`, `description`, `datatype`, `expr`, `tags` and `group_by`.
 
     Raises:
         RuntimeError: The project has no semantic project of the system.
         hopsworks.client.exceptions.SemanticLayerException: The gateway refused, for example because no build is valid yet.
     """
     project = _semantic_project(app_name)
+    # One gateway call: two can reach replicas that serve different builds.
+    catalog = project.catalog()
     return {
         "project": project.name,
-        "build": project.serving().build_id,
-        "metrics": [metric.to_dict() for metric in project.list_metrics()],
+        "build": catalog.get("buildId"),
+        "metrics": semantic_layer._metrics(catalog, None),
     }
 
 

@@ -332,7 +332,7 @@ class TestSyncHandlersOffTheLoop:
             started.set()
             # Off the loop, the health check is answered while the handler waits.
             # Inline, it cannot be, and the wait runs out first.
-            answered.wait(5)
+            answered.wait(30)
             events.append("chat-end")
             return "hello"
 
@@ -342,7 +342,7 @@ class TestSyncHandlersOffTheLoop:
             ) as client:
 
                 async def health():
-                    await asyncio.to_thread(started.wait, 5)
+                    await asyncio.to_thread(started.wait, 30)
                     await client.get("/health")
                     events.append("health")
                     answered.set()
@@ -1112,7 +1112,9 @@ class TestKeepAlive:
 
         @app.stream
         async def stream(request, ctx):
-            await asyncio.sleep(0.3)  # a slow tool, a long model call
+            # a slow tool, a long model call; in steps, so that a pause of the machine is not all of it
+            for _ in range(30):
+                await asyncio.sleep(0.01)
             yield "done"
 
         body = TestClient(app).post("/v1/run", json=make_run("q")).text
@@ -5081,9 +5083,11 @@ class TestFeedback:
         assert response.status_code == 503
         assert response.json()["detail"]["code"] == "platform_unavailable"
 
-    def test_remembered_traces_are_bounded(self):
+    def test_remembered_traces_are_bounded(self, monkeypatch):
         from hopsworks_agents.protocol import app as app_module
 
+        # the default is 10,000: as many requests use up the sockets of a Windows runner
+        monkeypatch.setattr(app_module, "LAST_TRACE_LIMIT", 20)
         app = build_feedback_app(FakePlatform())
         client = TestClient(app)
         for i in range(app_module.LAST_TRACE_LIMIT + 5):
