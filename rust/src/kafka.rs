@@ -360,6 +360,24 @@ impl RowProducer {
                 // reports is what frees it. With no broker that can last until the delivery
                 // timeout, so progress, which watches for Ctrl-C, keeps being called.
                 Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), returned)) => {
+                    // An empty queue that refuses the row never takes it: the row is larger than
+                    // queue.buffering.max.kbytes. hsfs sizes the queue above message.max.bytes, so
+                    // this needs a caller's own smaller queue setting (HABLE-445).
+                    if self.in_flight() == 0 {
+                        return Err(ProduceError::Refused(
+                            format!(
+                                "The producer queue did not take a row of {} bytes: the queue is \
+                                 empty. The insert is incomplete - this row was not written to the \
+                                 online feature store. The queue is bounded by \
+                                 'queue.buffering.max.kbytes' and 'queue.buffering.max.messages' \
+                                 (via the 'kafka_producer_config' write option).",
+                                returned.payload.map_or(0, <[u8]>::len)
+                            ),
+                            // No code: hsfs raises it as confluent-kafka's path raises the same
+                            // refusal, a FeatureStoreException.
+                            None,
+                        ));
+                    }
                     record = returned;
                     self.producer.poll(POLL_INTERVAL);
                     self.check_deliveries()?;
@@ -623,6 +641,27 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(error, ProduceError::Stopped), "{error:?}");
+    }
+
+    #[test]
+    fn a_row_larger_than_an_empty_queue_fails_the_write() {
+        // The row is within message.max.bytes and larger than the whole queue, so it never fits.
+        let config = [
+            ("bootstrap.servers".to_string(), "127.0.0.1:1".to_string()),
+            ("queue.buffering.max.kbytes".to_string(), "1".to_string()),
+        ];
+        let producer = RowProducer::new(&config, "fg", Duration::ZERO, &mut no_progress).unwrap();
+        let error = producer
+            .produce("1", &[0; 4096], OwnedHeaders::new(), &mut no_progress)
+            .unwrap_err();
+        let ProduceError::Refused(message, code) = error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            message.contains("a row of 4096 bytes: the queue is empty"),
+            "{message}"
+        );
+        assert_eq!(code, None);
     }
 
     #[test]
