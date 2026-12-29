@@ -1285,6 +1285,7 @@ class TestFeatureGroup:
 
 
 def test_finalize_multi_part_insert_keeps_the_insert_when_the_flush_fails(mocker):
+    mocker.patch("hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True)
     fg = feature_group.FeatureGroup(
         name="test", version=1, featurestore_id=99, primary_key=[], partition_key=[]
     )
@@ -1311,6 +1312,12 @@ def test_finalize_multi_part_insert_keeps_the_insert_when_the_flush_fails(mocker
 
 
 class TestAreStatisticsMissing:
+    @pytest.fixture(autouse=True)
+    def mock_has_deltalake(self, mocker):
+        mocker.patch(
+            "hsfs.feature_group.FeatureGroup._has_deltalake", return_value=True
+        )
+
     @staticmethod
     def _fg(**config):
         return feature_group.FeatureGroup(
