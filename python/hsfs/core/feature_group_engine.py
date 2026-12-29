@@ -14,6 +14,8 @@
 #
 from __future__ import annotations
 
+import json
+import re
 import warnings
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +33,7 @@ from hsfs.core import (
     hudi_engine,
     iceberg_engine,
     job_api,
+    kafka_engine,
     partition_transforms,
     transformation_execution_dag,
     transformation_function_engine,
@@ -44,6 +47,7 @@ from hsfs.storage_connector import StorageConnector
 if TYPE_CHECKING:
     import pandas as pd
     import polars as pl
+    import pyarrow as pa
     from hsfs.feature import Feature
 
 
@@ -375,6 +379,296 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
             ),
             ge_report,
         )
+
+    _ONLINE_KEYS_A_READ = 50_000
+    _ONLINE_KEYS_A_DIGEST = 10_000
+    # The most rows and bytes of one step of an online replace.
+    _ONLINE_STEP = (50_000, 64 * 1024 * 1024)
+
+    def _publish_replace(
+        self,
+        feature_group: fg.FeatureGroup,
+        folder: str,
+        rows: int,
+        commit_properties: dict[str, Any],
+        merge: bool = False,
+        allow_empty: bool = False,
+        allow_empty_columns: bool = False,
+        write_options: dict[str, Any] | None = None,
+    ):
+        """Replace the rows of the feature group with the batches that `insert` staged in `folder`.
+
+        `insert(df, write_options={"stage": folder})` checks and stages one batch and changes nothing a reader sees.
+        The offline table changes in one commit.
+        The online table is never emptied: each new row is written over its old one, and the keys that are gone are deleted in step with that.
+        """
+        delta = delta_engine.DeltaEngine(
+            feature_group.feature_store_id,
+            feature_group.feature_store_name,
+            feature_group,
+            None,
+            None,
+        )
+        # Before the offline commit, so that a read that fails or does not fit leaves both stores as they are.
+        gone = (
+            self._online_keys_gone(feature_group, delta, folder, commit_properties)
+            if feature_group.online_enabled
+            else None
+        )
+        commit = delta._publish_replace(
+            folder, rows, commit_properties, merge, allow_empty, allow_empty_columns
+        )
+        if gone is not None:
+            self._replace_online(
+                feature_group, delta, folder, gone, write_options or {}
+            )
+        return commit
+
+    @staticmethod
+    def _online_keys_gone(feature_group, delta, folder, commit_properties) -> pa.Table:
+        """The online keys on which no staged row will be written, in the form in which the online store holds them."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from hsfs.core.vector_db_client import VectorDbClient
+
+        names = feature_group.primary_key
+        # The online table itself says what a run that ended early left there.
+        # The version before covers rows of the last run that OnlineFS has not written yet.
+        before = delta._keys_before_replace(commit_properties)
+        schema = before.schema
+        texts = FeatureGroupEngine._text_keys(schema)
+
+        def stored(tables):
+            return FeatureGroupEngine._keys_as_stored_online(
+                feature_group, pa.concat_tables([schema.empty_table(), *tables])
+            )
+
+        # In one thread: with a thread for each core the join of a million keys took 1.2 GB in place of 0.5, and no less time.
+        def distinct(table):
+            return table.group_by(names, use_threads=False).aggregate([])
+
+        def without(table, other):
+            return table.join(other, names, join_type="left anti", use_threads=False)
+
+        new = pa.concat_tables(
+            [
+                schema.empty_table(),
+                *(
+                    pq.read_table(file, columns=names).select(names).cast(schema)
+                    for file in delta._staged_files(folder)
+                ),
+            ]
+        )
+        if feature_group.embedding_index:
+            online = stored(
+                page.select(names).cast(schema)
+                for page in VectorDbClient._key_pages(feature_group)
+            )
+            # A document's id has the key uncut, so a key of the version before is deleted as it stands there.
+            # Of a key that the index alone knows there are the milliseconds of its field, which delete it if it has no more digits.
+            gone = [
+                without(distinct(before), new),
+                without(distinct(online), stored([before, new])),
+            ]
+            return pa.concat_tables(gone).drop_null().combine_chunks()
+        with feature_group.select(names).read_batches(
+            online=True, batch_size=FeatureGroupEngine._ONLINE_KEYS_A_READ
+        ) as batches:
+            online = stored(
+                pa.Table.from_batches([batch]).select(names).cast(schema)
+                for batch in batches
+            )
+        new = stored([new])
+
+        held = distinct(pa.concat_tables([stored([before]), online]))
+        # A null equals nothing, so it would stay, and the online store holds no null key.
+        gone = without(held, new).drop_null().select(names).combine_chunks()
+        if not gone.num_rows or not texts:
+            return gone
+        # A key that a staged row has in another spelling is no key that is gone: its delete would meet that row.
+        # Only the load says so, and not the online rows, which change while OnlineFS writes the rows of the last run.
+        compared = FeatureGroupEngine._keys_as_compared_online
+        place = "__place"
+        kept = without(
+            compared(feature_group, gone, texts).append_column(
+                place, pa.array(range(gone.num_rows))
+            ),
+            compared(feature_group, distinct(new).select(names), texts),
+        )
+        return gone.take(kept[place]).combine_chunks()
+
+    @staticmethod
+    def _text_keys(schema: pa.Schema) -> list[str]:
+        """The key columns that MySQL compares by a collation; any other one is equal only to itself."""
+        import pyarrow as pa
+
+        def is_one_of(field, *kinds):
+            return any(getattr(pa.types, f"is_{kind}")(field.type) for kind in kinds)
+
+        texts = [f.name for f in schema if is_one_of(f, "string", "large_string")]
+        for field in schema:
+            if field.name not in texts and not is_one_of(
+                field,
+                *("integer", "floating", "decimal", "boolean", "temporal"),
+                *("binary", "large_binary", "fixed_size_binary"),
+            ):
+                raise exceptions.FeatureStoreException(
+                    f"The primary key column {field.name} has the type {field.type}, whose online keys cannot be compared. Nothing was written."
+                )
+        return texts
+
+    @staticmethod
+    def _compared_online(letters: str, charset: str, collation: str) -> str:
+        """The SQL for a digest of what a column with this collation compares of the text `letters`, itself SQL."""
+
+        def as_column(value):
+            return f"CONVERT({value} USING `{charset}`) COLLATE `{collation}`"
+
+        weights = f"WEIGHT_STRING({as_column(letters)})"
+        return (
+            f"MD5(IF({as_column(repr(''))} = {as_column(repr(' '))}, "
+            f"TRIM(TRAILING WEIGHT_STRING({as_column(repr(' '))}) FROM {weights}), {weights}))"
+        )
+
+    @staticmethod
+    def _keys_as_stored_online(feature_group, keys: pa.Table) -> pa.Table:
+        """The keys with each timestamp cut as the online store cuts it.
+
+        A `timestamp` column holds whole seconds, a `timestamp(n)` one n digits more, and the field of a vector index milliseconds.
+        Compared uncut, 12:00:01.250 looks like another key than the 12:00:01 that its own row has online.
+        """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        for index, field in enumerate(keys.schema):
+            if not pa.types.is_timestamp(field.type):
+                continue
+            online_type = feature_group.get_feature(field.name).online_type or ""
+            digits = re.search(r"\((\d)\)", online_type)
+            kept = (
+                3 if feature_group.embedding_index else int(digits[1]) if digits else 0
+            )
+            cut = pc.floor_temporal(
+                keys.column(index), multiple=10 ** (6 - kept), unit="microsecond"
+            )
+            keys = keys.set_column(index, field, cut.cast(field.type))
+        return keys
+
+    @staticmethod
+    def _keys_as_compared_online(
+        feature_group, keys: pa.Table, texts: list[str]
+    ) -> pa.Table:
+        """The keys with each of the `texts` replaced by a digest of what its online column compares of it.
+
+        A column compares strings by its collation, and the usual one takes `Rene`, `rene` and `ren\u00e9 ` for one key.
+        MySQL gives what it compares of a string, the weights of its letters.
+        Where the collation ignores trailing spaces their weights go, as `=` pads the shorter string with them.
+        """
+        import pyarrow as pa
+        from sqlalchemy import text
+
+        select, connector = feature_group.select(texts)._prep_read(True, {})
+
+        def answer(statement, **values):
+            return pa.Table.from_batches(
+                engine._get_instance()._stream_batches(
+                    text(statement).bindparams(**values),
+                    connector,
+                    {},
+                    True,
+                    FeatureGroupEngine._ONLINE_KEYS_A_READ,
+                )
+            )
+
+        # The join gives a row for an empty table too.
+        columns = answer(
+            "SELECT "
+            + ", ".join(
+                f"CHARSET(`{name}`) AS charset_{n}, COLLATION(`{name}`) AS collation_{n}"
+                for n, name in enumerate(texts)
+            )
+            + f" FROM (SELECT 1) one LEFT JOIN (SELECT * FROM ({select}) held LIMIT 1) held ON TRUE"
+        ).to_pylist()[0]
+        for n, name in enumerate(texts):
+            digest = FeatureGroupEngine._compared_online(
+                "letters", columns[f"charset_{n}"], columns[f"collation_{n}"]
+            )
+            size = FeatureGroupEngine._ONLINE_KEYS_A_DIGEST
+            digests = [
+                answer(
+                    f"SELECT {digest} AS digest FROM JSON_TABLE(:keys, '$[*]' COLUMNS ("
+                    "place FOR ORDINALITY, letters LONGTEXT CHARACTER SET utf8mb4 PATH '$')) texts ORDER BY place",
+                    # As they are, since an escaped emoji has 12 bytes in place of 4, and MySQL bounds a statement by its bytes.
+                    keys=json.dumps(
+                        keys[name].slice(start, size).to_pylist(), ensure_ascii=False
+                    ),
+                )["digest"].cast(pa.string())
+                for start in range(0, keys.num_rows, size)
+            ]
+            keys = keys.set_column(
+                keys.schema.get_field_index(name),
+                name,
+                pa.chunked_array(
+                    [chunk for column in digests for chunk in column.chunks],
+                    pa.string(),
+                ),
+            )
+        return keys
+
+    @staticmethod
+    def _replace_online(feature_group, delta, folder, gone: pa.Table, write_options):
+        """Write the staged rows online, and delete the keys that are gone in step with them.
+
+        Keys leave before the rows of their step come. With every key new the online table would otherwise hold the old rows and the new ones at once, which a project near its memory limit has no room for.
+        Each step takes its share of them, so that the table is not empty before the last rows are written.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        python_engine = engine._get_instance()
+
+        files = delta._staged_files(folder)
+        staged = sum(pq.read_metadata(file).num_rows for file in files)
+        written = sent = 0
+
+        def step(rows, batches):
+            nonlocal written, sent
+            written += rows
+            # The last step takes all that are left.
+            due = (
+                gone.num_rows * written // staged if written < staged else gone.num_rows
+            )
+            deleted = gone.slice(sent, due - sent)
+            sent = due
+            if deleted.num_rows:
+                python_engine._delete_dataframe_kafka(
+                    feature_group, deleted.to_pandas(), write_options
+                )
+            if batches:
+                python_engine._write_dataframe_kafka(
+                    feature_group,
+                    pa.Table.from_batches(batches).to_pandas(),
+                    write_options,
+                    kafka_engine._STORAGE_ONLINE,
+                )
+
+        most, most_bytes = FeatureGroupEngine._ONLINE_STEP
+        if gone.num_rows:
+            # Ten steps or more, so that few of the rows are away at once.
+            most = min(most, max(1, staged // 10))
+        batches, rows, size = [], 0, 0
+        _, schema = delta._replace_target()
+        for staged_batch in delta._staged_rows(files, schema):
+            for start in range(0, staged_batch.num_rows, most):
+                batch = staged_batch.slice(start, most)
+                batches.append(batch)
+                rows += batch.num_rows
+                size += batch.nbytes
+                if rows >= most or size >= most_bytes:
+                    step(rows, batches)
+                    batches, rows, size = [], 0, 0
+        if batches or not staged:
+            step(rows, batches)
 
     def _commit_details(self, feature_group, wallclock_time, limit):
         if (

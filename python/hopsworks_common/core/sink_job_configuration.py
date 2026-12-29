@@ -93,15 +93,24 @@ class FullLoadConfig:
         self,
         source_cursor_field: str | None = None,
         initial_value: str | None = None,
+        allow_empty: bool | None = None,
+        allow_empty_columns: bool | None = None,
     ):
         self._source_cursor_field = source_cursor_field
         self._initial_value = initial_value
+        self._allow_empty = allow_empty
+        self._allow_empty_columns = allow_empty_columns
 
     def to_dict(self):
-        return {
+        out = {
             "sourceCursorField": self._source_cursor_field,
             "initialValue": self._initial_value,
         }
+        if self._allow_empty is not None:
+            out["allowEmpty"] = self._allow_empty
+        if self._allow_empty_columns is not None:
+            out["allowEmptyColumns"] = self._allow_empty_columns
+        return out
 
     @classmethod
     def from_response_json(cls, json_dict):
@@ -109,7 +118,21 @@ class FullLoadConfig:
         return cls(
             source_cursor_field=json_decamelized.get("source_cursor_field"),
             initial_value=json_decamelized.get("initial_value"),
+            allow_empty=json_decamelized.get("allow_empty"),
+            allow_empty_columns=json_decamelized.get("allow_empty_columns"),
         )
+
+    @public
+    @property
+    def allow_empty(self) -> bool | None:
+        """For a load that replaces: True lets a source without rows empty the feature group. None or False: such a run fails, and the rows stay."""
+        return self._allow_empty
+
+    @public
+    @property
+    def allow_empty_columns(self) -> bool | None:
+        """For a load that replaces: True lets a column that holds values be without any in the new rows. None or False: such a run fails, and the rows stay."""
+        return self._allow_empty_columns
 
     @public
     @property
@@ -138,6 +161,8 @@ class LoadingConfig:
         source_cursor_field: str | None = None,
         initial_value: str | None = None,
         rest_filter_param: str | None = None,
+        allow_empty: bool | None = None,
+        allow_empty_columns: bool | None = None,
     ):
         if isinstance(loading_strategy, LoadingStrategy):
             self._loading_strategy = loading_strategy
@@ -158,6 +183,27 @@ class LoadingConfig:
         self._source_cursor_field = source_cursor_field
         self._initial_value = initial_value
         self._rest_filter_param = rest_filter_param
+        if (
+            not (allow_empty is None and allow_empty_columns is None)
+            and self._loading_strategy != LoadingStrategy.FULL_LOAD
+        ):
+            raise ValueError(
+                "allow_empty and allow_empty_columns go with the FULL_LOAD loading strategy only."
+            )
+        self._allow_empty = allow_empty
+        self._allow_empty_columns = allow_empty_columns
+
+    @public
+    @property
+    def allow_empty(self) -> bool | None:
+        """For a load that replaces: True lets a source without rows empty the feature group. None or False: such a run fails, and the rows stay."""
+        return self._allow_empty
+
+    @public
+    @property
+    def allow_empty_columns(self) -> bool | None:
+        """For a load that replaces: True lets a column that holds values be without any in the new rows. None or False: such a run fails, and the rows stay."""
+        return self._allow_empty_columns
 
     def to_dict(self):
         incremental_config = None
@@ -209,6 +255,10 @@ class LoadingConfig:
                 "sourceCursorField": self._source_cursor_field,
                 "initialValue": self._initial_value,
             }
+            if self._allow_empty is not None:
+                full_load_config["allowEmpty"] = self._allow_empty
+            if self._allow_empty_columns is not None:
+                full_load_config["allowEmptyColumns"] = self._allow_empty_columns
             if all(value is None for value in full_load_config.values()):
                 full_load_config = None
 
@@ -230,6 +280,7 @@ class LoadingConfig:
         source_cursor_field = None
         initial_value = None
         rest_filter_param = None
+        allow_empty = allow_empty_columns = None
         if incremental_config:
             source_cursor_field = incremental_config.get("source_cursor_field")
             rest_filter_param = incremental_config.get("rest_filter_param")
@@ -247,12 +298,16 @@ class LoadingConfig:
         elif full_load_config:
             source_cursor_field = full_load_config.get("source_cursor_field")
             initial_value = full_load_config.get("initial_value")
+            allow_empty = full_load_config.get("allow_empty")
+            allow_empty_columns = full_load_config.get("allow_empty_columns")
 
         return cls(
             loading_strategy=loading_strategy,
             source_cursor_field=source_cursor_field,
             initial_value=initial_value,
             rest_filter_param=rest_filter_param,
+            allow_empty=allow_empty,
+            allow_empty_columns=allow_empty_columns,
         )
 
     def to_json(self):

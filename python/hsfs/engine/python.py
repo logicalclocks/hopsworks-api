@@ -1509,6 +1509,18 @@ class Engine:
                 storage,
             )
 
+        stage = (offline_write_options or {}).get("stage")
+        if stage:
+            # One batch of a replace: FeatureGroupEngine._publish_replace writes them all to both stores.
+            delta_engine.DeltaEngine(
+                feature_store_id=feature_group.feature_store_id,
+                feature_store_name=feature_group.feature_store_name,
+                feature_group=feature_group,
+                spark_context=None,
+                spark_session=None,
+            )._stage_batch(dataframe, stage)
+            return None
+
         inserted = False
         if (
             storage in [None, "offline"]

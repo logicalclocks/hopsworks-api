@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import uuid
 import warnings
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
@@ -145,6 +146,13 @@ class DeltaEngine:
     DELTA_GLUE_CATALOG_IMPL = "org.apache.spark.sql.delta.catalog.DeltaCatalog"
     APPEND = "append"
     REPLACE = "replace"
+    # A publish holds one staged row group, the batches that delta-rs queues before its writer and the writer's row
+    # group. Each has a bound in rows and one in bytes, since a row may be a few numbers or a document.
+    STAGE_ROW_GROUP = (16 * 1024, 16 * 1024 * 1024)
+    PUBLISH_BATCH = (1024, 1024 * 1024)
+    PUBLISH_ROW_GROUP = (128 * 1024, 64 * 1024 * 1024)
+    # What Parquet adds to a row group for each column, however few its rows: 94 bytes for a column of numbers.
+    COLUMN_HEADERS_BYTES = 128
     RETENTION_CHECK_CONF = "spark.databricks.delta.retentionDurationCheck.enabled"
     OPTIMIZE_THREADS_CONF = "spark.databricks.delta.optimize.maxThreads"
     OPTIMIZE_FILE_SIZE_CONF = "spark.databricks.delta.optimize.maxFileSize"
@@ -1645,6 +1653,376 @@ class DeltaEngine:
             self._spark_session, location, storage_options=storage_options
         )
 
+    def _replace_target(self):
+        """The Delta table that a replace writes to, `None` before the first write, and its Arrow schema.
+
+        The fields are nullable, as a staged batch may lack a feature.
+        A feature group that delta-rs may not write to is refused, as in `_write_delta_rs_dataset`.
+        """
+        partition_transforms._require_writable(self._feature_group)
+        self._require_spark_for_clustered("write to")
+        import pyarrow as pa
+        from deltalake import DeltaTable as DeltaRsTable
+        from deltalake.exceptions import TableNotFoundError
+
+        try:
+            table = DeltaRsTable(
+                self._get_delta_rs_location(),
+                storage_options=self._get_delta_rs_storage_options() or None,
+            )
+        except TableNotFoundError:
+            return None, pa.schema(
+                [
+                    pa.field(
+                        feature.name,
+                        _convert_offline_type_to_pyarrow_type(feature.type),
+                    )
+                    for feature in self._feature_group.columns
+                ]
+            )
+        return table, pa.schema(
+            [
+                field.with_nullable(True)
+                for field in pa.schema(table.schema().to_arrow())
+            ]
+        )
+
+    def _stage_batch(self, dataset, folder: str) -> None:
+        """Write one batch of a staged replace to `folder`, for `_publish_replace`, and leave the table alone.
+
+        The batch gets the table's own Arrow types here, where a value that does not fit still names its batch.
+        The file has its final name only once it is whole, and no two writers share a name.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        if HAS_POLARS:
+            import polars as pl
+
+            if isinstance(dataset, pl.DataFrame):
+                dataset = dataset.to_arrow()
+        dataset = self._prepare_df_for_delta(dataset)
+        _, schema = self._replace_target()
+        unknown = [n for n in dataset.column_names if n not in schema.names]
+        if unknown:
+            raise FeatureStoreException(
+                f"Columns {', '.join(unknown)} are not in the table of {self._label()}."
+            )
+        dataset = pa.Table.from_arrays(
+            [
+                dataset.column(field.name).cast(field.type)
+                if field.name in dataset.column_names
+                else pa.nulls(dataset.num_rows, field.type)
+                for field in schema
+            ],
+            schema=schema,
+        )
+        name = uuid.uuid4().hex
+        part = os.path.join(folder, f".{name}")
+        pq.write_table(
+            dataset,
+            part,
+            compression="zstd",
+            row_group_size=self._rows_within(
+                self.STAGE_ROW_GROUP, dataset.num_rows, dataset.nbytes
+            ),
+        )
+        os.replace(part, os.path.join(folder, f"{name}.parquet"))
+
+    @staticmethod
+    def _rows_within(bound: tuple[int, int], rows: int, size: int) -> int:
+        """How many rows stay within `bound`, a number of rows and of bytes, where `rows` rows take `size` bytes."""
+        most, most_bytes = bound
+        return max(1, min(most, most_bytes * rows // max(size, 1)))
+
+    def _label(self) -> str:
+        return (
+            f"feature group {self._feature_group.name} v{self._feature_group.version}"
+        )
+
+    def _publish_replace(
+        self,
+        folder: str,
+        rows: int,
+        commit_properties: dict[str, Any],
+        merge: bool = False,
+        allow_empty: bool = False,
+        allow_empty_columns: bool = False,
+    ) -> feature_group_commit.FeatureGroupCommit:
+        """Replace every row of the table with the batches staged in `folder`, in one commit.
+
+        A reader sees the old rows until that commit and the new rows from it on.
+        `rows` is what the caller staged; a folder that holds another number is refused before the table is touched.
+        So is a load without any row while the table holds some, unless `allow_empty`.
+        So is a load with rows but without one value in a column that holds values now, unless `allow_empty_columns`.
+        A call that is made again with the same `commit_properties` commits no second time: it finds the first commit by its transaction, counts it and registers it.
+        With `merge` a key that was staged more than once, in one batch or in several, keeps its last row.
+        """
+        import pyarrow.parquet as pq
+        from deltalake import DeltaTable as DeltaRsTable
+        from deltalake import WriterProperties
+        from deltalake import write_deltalake as deltars_write
+
+        files = self._staged_files(folder)
+        footers = [pq.read_metadata(file) for file in files]
+        staged = sum(footer.num_rows for footer in footers)
+        groups = [
+            footer.row_group(group)
+            for footer in footers
+            for group in range(footer.num_row_groups)
+        ]
+        if staged != rows:
+            raise FeatureStoreException(
+                f"The load staged {rows} rows and {staged} are there. "
+                f"The rows of {self._label()} were not changed. Run the load again."
+            )
+        location = self._get_delta_rs_location()
+        options = self._get_delta_rs_storage_options() or None
+        table, schema = self._replace_target()
+        kept = self._last_of_each_key(files, schema) if merge and files else None
+        if kept is not None:
+            rows = kept.true_count
+        own = self._version_of(table, commit_properties)
+        if own is None:
+            if table is not None and staged:
+                self._check_lost_values(table, files, allow_empty_columns)
+            elif (
+                table is not None
+                and not allow_empty
+                and table.to_pyarrow_dataset().count_rows()
+            ):
+                raise FeatureStoreException(
+                    f"The load has no rows, and {self._label()} holds some. "
+                    "Its rows were not changed. If that is right, allow an empty source on this load."
+                )
+            if table is None:
+                layout = {
+                    "partition_by": self._feature_group.partition_key or None,
+                    "configuration": {self.DELTA_ENABLE_CHANGE_DATA_FEED: "true"},
+                }
+            else:
+                layout = {"mode": "overwrite"}
+            deltars_write(
+                location,
+                self._staged_rows(files, schema, kept)
+                if files
+                else schema.empty_table(),
+                storage_options=options,
+                commit_properties=self._commit_properties(
+                    {"commit_properties": commit_properties}
+                ),
+                writer_properties=WriterProperties(
+                    compression="SNAPPY",
+                    # By the widest rows of the load, as they may all come together.
+                    max_row_group_size=min(
+                        (
+                            self._rows_within(
+                                self.PUBLISH_ROW_GROUP,
+                                group.num_rows,
+                                group.total_byte_size
+                                - group.num_columns * self.COLUMN_HEADERS_BYTES,
+                            )
+                            for group in groups
+                        ),
+                        default=self.PUBLISH_ROW_GROUP[0],
+                    ),
+                ),
+                **layout,
+            )
+            table = DeltaRsTable(location, storage_options=options)
+            own = self._version_of(table, commit_properties)
+        published = self._row_count(
+            DeltaRsTable(location, version=own, storage_options=options)
+        )
+        if published != rows:
+            message = f"The replace wrote {published} of {rows} rows to {self._label()}, as version {own} of its table."
+            table.update_incremental()
+            if own and table.version() == own:
+                table.restore(own - 1)
+                raise FeatureStoreException(f"{message} The earlier rows are back.")
+            raise FeatureStoreException(
+                f"{message} Version {own - 1 if own else 'none'} holds the earlier rows."
+            )
+        return self._feature_group_api._commit(
+            self._feature_group,
+            self._get_last_commit_metadata(
+                None, location, storage_options=options, version=own
+            ),
+        )
+
+    @staticmethod
+    def _row_count(table) -> int:
+        return sum(
+            table.get_add_actions(flatten=True).column("num_records").to_pylist()
+        )
+
+    def _version_of(self, table, commit_properties: dict[str, Any]) -> int | None:
+        """The version that a commit with these properties made, `None` when there is none."""
+        from deltalake import DeltaTable as DeltaRsTable
+
+        app_id = str(commit_properties["app_id"])
+        wanted = int(commit_properties["version"])
+        if table is None or table.transaction_version(app_id) != wanted:
+            return None
+        version = table.version()
+        while version:
+            before = DeltaRsTable(
+                self._get_delta_rs_location(),
+                version=version - 1,
+                storage_options=self._get_delta_rs_storage_options() or None,
+            )
+            if before.transaction_version(app_id) != wanted:
+                break
+            version -= 1
+        return version
+
+    def _check_lost_values(self, table, files: list[str], allowed: bool) -> None:
+        """Refuse a replace that would leave a column without the values it holds now, or name the column when that is `allowed`.
+
+        The footers clear almost every column. The rows are read for the others alone, since a list column of empty lists has no value in its footer either.
+        """
+        import pyarrow.dataset as ds
+        import pyarrow.parquet as pq
+
+        filled = set()
+        for file in files:
+            metadata = pq.read_metadata(file)
+            for group in range(metadata.num_row_groups):
+                for index in range(metadata.num_columns):
+                    chunk = metadata.row_group(group).column(index)
+                    statistics = chunk.statistics
+                    if (
+                        statistics is None
+                        or not statistics.has_null_count
+                        or statistics.null_count < chunk.num_values
+                    ):
+                        filled.add(chunk.path_in_schema.split(".")[0])
+        current = table.to_pyarrow_dataset()
+        staged = ds.dataset(files, schema=current.schema, format="parquet")
+        lost = [
+            name
+            for name in current.schema.names
+            if name not in filled
+            and current.count_rows(filter=ds.field(name).is_valid())
+            and not staged.count_rows(filter=ds.field(name).is_valid())
+        ]
+        if not lost:
+            return
+        message = f"No row of the load has a value in {', '.join(lost)}, and {self._label()} holds values there."
+        if not allowed:
+            raise FeatureStoreException(
+                f"{message} Its rows were not changed. If that is right, allow empty columns on this load."
+            )
+        _logger.warning(f"{message} The load allows that, so they go.")
+
+    @staticmethod
+    def _staged_files(folder: str) -> list[str]:
+        """The staged batches in the order they were written."""
+        return sorted(
+            (e.path for e in os.scandir(folder) if e.name.endswith(".parquet")),
+            key=lambda path: os.stat(path).st_mtime_ns,
+        )
+
+    def _upsert_keys(self) -> list[str]:
+        """The columns by which an upsert finds a row, as `_generate_merge_query` names them."""
+        group = self._feature_group
+        event_time = [group.event_time] if group.event_time else []
+        return list(
+            dict.fromkeys(
+                [*group.primary_key, *event_time, *(group.partition_key or [])]
+            )
+        )
+
+    def _last_of_each_key(self, files: list[str], schema) -> pa.BooleanArray:
+        """Which of the staged rows, in the order they were staged, is the last of its key.
+
+        A null is a key like any other value here, so no key stands twice.
+        """
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        keys = self._upsert_keys()
+        columns = pa.schema([schema.field(key) for key in keys])
+        staged = pa.concat_tables(
+            pq.ParquetFile(file, pre_buffer=False)
+            .read(columns=keys, use_threads=False)
+            .select(keys)
+            .cast(columns)
+            for file in files
+        )
+        row = "__staged_row"
+        last = (
+            staged.append_column(row, pa.array(np.arange(staged.num_rows)))
+            .group_by(keys, use_threads=False)
+            .aggregate([(row, "max")])
+        )
+        kept = np.zeros(staged.num_rows, dtype=bool)
+        kept[last[f"{row}_max"].to_numpy()] = True
+        return pa.array(kept)
+
+    def _staged_rows(self, files: list[str], schema, kept=None) -> pa.RecordBatchReader:
+        """The staged rows in the order they were staged, only the `kept` ones where given.
+
+        One file after the other in this thread: a dataset scanner reads ahead, which took 1.2 GB for 100 text columns where the job may have 2 GB in all.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        def staged_batches():
+            for file in files:
+                with pq.ParquetFile(file, pre_buffer=False) as staged:
+                    for group in range(staged.num_row_groups):
+                        table = staged.read_row_group(group, use_threads=False)
+                        yield from table.to_batches(
+                            max_chunksize=self._rows_within(
+                                self.PUBLISH_BATCH, table.num_rows, table.nbytes
+                            )
+                        )
+
+        def batches():
+            start = 0
+            for batch in staged_batches():
+                rows = batch.num_rows
+                if kept is not None:
+                    batch = batch.filter(kept.slice(start, rows))
+                start += rows
+                # A batch that was staged before a column was added gets nulls for it.
+                yield pa.RecordBatch.from_arrays(
+                    [
+                        batch.column(field.name).cast(field.type)
+                        if field.name in batch.schema.names
+                        else pa.nulls(batch.num_rows, field.type)
+                        for field in schema
+                    ],
+                    schema=schema,
+                )
+
+        return pa.RecordBatchReader.from_batches(schema, batches())
+
+    def _keys_before_replace(self, commit_properties: dict[str, Any]) -> pa.Table:
+        """The primary keys that the table held before the replace with these `commit_properties`, made or still to come."""
+        import pyarrow as pa
+        from deltalake import QueryBuilder
+
+        table, schema = self._replace_target()
+        keys = self._feature_group.primary_key
+        key_schema = pa.schema([schema.field(key) for key in keys])
+        own = self._version_of(table, commit_properties)
+        if table is None or own == 0:
+            return key_schema.empty_table()
+        if own is not None:
+            table.load_as_version(own - 1)
+        columns = ", ".join(f'"{key}"' for key in keys)
+        # Not DeltaTable.to_pyarrow_table: a process that called it can abort when it exits, and its job then fails.
+        rows = (
+            QueryBuilder()
+            .register("before", table)
+            .execute(f"SELECT {columns} FROM before")
+            .read_all()
+        )
+        return pa.table(rows).cast(key_schema)
+
     @staticmethod
     def _match_table_timestamp_zones(dataset, delta_table):
         """Give the dataset's timestamps the time zone of the table's, at any depth.
@@ -2399,11 +2777,15 @@ class DeltaEngine:
 
     @staticmethod
     def _get_last_commit_metadata(
-        spark_context, base_path, storage_options: dict | None = None
+        spark_context,
+        base_path,
+        storage_options: dict | None = None,
+        version: int | None = None,
     ):
         """Retrieve oldest and last data-changing commits (MERGE/WRITE) from a Delta table.
 
         Uses shared filtering logic for both Spark and delta-rs.
+        With `version` the last commit is that one, also when another writer has committed since.
         """
         data_ops = ["MERGE", "WRITE"]
         _logger.debug(f"Retrieving last commit metadata for Delta table at {base_path}")
@@ -2509,7 +2891,12 @@ class DeltaEngine:
             return None
 
         # --- Shared logic below ---
-        filtered = [c for c in history_records if c.get("operation") in data_ops]
+        filtered = [
+            c
+            for c in history_records
+            if c.get("operation") in data_ops
+            and (version is None or c["version"] <= version)
+        ]
         if not filtered:
             return None
 
