@@ -148,20 +148,22 @@ def _epoch_seconds(value):
     return (value - datetime.fromtimestamp(0)).total_seconds()
 
 
-def _spark_run_golden(spark, resource, source_rows, spine_rows, literals=None):
+def _spark_run_golden(
+    spark, resource, source_rows, spine_rows, literals=None, ts_type="timestamp"
+):
     with open(f"{RESOURCES}/{resource}") as f:
         sql = f.read().strip()
     for literal, value in (literals or {}).items():
         assert literal in sql
         sql = sql.replace(literal, value)
     spark.createDataFrame(source_rows, "pk long, sec double, amount double").selectExpr(
-        "pk", "timestamp_seconds(sec) AS ts", "amount"
+        "pk", f"CAST(timestamp_seconds(sec) AS {ts_type}) AS ts", "amount"
     ).write.mode("overwrite").saveAsTable("fs1.fg1_1")
     spark.createDataFrame(
         spine_rows, "pk long, sec double, is_fraud double"
-    ).selectExpr("pk", "timestamp_seconds(sec) AS ts", "is_fraud").write.mode(
-        "overwrite"
-    ).saveAsTable("fs1.labels_1")
+    ).selectExpr(
+        "pk", f"CAST(timestamp_seconds(sec) AS {ts_type}) AS ts", "is_fraud"
+    ).write.mode("overwrite").saveAsTable("fs1.labels_1")
     return spark.sql(sql).collect()
 
 
@@ -192,9 +194,14 @@ def _duckdb_run_golden(resource, source_rows, spine_rows, literals=None):
 class TestPitWindowedTimelineGoldenSql:
     """Execute the backend-GENERATED sum/count statements verbatim."""
 
-    def test_spark_generated_sql(self, golden_spark):
+    @pytest.mark.parametrize("ts_type", ["timestamp", "timestamp_ntz"])
+    def test_spark_generated_sql(self, golden_spark, ts_type):
         rows = _spark_run_golden(
-            golden_spark, "pit_windowed_timeline_spark.sql", GOLDEN_SOURCE, GOLDEN_SPINE
+            golden_spark,
+            "pit_windowed_timeline_spark.sql",
+            GOLDEN_SOURCE,
+            GOLDEN_SPINE,
+            ts_type=ts_type,
         )
         got = sorted(
             [
@@ -234,12 +241,14 @@ class TestPitWindowedExtremumGoldenSql:
     epoch ordinal.
     """
 
-    def test_spark_generated_sql(self, golden_spark):
+    @pytest.mark.parametrize("ts_type", ["timestamp", "timestamp_ntz"])
+    def test_spark_generated_sql(self, golden_spark, ts_type):
         rows = _spark_run_golden(
             golden_spark,
             "pit_windowed_extremum_spark.sql",
             EXTREMUM_SOURCE,
             EXTREMUM_SPINE,
+            ts_type=ts_type,
         )
         got = sorted(
             [
