@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import email.utils
 import hashlib
 import logging
 import os
@@ -57,11 +58,44 @@ class Client:
     # GenericErrorCode.TOO_MANY_REQUESTS: the backend's rate limiter refused the request before any resource ran, so it is safe to resend.
     RATE_LIMITED_ERROR_CODE = 120015
     RATE_LIMITED_RETRY_BUDGET_SECONDS = 60
+    # How far Hopsworks' clock may be from this one, in seconds, before any response has said what it reads.
+    UNMEASURED_CLOCK_UNCERTAINTY_SECONDS = 3600.0
+    # The offset of Hopsworks' clock from this one, in seconds, and how far off that offset can be, from the Date header
+    # of the last response that carried one.
+    _server_clock: tuple[float, float] | None = None
 
     APIKEY_FILE = "api.key"
     REST_ENDPOINT = "REST_ENDPOINT"
     DEFAULT_DATABRICKS_ROOT_VIRTUALENV_ENV = "DEFAULT_DATABRICKS_ROOT_VIRTUALENV_ENV"
     HOPSWORKS_PUBLIC_HOST = "HOPSWORKS_PUBLIC_HOST"
+
+    def _record_server_clock(
+        self, response: requests.Response, sent_at: float, received_at: float
+    ) -> None:
+        """Keep the offset of Hopsworks' clock that the response's Date header shows."""
+        try:
+            date = response.headers.get("Date")
+            if not isinstance(date, str):
+                return
+            server_time = email.utils.parsedate_to_datetime(date).timestamp()
+        except (AttributeError, TypeError, ValueError):
+            return
+        # The header has whole seconds, and the server read its clock between the send and the receipt.
+        self._server_clock = (
+            server_time + 0.5 - (sent_at + received_at) / 2,
+            0.5 + (received_at - sent_at) / 2,
+        )
+
+    def _server_time(self) -> tuple[float, float]:
+        """Hopsworks' clock now, as a POSIX timestamp, and how many seconds that estimate can be off.
+
+        Hopsworks keeps the clocks of its cluster synchronised, so it is the clock that decides when a row has expired; this client's clock can be skewed.
+        The estimate comes from the Date header of the last response that carried one, and is this client's clock with UNMEASURED_CLOCK_UNCERTAINTY_SECONDS before any did.
+        """
+        if self._server_clock is None:
+            return time.time(), self.UNMEASURED_CLOCK_UNCERTAINTY_SECONDS
+        offset, uncertainty = self._server_clock
+        return time.time() + offset, uncertainty
 
     def _get_verify(self, verify: bool, trust_store_path: str | None) -> str | bool:
         """Get verification method for sending HTTP requests to Hopsworks.
@@ -191,12 +225,14 @@ class Client:
         rate_limited = False
         while True:
             prepped = self._session.prepare_request(request)
+            sent_at = time.time()
             response = self._session.send(
                 prepped,
                 verify=self._verify,
                 stream=stream,
                 timeout=self._deadline_timeout(timeout, deadline),
             )
+            self._record_server_clock(response, sent_at, time.time())
 
             if response.status_code == 401 and self.REST_ENDPOINT in os.environ:
                 # refresh token and retry request - only on hopsworks

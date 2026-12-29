@@ -103,6 +103,23 @@ class DataSourceApi:
 
         return _client._send_request("GET", path_params)
 
+    def _get_notion_databases(
+        self, storage_connector: sc.StorageConnector
+    ) -> list[dict[str, str]]:
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "featurestores",
+            storage_connector._featurestore_id,
+            "storageconnectors",
+            storage_connector._name,
+            "notion",
+            "databases",
+        ]
+
+        return _client._send_request("GET", path_params)
+
     def _get_crm_resources(
         self, storage_connector: sc.StorageConnector
     ) -> dsd.DataSourceData:

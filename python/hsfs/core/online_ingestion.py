@@ -28,6 +28,7 @@ from typing import (
 import humps
 from hopsworks_apigen import public
 from hopsworks_common import client, util
+from hopsworks_common.client.exceptions import FeatureStoreException
 from hsfs.core import online_ingestion_failure, online_ingestion_result
 from hsfs.core.opensearch import OpenSearchClientSingleton
 from tqdm.auto import tqdm
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
 
 # How often a wait whose counts have stopped moving reads the logs for the rows the counts leave out
 _LOGS_CHECK_INTERVAL = timedelta(seconds=10)
+# The wait option that raises where a wait would warn; the dlt ingestion image checks this name to tell a client that has it.
+_STRICT = "strict"
 # Log entries, or records, fetched per search; search_after and composite pages go past the result window of OpenSearch, 10,000 by default
 _PAGE_SIZE = 1000
 # The fields that identify a Kafka record.
@@ -199,9 +202,12 @@ class OnlineIngestion:
                   Set to `0` to wait until every entry is ingested or refused.
                   An ingestion without an entry count cannot tell when that is, so with `0` its wait does not end on its own; it warns when it starts.
                 - "period" (int): Polling period in seconds (default: 1).
+                - "strict" (bool): Raise instead of warning when the wait cannot confirm that every row reached the online feature store (default: False).
+                  Rows the online feature store skips on purpose, such as rows whose TTL has already passed, count as ingested.
 
         Raises:
-            Warning: If the timeout is exceeded before completion, if the ingestion completed with failed rows, or if the online ingestion service's logs could not be read.
+            hopsworks.client.exceptions.FeatureStoreException: With `"strict": True`, if the ingestion has no entry count, if the timeout is exceeded before completion, or if the ingestion completed with failed rows.
+            Warning: Otherwise, if the timeout is exceeded before completion, if the ingestion completed with failed rows, or if the online ingestion service's logs could not be read.
                 [`get_failures`][hsfs.core.online_ingestion.OnlineIngestion.get_failures] lists which records failed and why.
                 While the project's online storage memory quota is used up, the counts of this ingestion's rows cannot be saved either, so the results miss them.
                 Once the counts stop moving, the wait reads the online ingestion service's logs, which report each row refused over a quota and each row written while its count could not be saved, and completes when every row is counted or reported there.
@@ -210,6 +216,11 @@ class OnlineIngestion:
         if options is None:
             options = {}
 
+        strict = _strict(options)
+        if strict and self.num_entries is None:
+            raise FeatureStoreException(
+                f"Online ingestion {self.id} has no entry count, so a strict wait cannot confirm that its rows reached the online feature store."
+            )
         timeout = options.get("timeout", 60)
         if timeout == 0 and self.num_entries is None:
             warnings.warn(
@@ -248,7 +259,7 @@ class OnlineIngestion:
 
                 # Check if the online ingestion is complete
                 if self.num_entries is not None and rows_processed >= self.num_entries:
-                    self._warn_failed_rows(failed_rows)
+                    self._warn_failed_rows(failed_rows, strict)
                     break
 
                 # RonDB refuses the counts of a batch it refused over the memory quota as well, so the counts of such an ingestion stop short; OnlineFS logs each row of that batch instead.
@@ -288,17 +299,17 @@ class OnlineIngestion:
                         rows_processed - failed_rows - ignored_rows + logged_applied
                     )
                     if applied_rows + dropped_rows >= self.num_entries:
-                        self._warn_failed_rows(dropped_rows - ignored_rows)
+                        self._warn_failed_rows(dropped_rows - ignored_rows, strict)
                         break
                 last_rows_processed = rows_processed
 
                 # Check if the timeout has been reached (if timeout is 0 we will wait indefinitely)
                 if timeout_delta != timedelta(0) and datetime.now() >= timeout_time:
-                    warnings.warn(
+                    _warn_or_raise(
                         f"Timeout of {timeout_delta} was exceeded while waiting for online ingestion completion. "
                         "Records the online feature store refused, for example over the project's storage quota, "
                         "are listed by get_failures().",
-                        stacklevel=1,
+                        strict,
                     )
                     break
 
@@ -307,17 +318,18 @@ class OnlineIngestion:
 
                 self.refresh()
 
-    def _warn_failed_rows(self, failed_rows: int) -> None:
-        """Warn that the ingestion completed with failed rows, if it did.
+    def _warn_failed_rows(self, failed_rows: int, strict: bool = False) -> None:
+        """Warn that the ingestion completed with failed rows, if it did, or raise FeatureStoreException if `strict`.
 
         Parameters:
             failed_rows: The number of rows that failed.
+            strict: Whether to raise instead of warning.
         """
         if failed_rows:
-            warnings.warn(
+            _warn_or_raise(
                 f"Online ingestion {self.id} completed with {failed_rows} failed rows. "
                 "get_failures() lists each failed record that the online ingestion service logged, and why.",
-                stacklevel=1,
+                strict,
             )
 
     def _count_logged_records(
@@ -494,3 +506,22 @@ class OnlineIngestion:
                 break
             search_after = hits[-1]["sort"]
         return failures
+
+
+def _strict(options: dict[str, Any]) -> bool:
+    """The `strict` option of a wait, `False` when absent.
+
+    Only a bool is taken: a string such as `"false"` or `"true"` would be a guess either way, and a wrong guess turns a failed ingestion into a warning.
+    """
+    strict = options.get(_STRICT, False)
+    if not isinstance(strict, bool):
+        raise FeatureStoreException(
+            f"The online ingestion option 'strict' must be True or False, got {strict!r}."
+        )
+    return strict
+
+
+def _warn_or_raise(message: str, strict: bool) -> None:
+    if strict:
+        raise FeatureStoreException(message)
+    warnings.warn(message, stacklevel=2)
