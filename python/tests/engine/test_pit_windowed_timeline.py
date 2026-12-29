@@ -164,12 +164,11 @@ def _spark_run_golden(
     ).selectExpr(
         "pk", f"CAST(timestamp_seconds(sec) AS {ts_type}) AS ts", "is_fraud"
     ).write.mode("overwrite").saveAsTable("fs1.labels_1")
-    # a timestamp_ntz is collected in the session time zone, a timestamp in the local one
-    return (
-        spark.sql(sql)
-        .selectExpr("* EXCEPT (ts)", "CAST(ts AS TIMESTAMP) AS ts")
-        .collect()
-    )
+    result = spark.sql(sql)
+    if dict(result.dtypes).get("ts") == "timestamp_ntz":
+        # collected in the session time zone, while a timestamp is in the local one
+        result = result.withColumn("ts", result["ts"].cast("timestamp"))
+    return result.collect()
 
 
 def _duckdb_run_golden(resource, source_rows, spine_rows, literals=None):
