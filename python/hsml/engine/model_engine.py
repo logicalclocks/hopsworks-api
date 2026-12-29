@@ -157,6 +157,17 @@ class ModelEngine:
             projects_index = from_hdfs_model_path.find("/Projects", 0)
             from_hdfs_model_path = from_hdfs_model_path[projects_index:]
 
+        if not keep_original_files:
+            # Another project's files are copied: a move would take them out of its dataset.
+            own = f"/Projects/{client._get_instance()._project_name}/"
+            source = self._dataset_api._absolute(from_hdfs_model_path)
+            keep_original_files = not source.startswith(own)
+        if not keep_original_files:
+            print(
+                f"Moving model files from '{from_hdfs_model_path}' to the model registry... "
+                "This is the default behavior. Set keep_original_files=True to copy files instead."
+            )
+
         n_dirs, n_files = 0, 0
 
         model_path_resp = self._dataset_api.get(from_hdfs_model_path)
@@ -468,11 +479,6 @@ class ModelEngine:
                     self._engine._mkdir(model_instance.version_path)
                     self._engine._mkdir(model_instance.model_files_path)
                 if step["id"] == 1:
-                    if not keep_original_files:
-                        print(
-                            f"Moving model files from '{model_path}' to the model registry... "
-                            "This is the default behavior. Set keep_original_files=True to copy files instead."
-                        )
 
                     def update_upload_progress(n_dirs=0, n_files=0, step=step):
                         pbar.set_description(
