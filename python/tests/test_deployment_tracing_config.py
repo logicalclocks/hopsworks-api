@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -59,6 +60,11 @@ class TestDeploymentTracingConfig:
         assert restored.otel_tracing_storage == DeploymentTracingConfig.STORAGE_OFFLINE
         assert restored.input_token_price_per_million_tokens == 1.25
         assert restored.output_token_price_per_million_tokens == 2.5
+
+    def test_describe_prints_the_config_as_json(self, capsys):
+        DeploymentTracingConfig(otel_tracing_storage="online").describe()
+
+        assert json.loads(capsys.readouterr().out) == {"otel_tracing_storage": "online"}
 
     def test_rejects_invalid_storage(self):
         with pytest.raises(ValueError, match="Possible values"):
