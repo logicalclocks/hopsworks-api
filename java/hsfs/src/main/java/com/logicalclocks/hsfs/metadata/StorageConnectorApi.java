@@ -18,6 +18,8 @@
 package com.logicalclocks.hsfs.metadata;
 
 import com.damnhandy.uri.template.UriTemplate;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.logicalclocks.hsfs.FeatureStoreBase;
 import com.logicalclocks.hsfs.FeatureStoreException;
 import com.logicalclocks.hsfs.StorageConnector;
@@ -34,6 +36,7 @@ public class StorageConnectorApi {
       CONNECTOR_PATH + "{/connType}{/name}{?temporaryCredentials}";
   private static final String ONLINE_CONNECTOR_PATH = CONNECTOR_PATH + "/onlinefeaturestore";
   private static final String KAFKA_CONNECTOR_PATH = CONNECTOR_PATH + "/kafka_connector/byok{?external}";
+  private static final String SNOWFLAKE_BEARER_PATH = CONNECTOR_PATH + "{/name}/snowflake_bearer";
 
   private static final Logger LOGGER = LoggerFactory.getLogger(StorageConnectorApi.class);
 
@@ -53,6 +56,31 @@ public class StorageConnectorApi {
 
     LOGGER.info("Sending metadata request: " + uri);
     return hopsworksClient.handleRequest(new HttpGet(uri), storageConnectorType);
+  }
+
+  /**
+   * An access token for a Snowflake data source that signs in with OAuth client credentials, which Hopsworks mints
+   * from the client ID and secret it keeps.
+   */
+  public String getSnowflakeBearer(Integer featureStoreId, String name) throws FeatureStoreException, IOException {
+    HopsworksClient hopsworksClient = HopsworksClient.getInstance();
+    String uri = UriTemplate.fromTemplate(HopsworksClient.PROJECT_PATH + FeatureStoreApi.FEATURE_STORE_PATH
+            + SNOWFLAKE_BEARER_PATH)
+        .set("projectId", hopsworksClient.getProject().getProjectId())
+        .set("fsId", featureStoreId)
+        .set("name", name)
+        .expand();
+    LOGGER.info("Sending metadata request: " + uri);
+    return hopsworksClient.handleRequest(new HttpGet(uri), Bearer.class).accessToken;
+  }
+
+  /** The answer of the bearer endpoints: the token and the seconds it remains valid. */
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  static class Bearer {
+    @JsonProperty("access_token")
+    String accessToken;
+    @JsonProperty("expires_in_seconds")
+    long expiresInSeconds;
   }
 
   public <T> T getByName(FeatureStoreBase featureStoreBase, String name, Class<T> storageConnectorType)

@@ -173,6 +173,19 @@ class TestMultiTableIngestionJob:
         }
         assert loading.to_dict()["loadingConfig"] is given
 
+    def test_a_tables_storage_is_its_own(self):
+        job = _builder()
+        job._attach_feature_group(
+            _feature_group(1), SinkJobConfiguration(storage="ONLINE")
+        )
+        job._attach_feature_group(_feature_group(2), SinkJobConfiguration())
+        job.add_target(feature_group_id=3, storage="ONLINE_AND_OFFLINE")
+
+        online, unset, both = (t.to_dict() for t in job.targets)
+        assert online["storage"] == "ONLINE"
+        assert "storage" not in unset
+        assert both["storage"] == "ONLINE_AND_OFFLINE"
+
     def test_add_target_takes_a_tables_settings_as_keywords(self):
         job = _builder()
         group = _feature_group(1)

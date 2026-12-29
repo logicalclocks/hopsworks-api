@@ -18,6 +18,7 @@ import warnings
 from datetime import datetime, timedelta
 
 import pytest
+from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.core.opensearch import ProjectOpenSearchClient
 from hsfs.core import online_ingestion
 from hsfs.core.online_ingestion_failure import OnlineIngestionFailure
@@ -499,6 +500,102 @@ class TestOnlineIngestion:
         ]
         assert ended
 
+    def test_strict_wait_for_completion_raises_on_failed_rows(self, mocker):
+        # Arrange
+        self._patch_wait(
+            mocker,
+            results_after_refresh=[
+                OnlineIngestionResult(online_ingestion_id=5, status="FAILED", rows=1),
+            ],
+        )
+        ingestion = online_ingestion.OnlineIngestion(id=5, num_entries=1)
+
+        # Act
+        with pytest.raises(
+            FeatureStoreException, match="5 completed with 1 failed rows"
+        ):
+            self._wait(ingestion, {"timeout": 0, "strict": True})
+
+    def test_strict_wait_for_completion_counts_rows_skipped_on_purpose_as_ingested(
+        self, mocker
+    ):
+        # Arrange - OnlineFS skips a row whose TTL has passed and counts it IGNORED
+        self._patch_wait(
+            mocker,
+            results_after_refresh=[
+                OnlineIngestionResult(online_ingestion_id=5, status="UPSERTED", rows=7),
+                OnlineIngestionResult(online_ingestion_id=5, status="IGNORED", rows=3),
+            ],
+        )
+        ingestion = online_ingestion.OnlineIngestion(id=5, num_entries=10)
+
+        # Act
+        messages, ended = self._wait(ingestion, {"timeout": 0, "strict": True})
+
+        # Assert
+        assert messages == []
+        assert ended
+
+    def test_strict_wait_for_completion_raises_on_failures_only_the_logs_report(
+        self, mocker
+    ):
+        # Arrange - 4 rows counted, the other 6 refused over the memory quota and reported in the logs alone
+        counted = [
+            OnlineIngestionResult(online_ingestion_id=5, status="UPSERTED", rows=4)
+        ]
+        self._patch_wait(mocker, results_after_refresh=counted)
+        mocker.patch.object(
+            online_ingestion.OnlineIngestion,
+            "_count_logged_records",
+            return_value=(6, 0),
+        )
+        ingestion = online_ingestion.OnlineIngestion(
+            id=5, num_entries=10, results=counted
+        )
+
+        # Act
+        with pytest.raises(FeatureStoreException, match="6 failed rows"):
+            self._wait(ingestion, {"timeout": 0, "strict": True})
+
+    def test_strict_wait_for_completion_raises_on_its_timeout(self, mocker):
+        # Arrange - 4 of 10 rows counted when the timeout passes
+        self._patch_wait(mocker)
+        ingestion = online_ingestion.OnlineIngestion(
+            id=5,
+            num_entries=10,
+            results=[
+                OnlineIngestionResult(online_ingestion_id=5, status="UPSERTED", rows=4)
+            ],
+        )
+
+        # Act
+        with pytest.raises(FeatureStoreException, match="Timeout of 0:00:30"):
+            self._wait(ingestion, {"timeout": 30, "strict": True})
+
+    def test_strict_wait_for_completion_refuses_an_ingestion_without_entry_count(
+        self, mocker
+    ):
+        # Arrange
+        sleep = self._patch_wait(mocker)
+        ingestion = online_ingestion.OnlineIngestion(id=5)
+
+        # Act
+        with pytest.raises(FeatureStoreException, match="5 has no entry count"):
+            self._wait(ingestion, {"timeout": 30, "strict": True})
+
+        # Assert - it cannot end with a confirmation, so it does not wait for the timeout either
+        sleep.assert_not_called()
+
+    @pytest.mark.parametrize("strict", ["true", "false", 1])
+    def test_strict_wait_for_completion_takes_a_bool_only(self, mocker, strict):
+        # Arrange
+        self._patch_wait(mocker)
+        ingestion = online_ingestion.OnlineIngestion(id=5, num_entries=0)
+
+        # Act
+        with pytest.raises(FeatureStoreException, match="must be True or False"):
+            self._wait(ingestion, {"timeout": 0, "strict": strict})
+
     def test_wait_for_completion_ends_once_the_logs_account_for_the_missing_rows(
         self, mocker
     ):
@@ -646,8 +743,8 @@ class TestOnlineIngestion:
         assert not ended
 
     def test_wait_for_completion_does_not_count_an_ignored_row_twice(self, mocker):
-        # Arrange - two records of a deleted feature group are counted as IGNORED and logged, two more rows are
-        # still to come
+        # Arrange - two rows are skipped on purpose (their TTL has passed), counted as IGNORED and logged, two
+        # more rows are still to come
         counted = [
             OnlineIngestionResult(online_ingestion_id=5, status="IGNORED", rows=2)
         ]

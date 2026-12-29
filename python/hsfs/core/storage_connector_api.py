@@ -242,6 +242,35 @@ class StorageConnectorApi:
         ]
         return _client._send_request("GET", path_params)
 
+    def _get_snowflake_bearer(
+        self,
+        feature_store_id: int,
+        name: str,
+    ) -> dict[str, Any]:
+        """Get an access token for a Snowflake data source that signs in with OAuth client credentials.
+
+        Hopsworks mints it from the client ID and secret, which stay in Hopsworks.
+        The response carries the token in clear and is not cached.
+
+        Parameters:
+            feature_store_id: Numeric id of the feature store containing the data source.
+            name: Name of the Snowflake data source.
+
+        Returns:
+            Dict with keys `access_token` and `expires_in_seconds`.
+        """
+        _client = client._get_instance()
+        path_params = [
+            "project",
+            _client._project_id,
+            "featurestores",
+            feature_store_id,
+            "storageconnectors",
+            name,
+            "snowflake_bearer",
+        ]
+        return _client._send_request("GET", path_params)
+
     def _sync_path(
         self, feature_store_id: int, name: str, service: str, *rest: str
     ) -> list:

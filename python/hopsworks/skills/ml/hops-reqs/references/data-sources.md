@@ -75,7 +75,7 @@ index must be loaded, or the source is an API with no table to mount.
 | adls | Azure Data Lake Storage | `--account-name`, `--generation`, `--directory-id`, `--application-id` | `--service-credential` (`HOPSWORKS_DS_ADLS_SERVICE_CREDENTIAL`) |
 | bigquery | Google BigQuery | `--parent-project`, `--key-path` | none; the key file is uploaded to HopsFS first |
 | confluence | Confluence Cloud or Data Center spaces, mirrored into a Delta feature group by `hops datasource sync --space`; Cloud also needs `--username` | `--deployment`, `--url` | `--token` (`HOPSWORKS_DS_CONFLUENCE_TOKEN`) |
-| crm | CRM and analytics APIs | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
+| crm | CRM and analytics APIs: HubSpot, Salesforce (`--auth-method`, `--user` or `--domain` and `--client-id`), Pipedrive, Freshdesk, Facebook Ads, Google Ads, Google Analytics, Shopify, Zendesk (`--subdomain`, `--auth-method`, `--email`), ServiceNow (`--instance`, `--auth-method`, `--user`, `--client-id`), Stripe, Slack (`--channels`), Notion, Jira (`--subdomain`, `--email`, `--jql`, `--period`) | `--crm-type` | `--api-key`, `--password`, `--dev-token`, `--refresh-token`, `--private-app-password`, `--client-secret` (`HOPSWORKS_DS_CRM_<OPTION>`) |
 | elasticsearch | Elasticsearch | `--host` | `--password`, `--api-key`, `--truststore-password` (`HOPSWORKS_DS_ELASTICSEARCH_<OPTION>`) |
 | gcs | Google Cloud Storage | `--bucket`, `--key-path` | `--encryption-key` (`HOPSWORKS_DS_GCS_ENCRYPTION_KEY`) |
 | glue | AWS Glue Data Catalog | `--database`, `--region` | `--secret-key`, `--session-token` (`HOPSWORKS_DS_GLUE_<OPTION>`) |
@@ -108,6 +108,38 @@ Shopify (`--crm-type SHOPIFY --shop-url https://<shop>.myshopify.com`) takes
 `--private-app-password`, or an app's `--client-id` and `--client-secret`: each
 run then mints a token valid 24 h from issuance, so a run (queue time included)
 must finish within that.
+
+Zendesk (`--crm-type ZENDESK --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.zendesk.com`) takes an API token as `--api-key` with the `--email` of the agent to authenticate as (`--auth-method API_TOKEN`, the default).
+With `--auth-method OAUTH_TOKEN`, `--api-key` is an OAuth access token and `--email` is refused.
+With `--auth-method OAUTH_CLIENT_CREDENTIALS`, pass the OAuth client's `--client-id` and `--client-secret`, and optionally `--scopes` (read scopes the client allows, such as `tickets:read users:read`; `read` when left out); each run mints a token valid 24 hours.
+
+ServiceNow (`--crm-type SERVICENOW --instance dev12345`, or a host, or `https://` and the host without a path) takes `--auth-method BASIC` (the default: `--user`, `--password`), `OAUTH_CLIENT_CREDENTIALS` (`--client-id`, `--client-secret`), `OAUTH_PASSWORD` (all four) or `API_KEY` (`--api-key`).
+The options of the other methods are refused.
+Besides the tables it lists (`incident`, `change_request`, `sys_user` and others), it accepts a custom table by its name (lowercase letters, digits and underscores, such as `u_asset_audit`).
+
+Stripe (`--crm-type STRIPE`) takes a secret key, or a restricted key with read access, as `--api-key`.
+
+Slack (`--crm-type SLACK`) takes a token as `--api-key` and, optionally, `--channels general,C0123456789` (channel names or IDs whose messages are loaded).
+Left out, the messages of every public channel the token can read are loaded; the `channels` and `users` resources always list everything the token can see.
+A bot token reads only the channels it was added to, so with a bot token name those channels.
+
+Notion (`--crm-type NOTION`) takes an internal integration secret as `--api-key`.
+Its tables are the databases shared with the integration (in Notion, the database's "..." menu, then "Add connections"), each named by its database id, the 32 hex digits in the database's URL.
+`hops datasource tables <name>` lists them by id and title.
+Each row is a page of the database; its properties arrive as one JSON column, `properties`.
+
+Pipedrive custom fields load under their names in snake_case, such as `contract_value`.
+
+Jira (`--crm-type JIRA --subdomain <subdomain>`, the `<subdomain>` of `<subdomain>.atlassian.net`) reads a Jira Cloud site with the `--email` of an Atlassian account and its API token as `--api-key`; every run reads Jira as that account.
+The token is one made with **Create API token** in the account's Atlassian security settings; a token with scopes is not supported.
+`users` needs the account to have the Browse users and groups global permission, and `workflows` and `workflow_statuses` need Jira administration permission; without them only those tables fail.
+Its tables are `issues`, `issue_comments`, `issue_changelogs`, `worklogs`, `issue_fields`, `users`, `workflows`, `workflow_statuses` and `projects`.
+`--jql` selects the issues, and with them their comments and changelogs, such as `project = KAN`; it must not contain `ORDER BY`, and left out every issue the account can see is selected.
+It is at most 2,000 characters, and each run writes it to the job's log.
+`--period` picks the issues and worklogs by when they were last updated: `LAST_30_DAYS`, `LAST_90_DAYS`, `LAST_180_DAYS`, `LAST_1_YEAR` (the default), `PREVIOUS_YEAR`, `THIS_AND_PREVIOUS_YEAR`, `LAST_2_YEARS`, `LAST_5_YEARS` or `LAST_10_YEARS`; worklogs are loaded for the whole site, whatever the JQL selects, and the other five tables are loaded whole.
+An issue has typed columns for Jira's single-valued system fields, JSON text for objects and lists such as `status`, `assignee` and `labels`, every custom field in one JSON column `custom_fields` keyed by field id (`customfield_10016`; the `issue_fields` table names them), and any other system field in `other_fields`, except `attachment`, `issuelinks`, `votes` and `watches`, which the import leaves out.
+
+Zendesk, ServiceNow, Stripe, Slack, Notion and Jira load in full, like the other CRM sources: each run reads every selected resource from the start.
 
 After creating the connector, find and inspect the table before deciding how it
 enters the feature store:

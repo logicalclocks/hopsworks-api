@@ -1058,6 +1058,11 @@ class StorageConnector(ABC):
                     "Please provide a database name."
                 )
         if self.type == StorageConnector.CRM:
+            if isinstance(self, CRMAndAnalyticsConnector) and self._is_notion():
+                return [
+                    ds.DataSource(table=database["id"], storage_connector=self)
+                    for database in self._data_source_api._get_notion_databases(self)
+                ]
             data: DataSourceData = self._data_source_api._get_crm_resources(self)
             return [
                 ds.DataSource(table=resource, storage_connector=self)
@@ -2160,6 +2165,10 @@ class SnowflakeConnector(StorageConnector):
         sf_options: dict[str, Any] | None = None,
         private_key: str | None = None,
         passphrase: str | None = None,
+        token_url: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        scope: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -2177,6 +2186,10 @@ class SnowflakeConnector(StorageConnector):
         self._application = application
         self._private_key = private_key
         self._passphrase = passphrase
+        self._token_url = token_url
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._scope = scope
 
         self._options = (
             {opt["name"]: opt["value"] for opt in sf_options} if sf_options else {}
@@ -2267,6 +2280,30 @@ class SnowflakeConnector(StorageConnector):
         return self._passphrase
 
     @public
+    @property
+    def token_url(self) -> str | None:
+        """Token endpoint of the identity provider, for OAuth client credentials through Snowflake External OAuth."""
+        return self._token_url
+
+    @public
+    @property
+    def client_id(self) -> str | None:
+        """Client ID of the OAuth client, for OAuth client credentials."""
+        return self._client_id
+
+    @public
+    @property
+    def client_secret(self) -> str | None:
+        """Client secret set on this object to be saved; Hopsworks never returns a stored one."""
+        return self._client_secret
+
+    @public
+    @property
+    def scope(self) -> str | None:
+        """Scope the access token is requested with; `None` means `session:role:<role>`."""
+        return self._scope
+
+    @public
     def snowflake_connector_options(self) -> dict[str, Any] | None:
         """Alias for `connector_options`.
 
@@ -2291,6 +2328,10 @@ class SnowflakeConnector(StorageConnector):
                 "application": self._application,
                 "privateKey": self._private_key,
                 "passphrase": self._passphrase,
+                "tokenUrl": self._token_url,
+                "clientId": self._client_id,
+                "clientSecret": self._client_secret,
+                "scope": self._scope,
                 "sfOptions": (
                     [{"name": k, "value": v} for k, v in self._options.items()]
                     if self._options
@@ -2324,13 +2365,15 @@ class SnowflakeConnector(StorageConnector):
         props = {
             "user": self._user,
             "account": self.account,
-            "database": self._database + "/" + self._schema,
+            "database": self._database,
         }
+        if self._schema:
+            props["schema"] = self._schema
         if self._password:
             props["password"] = self._password
-        elif self._token:
+        elif self._token or self._client_id:
             props["authenticator"] = "oauth"
-            props["token"] = self._token
+            props["token"] = self._oauth_token()
         elif self._private_key:
             props["private_key"] = self._private_key_der()
         if self._warehouse:
@@ -2342,16 +2385,17 @@ class SnowflakeConnector(StorageConnector):
         return props
 
     def spark_options(self) -> dict[str, Any]:
-        props = self._options
+        # A copy, so credentials never land in the options a later save sends back.
+        props = dict(self._options)
         props["sfURL"] = self._url
         props["sfSchema"] = self._schema
         props["sfDatabase"] = self._database
         props["sfUser"] = self._user
         if self._password:
             props["sfPassword"] = self._password
-        elif self._token:
+        elif self._token or self._client_id:
             props["sfAuthenticator"] = "oauth"
-            props["sfToken"] = self._token
+            props["sfToken"] = self._oauth_token()
         elif self._private_key:
             private_key_content = self._read_private_key()
             if private_key_content:
@@ -2367,6 +2411,15 @@ class SnowflakeConnector(StorageConnector):
             props["dbtable"] = self._table
 
         return props
+
+    def _oauth_token(self) -> str:
+        """The stored OAuth token, or with client credentials a token Hopsworks mints for this read."""
+        if not self._client_id:
+            return self._token
+        bearer = self._storage_connector_api._get_snowflake_bearer(
+            self._featurestore_id, self._name
+        )
+        return bearer["access_token"]
 
     def _load_private_key(self):
         return serialization.load_pem_private_key(
@@ -5918,6 +5971,12 @@ class CRMSource(Enum):
     GOOGLE_ADS = "google_ads"
     GOOGLE_ANALYTICS = "google_analytics"
     SHOPIFY = "shopify"
+    ZENDESK = "zendesk"
+    SERVICENOW = "servicenow"
+    STRIPE = "stripe"
+    SLACK = "slack"
+    NOTION = "notion"
+    JIRA = "jira"
 
 
 class CRMAndAnalyticsConnector(StorageConnector):
@@ -5948,6 +6007,14 @@ class CRMAndAnalyticsConnector(StorageConnector):
         private_app_password: str | None = None,
         client_id: str | None = None,
         client_secret: str | None = None,
+        subdomain: str | None = None,
+        email: str | None = None,
+        instance: str | None = None,
+        auth_method: str | None = None,
+        channels: list[str] | None = None,
+        scopes: str | None = None,
+        period: str | None = None,
+        jql: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -5969,6 +6036,14 @@ class CRMAndAnalyticsConnector(StorageConnector):
         self._private_app_password = private_app_password
         self._client_id = client_id
         self._client_secret = client_secret
+        self._subdomain = subdomain
+        self._email = email
+        self._instance = instance
+        self._auth_method = auth_method
+        self._channels = channels
+        self._scopes = scopes
+        self._period = period
+        self._jql = jql
 
     @property
     def api_key(self):
@@ -5988,6 +6063,10 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def domain(self):
+        """Account domain, for Freshdesk.
+
+        For Salesforce's `OAUTH_CLIENT_CREDENTIALS` auth method, the org's My Domain host, such as `acme.my.salesforce.com`.
+        """
         return self._domain
 
     @property
@@ -6040,13 +6119,112 @@ class CRMAndAnalyticsConnector(StorageConnector):
 
     @property
     def client_id(self):
-        """App client ID, for Shopify's client-credentials grant."""
+        """App client ID, for Shopify's client-credentials grant and the OAuth auth methods of Salesforce, Zendesk and ServiceNow.
+
+        For Salesforce, the connected app's consumer key.
+        """
         return self._client_id
 
     @property
     def client_secret(self):
-        """App client secret, for Shopify's client-credentials grant."""
+        """App client secret, for Shopify's client-credentials grant and the OAuth auth methods of Salesforce, Zendesk and ServiceNow.
+
+        For Salesforce, the connected app's consumer secret.
+        """
         return self._client_secret
+
+    @property
+    def subdomain(self) -> str | None:
+        """Account subdomain: the `<subdomain>` of `<subdomain>.zendesk.com` for Zendesk, of `<subdomain>.atlassian.net` for Jira."""
+        return self._subdomain
+
+    @property
+    def email(self) -> str | None:
+        """Email of the agent to authenticate as, for Zendesk's `API_TOKEN` auth method.
+
+        For Jira, the email of the Atlassian account whose API token is the `api_key`; every run reads Jira as that account.
+        """
+        return self._email
+
+    @property
+    def instance(self) -> str | None:
+        """Instance name (`dev12345`), host, or `https://` and the host without a path, for ServiceNow."""
+        return self._instance
+
+    @property
+    def auth_method(self) -> str | None:
+        """How the source signs in, for Salesforce (`PASSWORD`, `OAUTH_CLIENT_CREDENTIALS`), Zendesk (`API_TOKEN`, `OAUTH_TOKEN`, `OAUTH_CLIENT_CREDENTIALS`) and ServiceNow (`BASIC`, `OAUTH_CLIENT_CREDENTIALS`, `OAUTH_PASSWORD`, `API_KEY`).
+
+        Left out on create, the backend stores the type's default, `PASSWORD`, `API_TOKEN` or `BASIC`.
+        With Zendesk's `OAUTH_CLIENT_CREDENTIALS`, each run mints a token valid 24 hours from the client ID and secret.
+        With Salesforce's `OAUTH_CLIENT_CREDENTIALS`, each run mints a token at the My Domain in `domain`, valid for the connected app's session timeout.
+        """
+        return self._auth_method
+
+    @property
+    def channels(self) -> list[str] | None:
+        """Channel names or IDs whose messages are read, for Slack; none or empty reads every public channel the token can read.
+
+        The `channels` and `users` resources list every channel and user the token can see, whatever this selects.
+        """
+        return self._channels
+
+    @property
+    def period(self) -> str | None:
+        """Which issues and worklogs a Jira run loads, by when they were last updated.
+
+        One of `LAST_30_DAYS`, `LAST_90_DAYS`, `LAST_180_DAYS`, `LAST_1_YEAR` (the default), `PREVIOUS_YEAR`, `THIS_AND_PREVIOUS_YEAR`, `LAST_2_YEARS`, `LAST_5_YEARS` and `LAST_10_YEARS`.
+        Days count back from 00:00 UTC of the day the run starts; `PREVIOUS_YEAR` is the previous calendar year in UTC, and `THIS_AND_PREVIOUS_YEAR` runs from 1 January of the previous year.
+        Each run loads the period anew, so rows that leave it leave the feature group.
+        """
+        return self._period
+
+    @property
+    def jql(self) -> str | None:
+        """JQL that selects the issues a Jira run loads, and with them their comments and changelogs, such as `project = KAN`.
+
+        Left out, every issue the account can see is selected.
+        It must not contain `ORDER BY`.
+        Worklogs are loaded for the whole site, whatever this selects.
+        """
+        return self._jql
+
+    def _is_notion(self) -> bool:
+        crm_type = getattr(self._crm_type, "value", self._crm_type)
+        return isinstance(crm_type, str) and crm_type.upper() == "NOTION"
+
+    @public
+    def notion_databases(self) -> list[dict[str, str]]:
+        """List the databases shared with a Notion data source's integration.
+
+        A Notion data source ingests a database by its id; `get_tables()` lists the same databases by id only.
+
+        Example:
+            ```python
+            notion = fs.get_storage_connector("notion")
+
+            for database in notion.notion_databases():
+                print(database["id"], database["title"])
+            ```
+
+        Returns:
+            One dict per database, with its `id` and its `title`, which is empty for an untitled database, sorted by title.
+
+        Raises:
+            ValueError: If the data source is not a Notion one.
+            hopsworks.client.exceptions.RestAPIError: If Notion refuses the integration secret or cannot be reached.
+        """
+        if not self._is_notion():
+            raise ValueError("Only a Notion data source lists Notion databases.")
+        return self._data_source_api._get_notion_databases(self)
+
+    @property
+    def scopes(self) -> str | None:
+        """Space-separated read scopes a Zendesk OAuth client credentials token is minted with, such as `tickets:read users:read`.
+
+        Left out, the backend asks for `read`; the OAuth client must allow the scopes asked for.
+        """
+        return self._scopes
 
     def to_dict(self) -> dict[str, Any]:
         crm_type = (
@@ -6074,6 +6252,14 @@ class CRMAndAnalyticsConnector(StorageConnector):
                 "privateAppPassword": self._private_app_password,
                 "clientId": self._client_id,
                 "clientSecret": self._client_secret,
+                "subdomain": self._subdomain,
+                "email": self._email,
+                "instance": self._instance,
+                "authMethod": self._auth_method,
+                "channels": self._channels,
+                "scopes": self._scopes,
+                "period": self._period,
+                "jql": self._jql,
             }
         )
         return payload
@@ -8227,8 +8413,9 @@ class ConfluenceConnector(StorageConnector):
     """A Confluence Cloud site or Confluence Data Center server, read with a token that stays in Hopsworks.
 
     Confluence Cloud takes the email address of an account and an API token of it: an account's own token, or a scoped token of a service account.
+    It also takes an Atlassian service account's OAuth 2.0 credential, with `auth_method="SERVICE_ACCOUNT_OAUTH"`, a client ID and a client secret: Hopsworks mints an hour-long token from them for every access, and the secret stays in Hopsworks.
     Confluence Data Center 7.9 or later takes a personal access token.
-    The token is write-only: reading the data source back returns `credentials_set` instead, and an update without a token keeps the stored one while the deployment, URL and username stay the same.
+    The token and client secret are write-only: reading the data source back returns `credentials_set` instead, and an update without one keeps the stored one while the deployment, URL, username, method and client ID stay the same.
 
     Mirror spaces into a Delta feature group with [`sync`][hsfs.storage_connector.ConfluenceConnector.sync], which creates a job that runs on demand, hourly or daily.
     Everyone who can read that feature group or the attachments directory reads every page and attachment the token could read, whatever page restrictions apply in Confluence.
@@ -8272,6 +8459,9 @@ class ConfluenceConnector(StorageConnector):
         token: str | None = None,
         cloud_id: str | None = None,
         credentials_set: bool = False,
+        auth_method: str | None = None,
+        client_id: str | None = None,
+        client_secret: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(id, name, description, featurestore_id)
@@ -8281,6 +8471,9 @@ class ConfluenceConnector(StorageConnector):
         self._token = token
         self._cloud_id = cloud_id
         self._credentials_set = credentials_set
+        self._auth_method = auth_method
+        self._client_id = client_id
+        self._client_secret = client_secret
 
     @public
     @property
@@ -8312,17 +8505,32 @@ class ConfluenceConnector(StorageConnector):
     @public
     @property
     def credentials_set(self) -> bool:
-        """Whether a token is stored; the token itself is never returned."""
+        """Whether a token or client secret is stored; neither is ever returned."""
         return self._credentials_set
 
     @public
+    @property
+    def auth_method(self) -> str | None:
+        """`API_TOKEN`, the default, or `SERVICE_ACCOUNT_OAUTH` for an Atlassian service account's OAuth 2.0 credential on Cloud."""
+        return self._auth_method
+
+    @public
+    @property
+    def client_id(self) -> str | None:
+        """Client ID of the service account's OAuth 2.0 credential."""
+        return self._client_id
+
+    @public
     def set_credentials(self, token: str) -> None:
-        """Replace the token sent by the next [`save`][hsfs.storage_connector.StorageConnector.save] or [`update`][hsfs.storage_connector.StorageConnector.update].
+        """Replace the token, or with `SERVICE_ACCOUNT_OAUTH` the client secret, sent by the next [`save`][hsfs.storage_connector.StorageConnector.save] or [`update`][hsfs.storage_connector.StorageConnector.update].
 
         Parameters:
-            token: API token for Cloud, or personal access token for Data Center.
+            token: API token for Cloud, personal access token for Data Center, or the service account credential's client secret.
         """
-        self._token = token
+        if self._auth_method == "SERVICE_ACCOUNT_OAUTH":
+            self._client_secret = token
+        else:
+            self._token = token
 
     def to_dict(self) -> dict[str, Any]:
         payload = super().to_dict()
@@ -8333,8 +8541,14 @@ class ConfluenceConnector(StorageConnector):
                 "username": self._username,
             }
         )
+        if self._auth_method:
+            payload["authMethod"] = self._auth_method
+        if self._client_id:
+            payload["clientId"] = self._client_id
         if self._token:
             payload["token"] = self._token
+        if self._client_secret:
+            payload["clientSecret"] = self._client_secret
         return payload
 
     def spark_options(self) -> dict[str, Any]:

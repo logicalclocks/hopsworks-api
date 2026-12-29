@@ -31,6 +31,7 @@ from hsfs.core import (
     hudi_engine,
     iceberg_engine,
     job_api,
+    online_ingestion,
     partition_transforms,
     transformation_execution_dag,
     transformation_function_engine,
@@ -104,6 +105,16 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         return updated_schema + transformed_features
 
     @staticmethod
+    def _validate_online_ingestion_options(write_options):
+        """Raise FeatureStoreException for an online ingestion option the wait would refuse.
+
+        The wait reads the options only after both stores were written, and a caller that retries a refused append writes its rows twice.
+        """
+        online_ingestion._strict(
+            (write_options or {}).get("online_ingestion_options") or {}
+        )
+
+    @staticmethod
     def _widen_embedding_integer_arrays(feature_group, dataframe):
         """Widen the 8- and 16-bit integer arrays of byte and binary embedding features to 32-bit integers.
 
@@ -131,6 +142,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         validation_options: dict = None,
         n_processes: int | None = None,
     ):
+        self._validate_online_ingestion_options(write_options)
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
         )
@@ -267,6 +279,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         transform: bool = True,
         n_processes: int | None = None,
     ):
+        self._validate_online_ingestion_options(write_options)
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
         )
