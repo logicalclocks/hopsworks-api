@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 import decimal
+import os
 import threading
 import time
 import types
@@ -211,9 +212,7 @@ class TestRonsqlCollectOverlay:
         server._rest_client_engine = _StubRestEngine(
             {1: ["user_id", "amount", "event_time"]}
         )
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: (
-            rows
-        )
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: rows
         return server
 
     def test_overlay_folds_rows_into_struct_array(self):
@@ -227,7 +226,7 @@ class TestRonsqlCollectOverlay:
             {"user_id": 7, "transactions_collect": None, "tier": "gold"},
             {"user_id": 7},
         )
-        # one array<struct> feature (v2 C1), newest-first, entity key stripped from rows
+        # one array<struct> feature, newest-first, entity key stripped from rows
         assert vector["transactions_collect"] == [
             {"amount": 10.0, "event_time": "t3"},
             {"amount": None, "event_time": "t2"},
@@ -285,7 +284,7 @@ class TestRonsqlCollectOverlay:
         server = make_server()
         server._ronsql_statements = [statement]
         server._rest_client_engine = _StubRestEngine({1: ["user_id", "amount"]})
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: [
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: [
             {"user_id": entry["user_id"], "amount": float(entry["user_id"]) * 10}
         ]
         results = [
@@ -619,6 +618,7 @@ class _Feature:
     def __init__(self, name, type):
         self.name = name
         self.type = type
+        self.feature_group = None
 
 
 class TestRonsqlSchemaTypedLiterals:
@@ -684,8 +684,8 @@ class TestSortCollectRows:
     def test_scan_rows_are_sorted(self):
         server = make_server()
         server._ronsql_statements = [make_statement()]
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: (
-            list(self.ROWS)
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: list(
+            self.ROWS
         )
         rows = server._scan_rows_ronsql({"user_id": 7})
         assert [r["event_time"] for r in rows] == ["t3", "t2", "t1"]
@@ -696,7 +696,7 @@ class TestSortCollectRows:
         server._rest_client_engine = _StubRestEngine(
             {1: ["user_id", "amount", "event_time"]}
         )
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: [
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: [
             {"user_id": 7, "amount": 1.0, "event_time": "t1"},
             {"user_id": 7, "amount": 3.0, "event_time": "t3"},
         ]
@@ -786,7 +786,7 @@ class TestOverlayAroundBaseRead:
         server._rest_client_engine = engine
         begin = server._begin_ronsql_overlay
 
-        def begin_overlay(entry):
+        def begin_overlay(entry, deadline=None):
             events.append("overlay")
             return begin(entry)
 
@@ -875,7 +875,7 @@ class TestSnowflakeOverlay:
         server._ronsql_statements = [
             make_snowflake_statement(snowflake_templates=list(rows_by_template.keys()))
         ]
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: (
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: (
             rows_by_template[template]
         )
         return server
@@ -918,7 +918,7 @@ class TestSnowflakeOverlay:
                 snowflake_templates=None, query_ronsql=SNOWFLAKE_TEMPLATE
             )
         ]
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: [
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: [
             {"r_region_name": "emea"}
         ]
         vector = server._overlay_ronsql_collect({}, {"user_id": 1})
@@ -945,7 +945,7 @@ class TestSnowflakeOverlay:
             {"user_id": 2, "r_region_name": "apac"},
         ]
 
-        def fake_execute(api_self, query, database):
+        def fake_execute(api_self, query, database, timeout=None):
             assert "IN (1, 2)" in query
             return rows
 
@@ -973,7 +973,7 @@ class TestSnowflakeOverlay:
         monkeypatch.setattr(VectorServer, "_RONSQL_IN_CHUNK", 2)
         queries = []
 
-        def fake_execute(api_self, query, database):
+        def fake_execute(api_self, query, database, timeout=None):
             queries.append(query)
             if "IN (1, 2)" in query:
                 return [
@@ -1010,7 +1010,7 @@ class TestSnowflakeOverlay:
         server._ronsql_batch_statements = [make_batch_aggregate_statement()]
         queries = []
 
-        def fake_execute(api_self, query, database):
+        def fake_execute(api_self, query, database, timeout=None):
             queries.append(query)
             return [{"user_id": 1, "amount_sum": 10.0}]
 
@@ -1239,7 +1239,7 @@ class TestBatchOverlayConcurrency:
         server._ronsql_statements = [make_statement()]
         server._ronsql_batch_statements = []
         server._rest_client_engine = _StubRestEngine({1: ["user_id", "amount"]})
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: [
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: [
             {"user_id": entry["user_id"], "amount": float(entry["user_id"]) * 10}
         ]
         entries = [{"user_id": i} for i in range(1, 21)]
@@ -1280,7 +1280,7 @@ class TestBatchAggregateGrouping:
         ]
         calls = []
 
-        def fake_execute(api_self, query, database):
+        def fake_execute(api_self, query, database, timeout=None):
             calls.append(query)
             if isinstance(rows, Exception):
                 raise rows
@@ -1418,7 +1418,7 @@ class TestBatchAggregateGrouping:
         assert served == {0: {0}}
 
     def test_missing_entity_synthesizes_empty_row(self, monkeypatch):
-        # SQL-PERF-2: with aggregate_feature_names on the statement, an entity the
+        # With aggregate_feature_names on the statement, an entity the
         # grouped result omits gets its exact empty-window row synthesized (count
         # outputs 0, everything else NULL) and is covered — a sparse batch sends
         # ZERO per-entry retries
@@ -1438,7 +1438,7 @@ class TestBatchAggregateGrouping:
         assert len(calls) == 1  # the grouped chunk; no per-entry retries
 
     def test_begin_finish_matches_direct_overlay(self, monkeypatch):
-        # SQL-PERF-4: the split submit/finish path used to overlap the base batch
+        # The split submit/finish path used to overlap the base batch
         # read must produce exactly what the one-step overlay produces
         statement = make_batch_aggregate_statement(
             aggregate_feature_names=["amount_sum"],
@@ -1482,7 +1482,7 @@ class TestAggregatePrefix:
         )
         server = make_server()
         server._ronsql_statements = [statement]
-        server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: [
+        server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: [
             {"amount_sum": 5.0}
         ]
         vector = server._overlay_ronsql_collect({"tier": "gold"}, {"user_id": 7})
@@ -1566,7 +1566,7 @@ class TestReadErrors:
         server._ronsql_statements = [statement]
         error = _rest_error(503)
 
-        def fake_ronsql(api_self, query, database):
+        def fake_ronsql(api_self, query, database, timeout=None):
             raise error
 
         monkeypatch.setattr(
@@ -1664,7 +1664,7 @@ class TestSharedRonsqlPool:
 
 
 class TestBoundedRonsqlSubmission:
-    """SQL-PERF-5: task waves keep at most a bounded window of futures outstanding."""
+    """Task waves keep at most a bounded window of futures outstanding."""
 
     def test_order_preserved_beyond_outstanding_bound(self):
         server = make_server()
@@ -1685,7 +1685,7 @@ class TestBoundedRonsqlSubmission:
 
 
 class TestRonsqlWaveOverlap:
-    """PERF-2026-08-7: a wave submits before the finisher, one item included."""
+    """A wave submits before the finisher, one item included."""
 
     def test_single_item_starts_before_finish(self):
         import threading as threading_module
@@ -1718,7 +1718,7 @@ class TestRonsqlWaveOverlap:
 
 
 class TestRonsqlCompletionDrivenReplenishment:
-    """PERF-2026-08-8: a slow early call must not idle the workers behind it."""
+    """A slow early call must not idle the workers behind it."""
 
     def test_later_items_are_submitted_before_a_slow_first_completes(self):
         import threading as threading_module
@@ -1774,7 +1774,7 @@ class TestRonsqlCompletionDrivenReplenishment:
 
 
 class TestRonsqlProcessWideAdmission:
-    """PERF-2026-08-10: queued-or-running calls are bounded across the process."""
+    """Queued-or-running calls are bounded across the process."""
 
     def test_concurrent_waves_cannot_exceed_the_process_bound(self, monkeypatch):
         import threading as threading_module
@@ -1858,9 +1858,9 @@ def _overlay_server(statements, rows, features=()):
     server = make_server()
     server._features = list(features)
     server._ronsql_statements = statements
-    server._execute_ronsql_statement = lambda stmt, entry, template=None, now=None: (
-        rows[stmt.prepared_statement_index]
-    )
+    server._execute_ronsql_statement = lambda stmt, entry, template=None, **_: rows[
+        stmt.prepared_statement_index
+    ]
     return server
 
 
@@ -2017,3 +2017,187 @@ class TestNumpyOfCollectedFeatures:
     def test_plain_vectors_keep_their_type(self):
         assert VectorServer._to_numpy([1.0, 2.0], batch=False).dtype == float
         assert VectorServer._to_numpy([[1.0, 2.0]], batch=True).shape == (1, 2)
+
+
+class TestKeyTypeFromTheStatement:
+    def test_the_parameter_types_the_key(self):
+        statement = ServingPreparedStatement.from_response_json(
+            {
+                "count": 1,
+                "items": [
+                    {
+                        "featureGroupId": 1,
+                        "preparedStatementIndex": 0,
+                        "preparedStatementParameters": [
+                            {"name": "user_id", "index": 1, "type": "bigint"}
+                        ],
+                        "queryRonsql": "SELECT `a` FROM `t` WHERE `user_id` = ?;",
+                    }
+                ],
+            }
+        )[0]
+        server = make_server()
+        assert (
+            server._substitute_ronsql_template(statement, {"user_id": "7"})
+            == "SELECT `a` FROM `t` WHERE `user_id` = 7;"
+        )
+
+
+class TestOverlayValues:
+    """RonSQL prints a whole-number float without a fraction, and a date as a string."""
+
+    FEATURES = (("amount_sum", "double"), ("day_max", "date"), ("count", "bigint"))
+
+    def _rows(self, **key):
+        return [{**key, "amount_sum": 5, "day_max": "2026-01-02", "count": 2}]
+
+    def _check(self, vector):
+        from datetime import date
+
+        assert vector == {"amount_sum": 5.0, "day_max": date(2026, 1, 2), "count": 2}
+        assert type(vector["amount_sum"]) is float
+        assert type(vector["count"]) is int
+
+    def test_single_aggregate(self):
+        statement = make_statement(
+            collect_n=None, aggregate_feature_names=["amount_sum", "day_max", "count"]
+        )
+        server = _overlay_server(
+            [statement], {0: self._rows()}, [_Feature(*f) for f in self.FEATURES]
+        )
+        self._check(server._overlay_ronsql_collect({}, {"user_id": 1}))
+
+    def test_grouped_aggregate(self, monkeypatch):
+        server, _ = TestBatchAggregateGrouping().make_grouping_server(
+            monkeypatch, self._rows(user_id=1)
+        )
+        server._features = [_Feature(*f) for f in self.FEATURES]
+        results = [{}]
+        server._overlay_batch_aggregates(results, [{"user_id": 1}])
+        self._check(results[0])
+
+    def test_collected_struct(self):
+        server = _overlay_server(
+            [make_statement()],
+            {0: [{"event_time": "2026-01-01 00:00:00", "amount": 5}]},
+            [
+                _Feature(
+                    "transactions_collect",
+                    "array<struct<event_time:timestamp,amount:double>>",
+                )
+            ],
+        )
+        vector = server._overlay_ronsql_collect({}, {"user_id": 1})
+        amount = vector["transactions_collect"][0]["amount"]
+        assert (amount, type(amount)) == (5.0, float)
+
+
+class TestCaseInsensitiveKeys:
+    """The collation of a string key can return the row of `ABC` for `abc`."""
+
+    @pytest.mark.parametrize("entries", [["abc"], ["abc", "ABC"]])
+    def test_the_entry_is_left_to_the_per_entry_read(self, monkeypatch, entries):
+        rows = [{"user_id": "ABC", "amount_sum": 10.0}]
+        server, _ = TestBatchAggregateGrouping().make_grouping_server(monkeypatch, rows)
+        server._features = [_Feature("user_id", "string")]
+        results = [{} for _ in entries]
+        served = server._overlay_batch_aggregates(
+            results, [{"user_id": key} for key in entries]
+        )
+        assert 0 not in served
+        assert results[0] == {}
+        assert all(served[i] == {0} for i in range(1, len(entries)))
+
+
+class TestInnerNestedMiss:
+    """An all-INNER nested join has no row for an entity with a missing hop, as in the SQL client."""
+
+    STATEMENT = {"snowflake_root_features": ["tier"]}
+
+    def test_single(self):
+        server = _overlay_server([make_snowflake_statement(**self.STATEMENT)], {0: []})
+        assert server._overlay_ronsql_collect(
+            {"tier": "gold", "label": 1}, {"user_id": 1}
+        ) == {"label": 1}
+
+    def test_batch(self, monkeypatch):
+        from hsfs.core import online_store_rest_client_api
+
+        server = make_server()
+        server._features = [_Feature("user_id", "bigint")]
+        server._ronsql_batch_statements = [
+            make_snowflake_statement(
+                snowflake_templates=["SELECT 1 FROM t WHERE k IN (?)"], **self.STATEMENT
+            )
+        ]
+        monkeypatch.setattr(
+            online_store_rest_client_api.OnlineStoreRestClientApi,
+            "_execute_ronsql",
+            lambda *_, **__: [{"user_id": 1, "r_region_name": "emea"}],
+        )
+        results = [{"tier": "gold"}, {"tier": "silver", "label": 1}]
+        served = server._overlay_batch_aggregates(
+            results, [{"user_id": 1}, {"user_id": 2}]
+        )
+        assert results == [{"tier": "gold", "r_region_name": "emea"}, {"label": 1}]
+        assert served == {0: {0}, 1: {0}}
+
+
+class TestUnprefixedHistoryKey:
+    @pytest.mark.parametrize(("feature_group_id", "served"), [(1, True), (2, False)])
+    def test_only_the_key_the_view_selects_is_returned(self, feature_group_id, served):
+        feature = _Feature("user_id", "bigint")
+        feature.feature_group = types.SimpleNamespace(id=feature_group_id)
+        aggregate = make_statement(
+            collect_n=None, aggregate_feature_names=["amount_sum"]
+        )
+        server = _overlay_server([aggregate], {0: [{"amount_sum": 3.0}]}, [feature])
+        # joined on a key of another name
+        server._serving_keys = [
+            types.SimpleNamespace(
+                feature_name="user_id", required_serving_key="cc_num", join_index=0
+            )
+        ]
+        vector = server._overlay_ronsql_collect({}, {"cc_num": 7})
+        assert vector == {"amount_sum": 3.0, **({"user_id": 7} if served else {})}
+
+
+class TestOverlayDeadline:
+    def test_a_request_gets_the_time_left_of_the_read(self, monkeypatch):
+        from hsfs.core import online_store_rest_client_api
+
+        timeouts = []
+
+        def fake_execute(api_self, query, database, timeout=None):
+            timeouts.append(timeout)
+            return []
+
+        monkeypatch.setattr(
+            online_store_rest_client_api.OnlineStoreRestClientApi,
+            "_execute_ronsql",
+            fake_execute,
+        )
+        server = _overlay_server([make_statement()], {})
+        del server._execute_ronsql_statement
+        server._overlay_ronsql_collect(
+            {}, {"user_id": 1}, deadline=time.monotonic() + 30
+        )
+        server._overlay_ronsql_collect({}, {"user_id": 1})
+        assert 0 < timeouts[0] <= 30
+        assert timeouts[1] is None
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_the_pool_works_in_a_forked_child():
+    server = make_server()
+    assert server._start_ronsql_tasks(lambda item: item, [1, 2])() == [1, 2]
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            finish = server._start_ronsql_tasks(lambda item: item, [1, 2])
+            status = 0 if finish(time.monotonic() + 5) == [1, 2] else 1
+        finally:
+            os._exit(status)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0

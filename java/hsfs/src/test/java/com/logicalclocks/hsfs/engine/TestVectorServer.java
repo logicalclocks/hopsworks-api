@@ -17,10 +17,11 @@
 package com.logicalclocks.hsfs.engine;
 
 import com.logicalclocks.hsfs.FeatureStoreBase;
+import com.logicalclocks.hsfs.FeatureStoreException;
 import com.logicalclocks.hsfs.constructor.PreparedStatementParameter;
 import com.logicalclocks.hsfs.constructor.ServingPreparedStatement;
 import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -59,7 +60,7 @@ public class TestVectorServer {
                 new PreparedStatementParameter("pk", 0)),
             "SELECT * FROM table_0 WHERE pk=? AND id=?"));
 
-    vectorServer.initPreparedStatement(featureStoreBase, null, servingPreparedStatements, false, true);
+    vectorServer.initPreparedStatement(featureStoreBase, Collections.emptyList(), servingPreparedStatements, false, true);
 
     Map<Integer, ServingPreparedStatement> queries = vectorServer.getOrderedServingPreparedStatements();
     Assert.assertEquals("SELECT * FROM table_0 WHERE pk=? AND id=?", queries.get(0).getQueryOnline());
@@ -119,4 +120,18 @@ public class TestVectorServer {
     Assert.assertEquals("((1),(2),(3))", zipped);
   }
 
+  @Test
+  public void testCollectedAndAggregatedFeaturesAreRefused() {
+    ServingPreparedStatement collected = new ServingPreparedStatement();
+    collected.setCollectN(3);
+    ServingPreparedStatement aggregated = new ServingPreparedStatement();
+    aggregated.setAggregateFeatureNames(Collections.singletonList("amount_sum"));
+
+    for (ServingPreparedStatement statement : Arrays.asList(collected, aggregated)) {
+      FeatureStoreException refused = assertThrows(FeatureStoreException.class,
+          () -> new VectorServer().initPreparedStatement(Mockito.mock(FeatureStoreBase.class), null,
+              Collections.singletonList(statement), false, true));
+      Assert.assertTrue(refused.getMessage().contains("only the Python client"));
+    }
+  }
 }

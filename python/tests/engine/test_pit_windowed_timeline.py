@@ -16,27 +16,25 @@
 """Executable semantics of the point-in-time WINDOWED aggregation timeline plan.
 
 The backend computes a windowed aggregate per training (spine) row with a
-spine-marker timeline whose window frames are all CUMULATIVE (review PIT-P1:
-Spark evaluates a finite RANGE frame near-quadratically on a dense entity, its
-unbounded frame incrementally).
-SUM/COUNT/AVG ride signed deltas with an expiry twin per source row at
-ord + window + 1 microsecond; MIN/MAX use the exact two-bucket decomposition
-(forward and backward cumulative extrema per window-sized bucket, merged
-between the marker and a probe row at the window's lower bound).
+spine-marker timeline whose window frames are all CUMULATIVE: Spark
+evaluates a finite RANGE frame near-quadratically on a dense entity, its
+unbounded frame incrementally.
+Every function merges two adjacent window-sized buckets: a backward cumulative
+value read at a probe row at the window's lower bound, and a forward one read
+at the marker.
 
 The .sql resources here are byte-identical copies of the golden files the
 backend test `TestConstructorControllerCollect` (hopsworks-ee,
 src/test/resources/x2/) asserts against its generator output, and they are
 EXECUTED verbatim on Spark and DuckDB against fixtures chosen to hit the
-boundary math (review X2-R19).
+boundary math.
 
 Covered semantics, on both engines:
 - partial expiry: rows older than (spine - window) do not leak;
 - the lower bound is inclusive at exact microsecond precision (a fractional
   event 0.1 s inside or outside the bound flips membership);
 - a spine long after the entity's last event reads an EMPTY window
-  (COUNT 0, SUM/AVG/MIN/MAX NULL) — the delta sums cancel and the guards
-  restore NULL;
+  (COUNT 0, SUM/AVG/MIN/MAX NULL);
 - an entity with no source rows at all reads the same empty-window values;
 - EXACT duplicate spine rows both survive (distinct ROW_NUMBER identity);
 - NULL source values count for COUNT(*) but not for min/max/avg;
@@ -150,27 +148,12 @@ def _epoch_seconds(value):
     return (value - datetime.fromtimestamp(0)).total_seconds()
 
 
-def _spark_session(tmp_path, app_name):
-    if os.name == "nt":
-        pytest.skip("Spark cannot save a table on Windows")
-    from pyspark.sql import SparkSession
-
-    return (
-        SparkSession.builder.master("local[2]")
-        .appName(app_name)
-        .config("spark.ui.enabled", "false")
-        .config("spark.sql.warehouse.dir", str(tmp_path))
-        .getOrCreate()
-    )
-
-
 def _spark_run_golden(spark, resource, source_rows, spine_rows, literals=None):
     with open(f"{RESOURCES}/{resource}") as f:
         sql = f.read().strip()
     for literal, value in (literals or {}).items():
         assert literal in sql
         sql = sql.replace(literal, value)
-    spark.sql("CREATE DATABASE IF NOT EXISTS fs1")
     spark.createDataFrame(source_rows, "pk long, sec double, amount double").selectExpr(
         "pk", "timestamp_seconds(sec) AS ts", "amount"
     ).write.mode("overwrite").saveAsTable("fs1.fg1_1")
@@ -209,29 +192,24 @@ def _duckdb_run_golden(resource, source_rows, spine_rows, literals=None):
 class TestPitWindowedTimelineGoldenSql:
     """Execute the backend-GENERATED sum/count statements verbatim."""
 
-    def test_spark_generated_sql(self, tmp_path):
-        pytest.importorskip("pyspark")
-        spark = _spark_session(tmp_path, "pit-windowed-timeline-golden")
-        try:
-            rows = _spark_run_golden(
-                spark, "pit_windowed_timeline_spark.sql", GOLDEN_SOURCE, GOLDEN_SPINE
-            )
-            got = sorted(
-                [
-                    (
-                        r["pk"],
-                        _epoch_seconds(r["ts"]),
-                        r["is_fraud"],
-                        r["amount_sum"],
-                        r["count"],
-                    )
-                    for r in rows
-                ],
-                key=str,
-            )
-            assert got == GOLDEN_EXPECTED, got
-        finally:
-            spark.stop()
+    def test_spark_generated_sql(self, golden_spark):
+        rows = _spark_run_golden(
+            golden_spark, "pit_windowed_timeline_spark.sql", GOLDEN_SOURCE, GOLDEN_SPINE
+        )
+        got = sorted(
+            [
+                (
+                    r["pk"],
+                    _epoch_seconds(r["ts"]),
+                    r["is_fraud"],
+                    r["amount_sum"],
+                    r["count"],
+                )
+                for r in rows
+            ],
+            key=str,
+        )
+        assert got == GOLDEN_EXPECTED, got
 
     def test_duckdb_generated_sql(self):
         rows = _duckdb_run_golden(
@@ -256,33 +234,28 @@ class TestPitWindowedExtremumGoldenSql:
     epoch ordinal.
     """
 
-    def test_spark_generated_sql(self, tmp_path):
-        pytest.importorskip("pyspark")
-        spark = _spark_session(tmp_path, "pit-windowed-extremum-golden")
-        try:
-            rows = _spark_run_golden(
-                spark,
-                "pit_windowed_extremum_spark.sql",
-                EXTREMUM_SOURCE,
-                EXTREMUM_SPINE,
-            )
-            got = sorted(
-                [
-                    (
-                        r["pk"],
-                        _epoch_seconds(r["ts"]),
-                        r["is_fraud"],
-                        r["amount_min"],
-                        r["amount_max"],
-                        r["amount_avg"],
-                    )
-                    for r in rows
-                ],
-                key=str,
-            )
-            assert got == EXTREMUM_EXPECTED, got
-        finally:
-            spark.stop()
+    def test_spark_generated_sql(self, golden_spark):
+        rows = _spark_run_golden(
+            golden_spark,
+            "pit_windowed_extremum_spark.sql",
+            EXTREMUM_SOURCE,
+            EXTREMUM_SPINE,
+        )
+        got = sorted(
+            [
+                (
+                    r["pk"],
+                    _epoch_seconds(r["ts"]),
+                    r["is_fraud"],
+                    r["amount_min"],
+                    r["amount_max"],
+                    r["amount_avg"],
+                )
+                for r in rows
+            ],
+            key=str,
+        )
+        assert got == EXTREMUM_EXPECTED, got
 
     def test_duckdb_generated_sql(self):
         rows = _duckdb_run_golden(
@@ -298,7 +271,7 @@ class TestPitWindowedExtremumGoldenSql:
         assert got == EXTREMUM_EXPECTED, got
 
 
-# adversarial floating-point fixtures (review ENT-PIT-1), executed against the SAME
+# adversarial floating-point fixtures, executed against the SAME
 # sum/count golden statement: the former signed expiry-delta plan computed
 # (1e16 + 1.0) - 1e16 = 0.0 at the second marker and let an expired NaN poison every
 # later window; the non-subtractive two-bucket merge must return the exact values
@@ -351,20 +324,14 @@ class TestPitWindowedTimelineFloatSafety:
     stop poisoning results once it leaves the window.
     """
 
-    def test_spark_float_safety(self, tmp_path):
-        pytest.importorskip("pyspark")
-        spark = _spark_session(tmp_path, "pit-windowed-timeline-fp")
-        try:
-            rows = _spark_run_golden(
-                spark, "pit_windowed_timeline_spark.sql", FP_SOURCE, FP_SPINE
-            )
-            got = _fp_normalize(
-                (r["pk"], r["ts"], r["is_fraud"], r["amount_sum"], r["count"])
-                for r in rows
-            )
-            assert got == FP_EXPECTED, got
-        finally:
-            spark.stop()
+    def test_spark_float_safety(self, golden_spark):
+        rows = _spark_run_golden(
+            golden_spark, "pit_windowed_timeline_spark.sql", FP_SOURCE, FP_SPINE
+        )
+        got = _fp_normalize(
+            (r["pk"], r["ts"], r["is_fraud"], r["amount_sum"], r["count"]) for r in rows
+        )
+        assert got == FP_EXPECTED, got
 
     def test_duckdb_float_safety(self):
         rows = _duckdb_run_golden(

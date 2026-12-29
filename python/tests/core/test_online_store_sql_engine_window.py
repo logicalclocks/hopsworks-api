@@ -18,6 +18,7 @@ import gc
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from hsfs.client.exceptions import FeatureStoreException
@@ -37,6 +38,9 @@ def make_engine():
     engine._prefix_by_serving_index = {}
     engine._collect_n_by_serving_index = {}
     engine._collect_name_by_serving_index = {}
+    engine._key_types_by_serving_index = {}
+    engine._feature_group_id_by_serving_index = {}
+    engine._features = None
     return engine
 
 
@@ -810,15 +814,6 @@ class TestDebugRedaction:
         assert sentinel not in caplog.text
 
 
-class _TypedServingKey(_ServingKey):
-    """A serving key whose feature group knows the type of its column."""
-
-    def __init__(self, feature_name, feature_type):
-        super().__init__(feature_name)
-        feature = type("F", (), {"name": feature_name, "type": feature_type})
-        self.feature_group = type("Fg", (), {"features": [feature]})
-
-
 class TestColonsInLiterals:
     def test_a_literal_with_a_colon_is_not_a_bind_parameter(self):
         from sqlalchemy.dialects import mysql
@@ -849,12 +844,66 @@ class TestBatchKeySpelling:
         self, requested, stored, key_type
     ):
         engine = make_engine()
-        engine._serving_key_by_serving_index = {0: [_TypedServingKey("k", key_type)]}
+        engine._serving_key_by_serving_index = {0: [_ServingKey("k")]}
+        engine._key_types_by_serving_index = {0: {"k": key_type}}
         engine._prefix_by_serving_index = {0: None}
         engine._aggregate_names_by_serving_index = {0: ["count"]}
         engine._async_task_thread = _FakeTaskThread({0: [{"k": stored, "count": 3}]})
         vectors, _ = engine._batch_vector_results([{"k": requested}], {0: "stmt"})
         assert vectors[0]["count"] == 3
+
+    def test_a_case_insensitive_collation_returns_another_spelling(self):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {0: [_ServingKey("k")]}
+        engine._key_types_by_serving_index = {0: {"k": "string"}}
+        engine._prefix_by_serving_index = {0: None}
+        engine._aggregate_names_by_serving_index = {0: ["count"]}
+        engine._async_task_thread = _FakeTaskThread(
+            {0: [{"k": "ABC", "count": 3}, {"k": "x", "count": 1}]}
+        )
+        vectors, _ = engine._batch_vector_results(
+            [{"k": "abc"}, {"k": "x"}, {"k": "X"}], {0: "stmt"}
+        )
+        # the row of `x` is claimed, so `X` is taken to be another entity
+        assert [vector["count"] for vector in vectors] == [3, 1, 0]
+
+    def test_the_types_come_from_the_statement_parameters(self):
+        statement = ServingPreparedStatement.from_response_json(
+            {
+                "count": 1,
+                "items": [
+                    {
+                        "featureGroupId": 1,
+                        "preparedStatementIndex": 0,
+                        "preparedStatementParameters": [
+                            {"name": "k", "index": 1, "type": "bigint"}
+                        ],
+                    }
+                ],
+            }
+        )[0]
+        engine = make_engine()
+        engine._serving_keys = set()
+        engine._init_parametrize_and_serving_utils([statement])
+        assert engine._key_types_by_serving_index == {0: {"k": "bigint"}}
+
+
+class TestUnprefixedHistoryKey:
+    @pytest.mark.parametrize(("feature_group_id", "served"), [(1, True), (2, False)])
+    def test_only_the_key_the_view_selects_is_returned(self, feature_group_id, served):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {0: [_ServingKey("card_id", "cc_num")]}
+        engine._prefix_by_serving_index = {0: None}
+        engine._feature_group_id_by_serving_index = {0: 1}
+        engine._aggregate_names_by_serving_index = {0: ["count"]}
+        engine._features = [
+            SimpleNamespace(
+                name="card_id", feature_group=SimpleNamespace(id=feature_group_id)
+            )
+        ]
+        assert engine._history_keys(engine._history_serving_keys(0), {"cc_num": 7}) == (
+            {"card_id": 7} if served else {}
+        )
 
 
 class TestHistoryWithoutItsKey:

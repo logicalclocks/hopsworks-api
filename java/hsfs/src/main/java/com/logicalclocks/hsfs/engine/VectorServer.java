@@ -414,6 +414,13 @@ public class VectorServer {
                                      boolean external)
       throws FeatureStoreException, IOException, ClassNotFoundException {
 
+    for (ServingPreparedStatement statement : servingPreparedStatements) {
+      if (statement.getCollectN() != null || statement.getAggregateFeatureNames() != null) {
+        throw new FeatureStoreException("The feature view has collected or aggregated features (feature group id "
+            + statement.getFeatureGroupId() + "), which only the Python client can read online.");
+      }
+    }
+
     this.isBatch = batch;
     setupHikariPool(featureStoreBase, external);
     // map of prepared statement index and its corresponding parameter indices

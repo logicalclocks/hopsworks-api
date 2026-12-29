@@ -31,7 +31,6 @@ from tests.engine.test_pit_windowed_timeline import (
     _duckdb_run_golden,
     _epoch_seconds,
     _spark_run_golden,
-    _spark_session,
 )
 
 
@@ -60,23 +59,15 @@ def _normalized(rows):
     return sorted(((r[0], *r[2:]) for r in rows), key=str)
 
 
-@pytest.fixture(scope="module")
-def spark(tmp_path_factory):
-    pytest.importorskip("pyspark")
-    session = _spark_session(tmp_path_factory.mktemp("warehouse"), "pit-label-rows")
-    yield session
-    session.stop()
-
-
 @pytest.mark.parametrize("join", ["left", "inner"])
 class TestTwoJoins:
     def test_duckdb(self, join):
         rows = _duckdb_run_golden(f"pit_two_joins_{join}_duckdb.sql", SOURCE, SPINE)
         assert _normalized(rows) == _expected(join == "inner")
 
-    def test_spark(self, spark, join):
+    def test_spark(self, golden_spark, join):
         rows = _spark_run_golden(
-            spark, f"pit_two_joins_{join}_spark.sql", SOURCE, SPINE
+            golden_spark, f"pit_two_joins_{join}_spark.sql", SOURCE, SPINE
         )
         assert _normalized(rows) == _expected(join == "inner")
 
@@ -173,17 +164,16 @@ class TestCompositeKeys:
         rows = con.execute(sql).fetchall()
         assert _composite_normalized(rows) == _composite_expected(join == "inner")
 
-    def test_spark(self, spark, join):
+    def test_spark(self, golden_spark, join):
         with open(f"{RESOURCES}/pit_composite_keys_{join}_spark.sql") as f:
             sql = f.read().strip()
-        spark.sql("CREATE DATABASE IF NOT EXISTS fs1")
         for table, rows, schema in (
             ("fg2_1", EVENTS, "pk long, k2 long, sec double, amount double"),
             ("labels2_1", LABELS, "a long, b long, sec double, is_fraud double"),
         ):
             names = [c.split()[0] for c in schema.split(", ")]
-            spark.createDataFrame(rows, schema).selectExpr(
+            golden_spark.createDataFrame(rows, schema).selectExpr(
                 names[0], names[1], "timestamp_seconds(sec) AS ts", names[3]
             ).write.mode("overwrite").saveAsTable(f"fs1.{table}")
-        rows = [tuple(r) for r in spark.sql(sql).collect()]
+        rows = [tuple(r) for r in golden_spark.sql(sql).collect()]
         assert _composite_normalized(rows) == _composite_expected(join == "inner")

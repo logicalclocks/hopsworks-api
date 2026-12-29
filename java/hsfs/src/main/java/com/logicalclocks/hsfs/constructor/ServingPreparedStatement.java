@@ -47,6 +47,12 @@ public class ServingPreparedStatement extends RestDto<ServingPreparedStatement> 
   @Getter
   @Setter
   private String prefix;
+  @Getter
+  @Setter
+  private Integer collectN;
+  @Getter
+  @Setter
+  private List<String> aggregateFeatureNames;
 
   public ServingPreparedStatement(Integer preparedStatementIndex,
                                   List<PreparedStatementParameter> preparedStatementParameters, String queryOnline) {

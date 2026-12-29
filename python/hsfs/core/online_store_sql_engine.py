@@ -141,7 +141,7 @@ class OnlineStoreSqlClient:
     # Alias of the ROW_NUMBER column the backend adds to a collect (most recent N rows per
     # entity) prepared statement. It is dropped when folding the N rows into list features.
     COLLECT_RANK_ALIAS = "hopsworks_collect_rank"
-    # collect batch scans (review X9): extra pool connections so per-entry scans run
+    # collect batch scans: extra pool connections so per-entry scans run
     # concurrently (a collect-only view would otherwise serialize on a one-connection
     # pool), and the per-wave task bound that caps in-flight cursors for large batches
     _COLLECT_SCAN_POOL_SIZE = 8
@@ -203,6 +203,11 @@ class OnlineStoreSqlClient:
         self._aggregate_names_by_serving_index: dict[int, list[str]] = {}
         self._serving_key_by_serving_index: dict[str, ServingKey] = {}
         self._serving_keys: set[ServingKey] = set(serving_keys or [])
+        # prepared_statement_index -> type of each key column
+        self._key_types_by_serving_index: dict[int, dict[str, str | None]] = {}
+        self._feature_group_id_by_serving_index: dict[int, int] = {}
+        # the features of the view, set with its prepared statements
+        self._features = None
 
         self._prepared_statements: dict[str, list[ServingPreparedStatement]] = {}
         self._parametrised_prepared_statements = {}
@@ -348,6 +353,7 @@ class OnlineStoreSqlClient:
         self._rank_cap_by_serving_index = {}
         self._parametrised_prepared_statements = {}
         self._scan_prepared_statements = {}
+        self._features = getattr(entity, "features", None)
         self._fetch_prepared_statements(
             entity,
             inference_helper_columns,
@@ -387,12 +393,23 @@ class OnlineStoreSqlClient:
             statement.prepared_statement_index: statement.prefix
             for statement in prepared_statements
         }
+        self._feature_group_id_by_serving_index = {
+            statement.prepared_statement_index: statement.feature_group_id
+            for statement in prepared_statements
+        }
+        self._key_types_by_serving_index = {
+            statement.prepared_statement_index: {
+                param.name: getattr(param, "type", None)
+                for param in statement.prepared_statement_parameters
+            }
+            for statement in prepared_statements
+        }
         self._collect_n_by_serving_index = {
             statement.prepared_statement_index: statement.collect_n
             for statement in prepared_statements
             if statement.collect_n is not None
         }
-        # v2 C1: the feature-view feature name (prefix applied, like every other column
+        # The feature-view feature name (prefix applied, like every other column
         # alias in the statement) that the collect rows fold into as a list of structs.
         self._collect_name_by_serving_index = {
             statement.prepared_statement_index: (statement.prefix or "")
@@ -850,7 +867,7 @@ class OnlineStoreSqlClient:
         bind_entries = {}
         prepared_statement_execution = {}
         # one UTC reference for every aggregation window in this read, shared with
-        # what the RonSQL path would substitute (naive UTC, microseconds preserved — X2-R14)
+        # what the RonSQL path would substitute (naive UTC, microseconds preserved)
         window_reference = (
             datetime.now(timezone.utc).replace(tzinfo=None)
             if self._aggregate_window_by_serving_index
@@ -879,7 +896,11 @@ class OnlineStoreSqlClient:
                     )
             if next_statement:
                 continue
-            serving_vector.update(self._history_keys(prepared_statement_index, entry))
+            serving_vector.update(
+                self._history_keys(
+                    self._history_serving_keys(prepared_statement_index), entry
+                )
+            )
             window = self._aggregate_window_by_serving_index.get(
                 prepared_statement_index
             )
@@ -948,7 +969,7 @@ class OnlineStoreSqlClient:
                 # collect feature group: fold the up-to-N rows into list-typed
                 # features. Statement columns carry the join prefix (the feature
                 # view's names), so entity keys match by prefixed name and struct
-                # fields strip the prefix back to the source names (review X3).
+                # fields strip the prefix back to the source names.
                 prefix = self.prefix_by_serving_index.get(key) or ""
                 pk_names = {
                     prefix + sk.feature_name
@@ -991,7 +1012,7 @@ class OnlineStoreSqlClient:
         feature-view (prefixed) names; the remaining columns of each row become one struct
         (dict) whose FIELD names are the source column names — the statement's join prefix
         is stripped, because the persisted array<struct<...>> schema uses the raw source
-        names (review X3). The structs form a list ordered most-recent-first as returned
+        names. The structs form a list ordered most-recent-first as returned
         by the query, assigned to the single array<struct<...>> feature named
         `collect_feature_name` (v2 Design Contract C1). The hopsworks_collect_rank helper
         column is dropped.
@@ -1083,20 +1104,35 @@ class OnlineStoreSqlClient:
             serving_vector, results_dict, scan_statements=scan_statements
         )
 
-    def _history_keys(self, index: int, entry: dict[str, Any]) -> dict[str, Any]:
-        """The entity keys of a prefixed history under the names the feature view can select them by.
+    def _history_serving_keys(self, index: int) -> dict[str, ServingKey]:
+        """The serving keys of a history by the names the feature view can select them by.
 
-        An aggregate returns its outputs only, and a collect without rows returns nothing.
+        Without a prefix the name can be that of another feature group's feature, so only a key the view selects from this one is included.
         """
-        prefix = self.prefix_by_serving_index.get(index)
-        if not prefix or (
+        if (
             self._collect_n_by_serving_index.get(index) is None
             and index not in self._aggregate_names_by_serving_index
         ):
             return {}
+        prefix = self.prefix_by_serving_index.get(index) or ""
+        feature_group_id = self._feature_group_id_by_serving_index.get(index)
         return {
-            prefix + sk.feature_name: self._entry_serving_key_value(entry, sk)
+            prefix + sk.feature_name: sk
             for sk in self.serving_key_by_serving_index[index]
+            if prefix
+            or entity_key._selects(self._features, feature_group_id, sk.feature_name)
+        }
+
+    def _history_keys(
+        self, serving_keys: dict[str, ServingKey], entry: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The entity keys of a history for one entry.
+
+        An aggregate returns its outputs only, and a collect without rows returns nothing.
+        """
+        return {
+            name: self._entry_serving_key_value(entry, sk)
+            for name, sk in serving_keys.items()
         }
 
     def _batch_statements(
@@ -1127,7 +1163,7 @@ class OnlineStoreSqlClient:
         prepared_stmts_to_execute = {}
         scan_executions = {}
         # one UTC reference for every aggregation window in this read, shared with
-        # what the RonSQL path would substitute (naive UTC, microseconds preserved — X2-R14)
+        # what the RonSQL path would substitute (naive UTC, microseconds preserved)
         window_reference = (
             datetime.now(timezone.utc).replace(tzinfo=None)
             if self._aggregate_window_by_serving_index
@@ -1261,7 +1297,10 @@ class OnlineStoreSqlClient:
                     f"Use prefix from prepare statement because prefix from serving key is collision adjusted {prefix_features}."
                 )
                 _logger.debug("iterate over results by index of the prepared statement")
-            key_types = [entity_key._serving_key_type(sk) for sk in serving_keys]
+            types_by_name = self._key_types_by_serving_index.get(
+                prepared_statement_index, {}
+            )
+            key_types = [types_by_name.get(sk.feature_name) for sk in serving_keys]
             collect_n = self._collect_n_by_serving_index.get(prepared_statement_index)
             if collect_n is not None:
                 # collect feature group: group the up-to-N rows per entity, then fold each
@@ -1306,16 +1345,24 @@ class OnlineStoreSqlClient:
                     prepared_statement_index,
                     len(entries),
                 )
-            for i, entry in enumerate(entries):
-                batch_results[i].update(
-                    statement_results.get(
-                        self._stitch_key(
-                            self._get_result_key_serving_key(serving_keys, entry),
-                            key_types,
-                        ),
-                        {},
-                    )
+            entry_keys = [
+                self._stitch_key(
+                    self._get_result_key_serving_key(serving_keys, entry), key_types
                 )
+                for entry in entries
+            ]
+            # A string key matches rows spelled in another case when its collation ignores case.
+            claimed = set(entry_keys)
+            unclaimed = {
+                entity_key._case_folded(key): row
+                for key, row in statement_results.items()
+                if key not in claimed
+            }
+            for i, key in enumerate(entry_keys):
+                row = statement_results.get(key)
+                if row is None and unclaimed:
+                    row = unclaimed.get(entity_key._case_folded(key))
+                batch_results[i].update(row or {})
         for prepared_statement_index, (
             _,
             _unique_binds,
@@ -1356,7 +1403,7 @@ class OnlineStoreSqlClient:
                     )
                     folded_by_unique[unique_position] = folded
                 batch_results[i].update(folded)
-        # pin the empty semantics to the single-read contract (review X5): an entity
+        # pin the empty semantics to the single-read contract: an entity
         # with no matching history reads as an EMPTY collected array (the windowed IN
         # plan and the per-entry scans both surface nothing for it), and an entity the
         # batch aggregate's GROUP BY misses reads as the SQL aggregate over an empty
@@ -1368,10 +1415,11 @@ class OnlineStoreSqlClient:
                 or index not in self._serving_key_by_serving_index
             ):
                 continue
+            history_keys = self._history_serving_keys(index)
             for entry, entry_result in zip(entries, batch_results, strict=True):
                 if self._has_serving_keys(index, entry):
                     entry_result.setdefault(collect_name, [])
-                    entry_result.update(self._history_keys(index, entry))
+                    entry_result.update(self._history_keys(history_keys, entry))
         for index, output_names in self._aggregate_names_by_serving_index.items():
             if (
                 index not in prepared_statement_objects
@@ -1379,10 +1427,11 @@ class OnlineStoreSqlClient:
             ):
                 continue
             prefix = self.prefix_by_serving_index.get(index) or ""
+            history_keys = self._history_serving_keys(index)
             for entry, entry_result in zip(entries, batch_results, strict=True):
                 if not self._has_serving_keys(index, entry):
                     continue
-                entry_result.update(self._history_keys(index, entry))
+                entry_result.update(self._history_keys(history_keys, entry))
                 for name in output_names:
                     default = (
                         0
@@ -1404,7 +1453,7 @@ class OnlineStoreSqlClient:
         so the per-batch cost scales with `len(entries) * N` instead of the total
         history of the selected entities. Scans run in bounded waves of
         `_COLLECT_SCAN_CHUNK` tasks (the query timeout applies per wave), capping
-        in-flight cursors and task objects for large batches (review X9).
+        in-flight cursors and task objects for large batches.
         """
         timeout = (
             self.connection_options.get("query_timeout", 120)
@@ -1435,7 +1484,7 @@ class OnlineStoreSqlClient:
         """Run the batch IN statements and every per-entry collect scan in ONE wave.
 
         Point-read/aggregate statements and collect scans share the bounded pool
-        concurrently instead of completing in sequential waves (review X9).
+        concurrently instead of completing in sequential waves.
         """
 
         async def _no_statements():

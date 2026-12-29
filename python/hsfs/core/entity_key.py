@@ -19,13 +19,9 @@ import contextlib
 import decimal
 import numbers
 from datetime import date, datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from hopsworks_common.client.exceptions import FeatureStoreException
-
-
-if TYPE_CHECKING:
-    from hsfs.serving_key import ServingKey
 
 
 def _coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:
@@ -54,7 +50,7 @@ def _coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:
         )
     if base_type == "decimal":
         # exact parsing: coercing through float would silently query the wrong
-        # high-precision key (review X15)
+        # high-precision key
         if isinstance(value, decimal.Decimal):
             return value
         if isinstance(value, (int, str)) and not isinstance(value, bool):
@@ -122,10 +118,15 @@ def _entity_key(value: Any, feature_type: str | None) -> Any:
     return value
 
 
-def _serving_key_type(serving_key: ServingKey) -> str | None:
-    """The type of the serving key's column in its feature group, if known."""
-    feature_group = getattr(serving_key, "feature_group", None)
-    for feature in getattr(feature_group, "features", None) or []:
-        if feature.name == serving_key.feature_name:
-            return feature.type
-    return None
+def _case_folded(key: tuple) -> tuple:
+    """The key as a case-insensitive collation compares it."""
+    return tuple(v.casefold() if isinstance(v, str) else v for v in key)
+
+
+def _selects(features, feature_group_id: int | None, name: str) -> bool:
+    """Whether the feature view selects the feature `name` of a feature group under its own name."""
+    return any(
+        feature.name == name
+        and getattr(feature.feature_group, "id", None) == feature_group_id
+        for feature in features or []
+    )

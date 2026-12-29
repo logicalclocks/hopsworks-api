@@ -64,7 +64,9 @@ class OnlineStoreRestClientApi:
     RONSQL_ENDPOINT = "ronsql"
     PING_ENDPOINT = "ping"
 
-    def _execute_ronsql(self, query: str, database: str) -> list[dict[str, Any]]:
+    def _execute_ronsql(
+        self, query: str, database: str, timeout: float | None = None
+    ) -> list[dict[str, Any]]:
         """Execute a RonSQL statement against the RonDB Rest Server /ronsql endpoint.
 
         RonSQL statements are read-only SELECTs (optionally with CTEs and joins) executed
@@ -74,6 +76,7 @@ class OnlineStoreRestClientApi:
             query: The complete RonSQL statement, with all literal values already substituted
                 (RonSQL has no parameter binding).
             database: The single online database the statement is resolved and authorized against.
+            timeout: Seconds to wait for the response. The configured REST default applies when unset.
 
         Returns:
             The result set as a list of row dictionaries keyed by output column name.
@@ -102,6 +105,7 @@ class OnlineStoreRestClientApi:
             path_params=[self.RONSQL_ENDPOINT],
             headers={"Content-Type": "application/json"},
             data=json.dumps(payload),
+            timeout=timeout,
         )
         body = self._handle_rdrs_feature_store_response(response)
         return body.get("data", [])

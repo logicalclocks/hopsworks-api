@@ -37,7 +37,6 @@ from tests.engine.test_pit_windowed_timeline import (
     _duckdb_run_golden,
     _epoch_seconds,
     _spark_run_golden,
-    _spark_session,
 )
 
 
@@ -123,15 +122,13 @@ def _normalized_aggregate(rows):
 
 
 @pytest.fixture(scope="module")
-def spark(tmp_path_factory):
-    pytest.importorskip("pyspark")
-    session = _spark_session(tmp_path_factory.mktemp("warehouse"), "pit-history-ttl")
+def spark(golden_spark):
+    session = golden_spark
     # the generated literals are in UTC, and an earlier test can have left any time zone
     timezone = session.conf.get("spark.sql.session.timeZone")
     session.conf.set("spark.sql.session.timeZone", "UTC")
     yield session
     session.conf.set("spark.sql.session.timeZone", timezone)
-    session.stop()
 
 
 @pytest.mark.parametrize("join", ["left", "inner"])

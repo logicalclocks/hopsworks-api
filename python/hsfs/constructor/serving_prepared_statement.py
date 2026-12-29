@@ -40,6 +40,7 @@ class ServingPreparedStatement:
         collect_ascending: bool | None = None,
         snowflake_template: bool | None = None,
         snowflake_templates: list[str] | None = None,
+        snowflake_root_features: list[str] | None = None,
         query_ronsql: str | None = None,
         ronsql_database: str | None = None,
         aggregate_window: int | None = None,
@@ -70,7 +71,7 @@ class ServingPreparedStatement:
             collect_n = kwargs.get("collectn")
         self._collect_n = collect_n
         # Name of the feature-view feature the client folds the collect rows into
-        # (v2 C1: <fg_name>_collect, typed array<struct<...>>).
+        # (<fg_name>_collect, typed array<struct<...>>).
         self._collect_feature_name = collect_feature_name
         # Order column and direction of the collect: the client sorts the returned rows by
         # this column before folding (SQL subquery/CTE-scan output order is not guaranteed),
@@ -85,8 +86,12 @@ class ServingPreparedStatement:
         # chain statement per nested join when the subtree has LEFT joins (so a hop
         # miss only loses the unreachable nodes' features).
         self._snowflake_templates = snowflake_templates
-        # RonSQL template + target database for serving this statement via RDRS /ronsql
-        # (v3 online path); the client substitutes typed literals for the `?` markers.
+        # The prefixed features of the subtree's own root, set when every nested join is
+        # INNER: an entity with a missing hop then has no row at all, so the client drops
+        # these features from the vector when the template returns no row.
+        self._snowflake_root_features = snowflake_root_features
+        # RonSQL template + target database for serving this statement via RDRS /ronsql;
+        # the client substitutes typed literals for the `?` markers.
         self._query_ronsql = query_ronsql
         self._ronsql_database = ronsql_database
         # When set, query_ronsql is a pushdown-aggregation statement whose trailing `?`
@@ -131,6 +136,7 @@ class ServingPreparedStatement:
             "collectAscending": self._collect_ascending,
             "snowflakeTemplate": self._snowflake_template,
             "snowflakeTemplates": self._snowflake_templates,
+            "snowflakeRootFeatures": self._snowflake_root_features,
             "queryRonsql": self._query_ronsql,
             "ronsqlDatabase": self._ronsql_database,
             "aggregateWindow": self._aggregate_window,
@@ -205,6 +211,10 @@ class ServingPreparedStatement:
     @property
     def aggregate_window(self) -> int | None:
         return self._aggregate_window
+
+    @property
+    def snowflake_root_features(self) -> list[str] | None:
+        return self._snowflake_root_features
 
     @property
     def aggregate_feature_names(self) -> list[str] | None:

@@ -188,9 +188,12 @@ class TestVectorServer:
 
         assert server.default_client == VectorServer.DEFAULT_REST_CLIENT
         assert server._init_rest_client is True
-        # brought along so a read the REST client refuses has a client
-        # to fall back to
-        assert server._init_sql_client is True
+        # the sql client opens a MySQL pool, so it is not initialised unasked
+        assert server._init_sql_client is False
+        with pytest.raises(ValueError, match="SQL Client is not initialised"):
+            server._which_client_and_ensure_initialised(
+                force_rest_client=False, force_sql_client=True
+            )
 
     def test_default_client_rest_respects_an_explicitly_declined_sql_client(self):
         server = VectorServer(1, [])
