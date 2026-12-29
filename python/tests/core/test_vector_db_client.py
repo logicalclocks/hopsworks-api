@@ -809,9 +809,8 @@ class TestVectorDbClient:
         knn = body["query"]["knn"]["f2"]
         assert knn["vector"] == [1.0, 2.0, 3.0]
         assert knn["k"] == 5
-        # The filter lives inside the knn clause (OpenSearch 2.x KNN syntax),
-        # not as a sibling bool/post_filter.
-        assert knn["filter"] == {"bool": {"must": [{"exists": {"field": "f2"}}]}}
+        # A filter, even one that drops no row, has OpenSearch score every row of its smaller segments.
+        assert body["query"] == {"knn": {"f2": {"vector": [1.0, 2.0, 3.0], "k": 5}}}
 
     def test_find_neighbors_builds_knn_query_with_filter(self):
         self.target._find_neighbors(
@@ -820,6 +819,9 @@ class TestVectorDbClient:
 
         body = self.mock_os_wrapper._search.call_args.kwargs["body"]
         knn = body["query"]["knn"]["f2"]
+        # The filter lives inside the knn clause (OpenSearch 2.x KNN syntax),
+        # not as a sibling bool/post_filter.
+        # A row the filter keeps can lack a vector, so `exists` stays next to it.
         assert knn["filter"] == {
             "bool": {
                 "must": [
@@ -828,6 +830,17 @@ class TestVectorDbClient:
                 ]
             }
         }
+
+    def test_find_neighbors_without_filter_needs_no_second_search_on_opensearch_1_3(
+        self, mocker
+    ):
+        # The filter it cannot parse inside the knn clause is not sent when the caller passes none.
+        bodies = self._opensearch_1_3(mocker)
+
+        results = self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+
+        assert len(results) == 1
+        assert [self._knn_shape(body) for body in bodies] == [("inside", 2)]
 
     @staticmethod
     def _field_mapping(col_name, engine, index="2249__embedding_default_embedding"):
@@ -888,12 +901,16 @@ class TestVectorDbClient:
     ):
         self.mock_os_wrapper._get_field_mapping.configure_mock(**lookup)
 
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=5)
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=5)
+        for _ in range(2):
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=5, filter=self.f3 > 10
+            )
 
         body = self.mock_os_wrapper._search.call_args.kwargs["body"]
         assert body["query"]["knn"]["f2"]["filter"] == {
-            "bool": {"must": [{"exists": {"field": "f2"}}]}
+            "bool": {
+                "must": [{"exists": {"field": "f2"}}, {"range": {"f3": {"gt": 10}}}]
+            }
         }
         assert self.mock_os_wrapper._get_field_mapping.call_count == mapping_reads
 
@@ -1077,7 +1094,7 @@ class TestVectorDbClient:
         client.indices.get_field_mapping.side_effect = mapping_error
 
         def opensearch_search(body, index, params):
-            if "knn" in body["query"]:
+            if "filter" in body["query"].get("knn", {}).get("f2", {}):
                 raise self._opensearch_error(
                     "parsing_exception",
                     "[knn] unknown token [START_OBJECT] after [filter]",
@@ -1098,8 +1115,10 @@ class TestVectorDbClient:
             OpenSearchClientSingleton,
         )
 
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        for _ in range(2):
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+            )
 
         create.assert_called_once()
         client.close.assert_not_called()
@@ -1117,7 +1136,9 @@ class TestVectorDbClient:
             first_error=AuthenticationException(401, "security_exception", {}),
         )
 
-        results = self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        results = self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
 
         assert len(results) == 1
         assert [self._knn_shape(body) for body in bodies] == [
@@ -1129,7 +1150,9 @@ class TestVectorDbClient:
     def test_find_neighbors_refusal_cache_is_scoped_to_client(self, mocker):
         old_bodies = self._opensearch_1_3(mocker)
         old_wrapper = vector_db_client.OpenSearchClientSingleton.return_value
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
 
         modern_client = MagicMock()
         modern_client.indices.get_field_mapping.return_value = self._field_mapping(
@@ -1144,14 +1167,18 @@ class TestVectorDbClient:
             return_value=modern_wrapper,
         )
 
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
 
         modern_body = modern_client.search.call_args.kwargs["body"]
         assert self._knn_shape(modern_body) == ("inside", 2)
         modern_client.indices.get_field_mapping.assert_called_once()
 
         singleton.return_value = old_wrapper
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
         assert [self._knn_shape(body) for body in old_bodies] == [
             ("inside", 2),
             ("outside", 2),
@@ -1162,14 +1189,18 @@ class TestVectorDbClient:
         self, mocker
     ):
         bodies = self._opensearch_1_3(mocker)
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
         key = (99, "2249__embedding_default_embedding", "f2")
         wrapper = vector_db_client.OpenSearchClientSingleton.return_value
         vector_db_client.VectorDbClient._knn_filter_refused_until[wrapper][key] = (
             time.monotonic() - 1
         )
 
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
 
         assert [self._knn_shape(body) for body in bodies[2:]] == [
             ("inside", 2),
@@ -1179,7 +1210,9 @@ class TestVectorDbClient:
     def test_find_neighbors_keeps_refusal_after_token_refresh(self, mocker):
         self._opensearch_1_3(mocker)
         wrapper = vector_db_client.OpenSearchClientSingleton.return_value
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
         transport = wrapper._opensearch_client
         refresh = mocker.patch.object(wrapper, "_refresh_opensearch_connection")
         transport.search.side_effect = [
@@ -1187,7 +1220,9 @@ class TestVectorDbClient:
             self.mock_os_wrapper._search.return_value,
         ]
 
-        self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+        self.target._find_neighbors(
+            [1.0, 2.0, 3.0], feature=self.f2, k=2, filter=self.f3 > 10
+        )
 
         refresh.assert_called_once()
         assert [
@@ -1335,7 +1370,7 @@ class TestVectorDbClient:
     def test_find_neighbors_without_search_options_sends_the_same_knn(self):
         self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=5)
 
-        assert set(self._last_knn()) == {"vector", "k", "filter"}
+        assert set(self._last_knn()) == {"vector", "k"}
 
     def test_find_neighbors_ef_search_goes_in_method_parameters(self):
         self.target._find_neighbors(
@@ -1358,6 +1393,7 @@ class TestVectorDbClient:
         assert "k" not in knn
         assert knn[bound] == 0.5
         assert body["size"] == 50
+        # Without a filter OpenSearch leaves out the rows exactly on the bound.
         assert knn["filter"] == {"bool": {"must": [{"exists": {"field": "f2"}}]}}
 
     def test_find_neighbors_radial_search_is_not_retried_on_project_index(self, mocker):
