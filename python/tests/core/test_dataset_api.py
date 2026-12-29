@@ -487,3 +487,187 @@ class TestDatasetApiList:
         DatasetApi().list("Resources/ontology/sales/graph")
 
         assert listed.call_args.args[0] == "Resources/ontology/sales/graph"
+
+
+class _FakeDatasets:
+    """Stands in for the client: holds files by path, and answers the requests `refuses` picks with `error`."""
+
+    _project_id = 1
+
+    def __init__(
+        self,
+        files,
+        refuses=lambda action, path, destination: False,
+        error=None,
+    ):
+        self.files = dict(files)
+        self._refuses = refuses
+        self._error = error or _make_rest_api_error(110050, status_code=403)
+
+    def _send_request(self, method, path_params, query_params=None, headers=None):
+        path = path_params[-1]
+        query_params = query_params or {}
+        action = query_params.get("action", method)
+        destination = query_params.get("destination_path")
+        if self._refuses(action, path, destination):
+            raise self._error
+        if path not in self.files:
+            raise _make_rest_api_error(110008, status_code=404)
+        if destination is not None:
+            self.files[destination] = self.files[path]
+        if action in ("move", "DELETE"):
+            del self.files[path]
+        return {}
+
+
+@pytest.mark.parametrize("action", ["copy", "move"])
+class TestDatasetApiOverwrite:
+    SOURCE = "Resources/new.csv"
+    DESTINATION = "Resources/reports/report.csv"
+    FILES = {SOURCE: "new", DESTINATION: "old"}
+
+    def _overwrite(self, mocker, datasets, action):
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=datasets,
+        )
+        getattr(DatasetApi(), action)(self.SOURCE, self.DESTINATION, overwrite=True)
+
+    def test_the_destination_is_replaced(self, mocker, action):
+        datasets = _FakeDatasets(self.FILES)
+
+        self._overwrite(mocker, datasets, action)
+
+        expected = {self.DESTINATION: "new"}
+        if action == "copy":
+            expected[self.SOURCE] = "new"
+        assert datasets.files == expected
+
+    def test_a_refusal_leaves_the_destination(self, mocker, action):
+        datasets = _FakeDatasets(
+            self.FILES,
+            refuses=lambda requested, path, _: (
+                requested == action and path == self.SOURCE
+            ),
+        )
+
+        with pytest.raises(RestAPIError) as refused:
+            self._overwrite(mocker, datasets, action)
+
+        assert refused.value.response.status_code == 403
+        assert datasets.files == self.FILES
+
+    def test_a_source_that_does_not_exist_leaves_the_destination(self, mocker, action):
+        datasets = _FakeDatasets({self.DESTINATION: "old"})
+
+        with pytest.raises(RestAPIError):
+            self._overwrite(mocker, datasets, action)
+
+        assert datasets.files == {self.DESTINATION: "old"}
+
+    @pytest.mark.parametrize("status_code", [403, 500])
+    def test_a_destination_that_cannot_be_removed_leaves_both(
+        self, mocker, action, status_code
+    ):
+        datasets = _FakeDatasets(
+            self.FILES,
+            refuses=lambda requested, path, _: (
+                requested == "DELETE" and path == self.DESTINATION
+            ),
+            error=_make_rest_api_error(110050, status_code=status_code),
+        )
+
+        with pytest.raises(RestAPIError):
+            self._overwrite(mocker, datasets, action)
+
+        assert datasets.files == self.FILES
+
+    def test_a_replacement_that_cannot_be_taken_away_is_named(self, mocker, action):
+        datasets = _FakeDatasets(
+            self.FILES,
+            refuses=lambda requested, _, destination: (
+                requested == "DELETE" or destination == self.SOURCE
+            ),
+        )
+
+        with pytest.raises(DatasetException) as failed:
+            self._overwrite(mocker, datasets, action)
+
+        [replacement] = set(datasets.files) - set(self.FILES)
+        assert replacement in str(failed.value)
+        assert failed.value.__cause__.response.status_code == 403
+
+    @pytest.mark.parametrize("unanswered", [SOURCE, DESTINATION])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ConnectionError("connection lost"),
+            _make_rest_api_error(None, status_code=502),
+            _make_rest_api_error(None, status_code=504),
+        ],
+        ids=["no answer", "502", "504"],
+    )
+    def test_a_request_without_an_answer_is_not_undone(
+        self, mocker, action, error, unanswered
+    ):
+        datasets = _FakeDatasets(
+            self.FILES,
+            refuses=lambda requested, path, _: (
+                requested != "GET" and path == unanswered
+            ),
+            error=error,
+        )
+        sent = mocker.spy(datasets, "_send_request")
+
+        with pytest.raises(
+            DatasetException, match="Resources/reports/[0-9a-f]{32}"
+        ) as failed:
+            self._overwrite(mocker, datasets, action)
+
+        assert failed.value.__cause__ is error
+        last_path = sent.call_args.args[1][-1]
+        assert last_path == unanswered
+
+    def test_a_replacement_that_cannot_be_renamed_is_named(self, mocker, action):
+        datasets = _FakeDatasets(
+            self.FILES,
+            refuses=lambda _, __, destination: destination == self.DESTINATION,
+        )
+
+        with pytest.raises(DatasetException) as failed:
+            self._overwrite(mocker, datasets, action)
+
+        [replacement] = set(datasets.files) - {self.SOURCE}
+        assert datasets.files[replacement] == "new"
+        assert replacement in str(failed.value)
+
+    def test_the_replacement_is_stored_beside_the_destination(self, mocker, action):
+        transfer = mocker.patch.object(DatasetApi, "_transfer")
+        mocker.patch.object(DatasetApi, "remove")
+
+        DatasetApi()._replace(action, self.SOURCE, "Resources/reports/")
+
+        folder, name = transfer.call_args_list[0].args[2].split("/")
+        assert folder == "Resources"
+        assert "reports" not in name
+
+    def test_a_top_level_dataset_is_not_overwritten(self, mocker, action):
+        datasets = _FakeDatasets(self.FILES)
+        mocker.patch.object(DatasetApi, "_get", return_value={"datasetType": "DATASET"})
+
+        with pytest.raises(DatasetException, match="top-level dataset"):
+            self._overwrite(mocker, datasets, action)
+
+        assert datasets.files == self.FILES
+
+    def test_without_overwrite_an_existing_destination_is_refused(self, mocker, action):
+        datasets = _FakeDatasets(self.FILES)
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.client._get_instance",
+            return_value=datasets,
+        )
+
+        with pytest.raises(DatasetException, match="set overwrite=True"):
+            getattr(DatasetApi(), action)(self.SOURCE, self.DESTINATION)
+
+        assert datasets.files == self.FILES
