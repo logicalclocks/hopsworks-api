@@ -3625,3 +3625,320 @@ class TestDeltaRsLog:
         log()
 
         assert engine._has_data() is True
+
+
+class TestMergeKeyBounds:
+    """A delta-rs upsert or delete on a local table reads only the files the source's keys can be in."""
+
+    @pytest.fixture
+    def deltalake(self, monkeypatch):
+        monkeypatch.delitem(sys.modules, "deltalake", raising=False)
+        monkeypatch.delitem(sys.modules, "deltalake.exceptions", raising=False)
+        return pytest.importorskip("deltalake")
+
+    @pytest.fixture
+    def engine(self, mocker, tmp_path, deltalake):
+        _patch_client(mocker, is_external=False)
+        fg = _make_fg(str(tmp_path))
+        fg.primary_key = ["id"]
+        fg.event_time = None
+        fg.partition_key = []
+        fg.online_enabled = False
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        mocker.patch.object(
+            engine, "_get_delta_rs_location", return_value=str(tmp_path)
+        )
+        mocker.patch.object(engine, "_get_delta_rs_storage_options", return_value={})
+        mocker.patch.object(engine, "_cluster_columns", return_value=[])
+        return engine
+
+    @staticmethod
+    def _last_metrics(engine, deltalake):
+        commit = deltalake.DeltaTable(engine._get_delta_rs_location()).history(1)[0]
+        assert commit["operation"] == "MERGE"
+        return commit["operationMetrics"]
+
+    @staticmethod
+    def _rows(engine, deltalake):
+        table = deltalake.DeltaTable(engine._get_delta_rs_location()).to_pyarrow_table()
+        return sorted((r["id"], r["v"]) for r in table.to_pylist())
+
+    def _one_row_writes(self, engine, ids):
+        for i in ids:
+            engine._write_delta_rs_dataset(
+                pa.table({"id": pa.array([i], pa.int64()), "v": [float(i)]})
+            )
+
+    def test_an_upsert_of_one_key_reads_one_file(self, engine, deltalake):
+        self._one_row_writes(engine, range(20))
+
+        engine._write_delta_rs_dataset(
+            pa.table({"id": pa.array([7], pa.int64()), "v": [70.0]})
+        )
+
+        metrics = self._last_metrics(engine, deltalake)
+        assert metrics["num_target_files_scanned"] == 1
+        assert metrics["num_target_files_skipped_during_scan"] >= 19
+        rows = self._rows(engine, deltalake)
+        assert len(rows) == 20
+        assert (7, 70.0) in rows
+
+    def test_an_upsert_of_a_new_key_reads_no_file(self, engine, deltalake):
+        self._one_row_writes(engine, range(20))
+
+        engine._write_delta_rs_dataset(
+            pa.table({"id": pa.array([100], pa.int64()), "v": [100.0]})
+        )
+
+        assert self._last_metrics(engine, deltalake)["num_target_files_scanned"] == 0
+        assert len(self._rows(engine, deltalake)) == 21
+
+    def test_a_pandas_delete_reads_one_file(self, engine, deltalake, mocker):
+        self._one_row_writes(engine, range(20))
+        mocker.patch.object(engine, "_feature_group_api")
+
+        engine._delete_record(pd.DataFrame({"id": [3]}))
+
+        metrics = self._last_metrics(engine, deltalake)
+        assert metrics["num_target_files_scanned"] == 1
+        assert [r[0] for r in self._rows(engine, deltalake)] == [
+            i for i in range(20) if i != 3
+        ]
+
+    def test_string_keys_with_a_quote_are_bounded(self, engine, deltalake):
+        for key in ["a", "o'neil", "z"]:
+            engine._write_delta_rs_dataset(pa.table({"id": [key], "v": [1.0]}))
+
+        engine._write_delta_rs_dataset(pa.table({"id": ["o'neil"], "v": [2.0]}))
+
+        assert self._last_metrics(engine, deltalake)["num_target_files_scanned"] == 1
+        assert self._rows(engine, deltalake) == [
+            ("a", 1.0),
+            ("o'neil", 2.0),
+            ("z", 1.0),
+        ]
+
+    def test_date_keys_are_bounded(self, engine, deltalake):
+        for day in range(1, 6):
+            engine._write_delta_rs_dataset(
+                pa.table({"id": [date(2026, 12, day)], "v": [float(day)]})
+            )
+
+        engine._write_delta_rs_dataset(
+            pa.table({"id": [date(2026, 12, 2)], "v": [20.0]})
+        )
+
+        assert self._last_metrics(engine, deltalake)["num_target_files_scanned"] == 1
+        assert (date(2026, 12, 2), 20.0) in self._rows(engine, deltalake)
+
+    def test_a_float_key_gets_no_bound_and_still_upserts(self, engine, deltalake):
+        for key in [1.5, 2.5]:
+            engine._write_delta_rs_dataset(pa.table({"id": [key], "v": [1.0]}))
+
+        engine._write_delta_rs_dataset(pa.table({"id": [2.5], "v": [2.0]}))
+
+        assert self._last_metrics(engine, deltalake)["num_target_files_scanned"] == 2
+        assert self._rows(engine, deltalake) == [(1.5, 1.0), (2.5, 2.0)]
+
+    def test_a_partition_value_with_a_quote_upserts(self, engine, deltalake):
+        engine._feature_group.partition_key = ["p"]
+        for v in [1.0, 2.0]:
+            engine._write_delta_rs_dataset(
+                pa.table({"id": pa.array([1], pa.int64()), "p": ["it's"], "v": [v]})
+            )
+
+        table = deltalake.DeltaTable(engine._get_delta_rs_location()).to_pyarrow_table()
+        assert table.to_pylist() == [{"id": 1, "p": "it's", "v": 2.0}]
+
+    def test_a_delete_with_ints_on_a_string_key_deletes_what_base_deletes(
+        self, engine, deltalake, mocker
+    ):
+        for key in ["9", "10", "11"]:
+            engine._write_delta_rs_dataset(pa.table({"id": [key], "v": [1.0]}))
+        mocker.patch.object(engine, "_feature_group_api")
+
+        engine._delete_record(pd.DataFrame({"id": [9, 10]}))
+
+        assert self._rows(engine, deltalake) == [("11", 1.0)]
+
+    def test_an_upsert_with_strings_on_an_int_key_updates_and_does_not_insert(
+        self, engine, deltalake
+    ):
+        self._one_row_writes(engine, [9, 10, 11])
+
+        engine._write_delta_rs_dataset(pa.table({"id": ["10"], "v": [100.0]}))
+
+        assert self._rows(engine, deltalake) == [(9, 9.0), (10, 100.0), (11, 11.0)]
+
+
+class TestAutoCompact:
+    """delta-rs writes through `_save_delta_fg` on a local table compact once they leave 50 small files."""
+
+    @pytest.fixture
+    def deltalake(self, monkeypatch):
+        monkeypatch.delitem(sys.modules, "deltalake", raising=False)
+        monkeypatch.delitem(sys.modules, "deltalake.exceptions", raising=False)
+        return pytest.importorskip("deltalake")
+
+    @pytest.fixture
+    def engine(self, mocker, tmp_path, deltalake):
+        _patch_client(mocker, is_external=False)
+        fg = _make_fg(str(tmp_path))
+        fg.primary_key = ["id"]
+        fg.event_time = None
+        fg.partition_key = []
+        fg.online_enabled = False
+        engine = DeltaEngine(1, "fs", fg, None, None)
+        mocker.patch.object(
+            engine, "_get_delta_rs_location", return_value=str(tmp_path)
+        )
+        mocker.patch.object(engine, "_get_delta_rs_storage_options", return_value={})
+        mocker.patch.object(engine, "_cluster_columns", return_value=[])
+        api = mocker.patch.object(engine, "_feature_group_api")
+        api._commit.side_effect = lambda fg, commit: commit
+        return engine
+
+    @staticmethod
+    def _write(engine, i, v=None):
+        return engine._save_delta_fg(
+            pa.table(
+                {"id": pa.array([i], pa.int64()), "v": [float(i if v is None else v)]}
+            ),
+            write_options={},
+        )
+
+    @staticmethod
+    def _table(engine, deltalake):
+        return deltalake.DeltaTable(engine._get_delta_rs_location())
+
+    def _files(self, engine, deltalake):
+        return len(self._table(engine, deltalake).file_uris())
+
+    def test_one_row_upserts_stay_under_the_small_file_bound(self, engine, deltalake):
+        for i in range(60):
+            self._write(engine, i)
+
+        assert self._files(engine, deltalake) < DeltaEngine.AUTO_COMPACT_MIN_FILES
+        rows = self._table(engine, deltalake).to_pyarrow_table().to_pylist()
+        assert sorted(r["id"] for r in rows) == list(range(60))
+
+    def test_the_table_property_turns_it_off(self, engine, deltalake):
+        self._write(engine, 0)
+        self._table(engine, deltalake).alter.set_table_properties(
+            {DeltaEngine.AUTO_COMPACT_PROPERTY: "false"}
+        )
+        for i in range(1, 60):
+            self._write(engine, i)
+
+        assert self._files(engine, deltalake) >= 60
+        operations = [c["operation"] for c in self._table(engine, deltalake).history()]
+        assert "OPTIMIZE" not in operations
+
+    def test_the_registered_commit_is_the_data_commit(self, engine, deltalake):
+        commits = []
+        for i in range(2 * DeltaEngine.AUTO_COMPACT_MIN_FILES):
+            commits.append(self._write(engine, i))
+            if self._table(engine, deltalake).history(1)[0]["operation"] == "OPTIMIZE":
+                break
+
+        assert self._table(engine, deltalake).history(1)[0]["operation"] == "OPTIMIZE"
+        compacted_at = self._table(engine, deltalake).version()
+        assert commits[-1].table_version == compacted_at - 1
+        assert engine._feature_group_api._commit.call_count == len(commits)
+        registered = [
+            c.args[1].table_version
+            for c in engine._feature_group_api._commit.call_args_list
+        ]
+        assert compacted_at not in registered
+
+    def test_a_conflicting_compaction_keeps_the_write(
+        self, engine, deltalake, mocker, caplog
+    ):
+        for i in range(DeltaEngine.AUTO_COMPACT_MIN_FILES - 1):
+            self._write(engine, i)
+        from deltalake.table import TableOptimizer
+
+        real_compact = TableOptimizer.compact
+
+        def compact_after_a_concurrent_delete(optimizer, *args, **kwargs):
+            # Another writer commits between this engine's read of the table and its compaction's commit.
+            self._table(engine, deltalake).delete("id = 0")
+            return real_compact(optimizer, *args, **kwargs)
+
+        mocker.patch.object(
+            TableOptimizer, "compact", compact_after_a_concurrent_delete
+        )
+        before = self._table(engine, deltalake).version()
+
+        commit = self._write(engine, 999)
+
+        assert commit.table_version == before + 1
+        history = [c["operation"] for c in self._table(engine, deltalake).history(3)]
+        assert history[0] == "DELETE"
+        assert "OPTIMIZE" not in history
+        assert "the write itself is committed" in caplog.text
+
+    def test_delta_rs_refuses_a_stale_writer_of_an_existing_key_after_a_compaction(
+        self, engine, deltalake
+    ):
+        # Pins delta-rs's own conflict check, which hsfs does not retry: the user sees CommitFailedError.
+        for i in range(DeltaEngine.AUTO_COMPACT_MIN_FILES - 1):
+            self._write(engine, i)
+        stale = self._table(engine, deltalake)
+        self._write(engine, 999)
+        assert self._table(engine, deltalake).history(1)[0]["operation"] == "OPTIMIZE"
+
+        with pytest.raises(deltalake.exceptions.CommitFailedError):
+            stale.merge(
+                pa.table({"id": pa.array([3], pa.int64()), "v": [30.0]}),
+                "t.id == s.id AND t.id >= 3 AND t.id <= 3",
+                source_alias="s",
+                target_alias="t",
+            ).when_matched_update_all().when_not_matched_insert_all().execute()
+
+    def test_a_write_that_also_sets_a_table_property_stays_bounded(
+        self, engine, deltalake
+    ):
+        # Each insert sets delta.enableChangeDataFeed, a commit of its own beside the data commit.
+        for i in range(130):
+            engine._save_delta_fg(
+                pa.table({"id": pa.array([i], pa.int64()), "v": [float(i)]}),
+                write_options={"delta.enableChangeDataFeed": "true"},
+            )
+
+        assert self._files(engine, deltalake) <= DeltaEngine.AUTO_COMPACT_MIN_FILES
+        operations = [c["operation"] for c in self._table(engine, deltalake).history()]
+        assert operations.count("OPTIMIZE") >= 2
+
+    def test_a_compaction_leaves_files_over_the_small_bound(self, engine, deltalake):
+        big = DeltaEngine.SMALL_FILE_BYTES + 1024 * 1024
+        for i in range(2):
+            deltalake.write_deltalake(
+                engine._get_delta_rs_location(),
+                pa.table(
+                    {
+                        "id": pa.array([1000 + i], pa.int64()),
+                        "v": [0.0],
+                        "blob": [os.urandom(big)],
+                    }
+                ),
+                mode="append",
+                schema_mode="merge",
+            )
+        large = set(self._table(engine, deltalake).file_uris())
+        for i in range(70):
+            engine._save_delta_fg(
+                pa.table(
+                    {
+                        "id": pa.array([i], pa.int64()),
+                        "v": [float(i)],
+                        "blob": pa.array([b""], pa.binary()),
+                    }
+                ),
+                write_options={},
+            )
+
+        assert "OPTIMIZE" in [
+            c["operation"] for c in self._table(engine, deltalake).history()
+        ]
+        assert large <= set(self._table(engine, deltalake).file_uris())
