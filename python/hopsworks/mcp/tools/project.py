@@ -23,9 +23,8 @@ from fastmcp import (
     Context,  # noqa: TC002
 )
 from hopsworks.mcp.models.project import Project, Projects
-from hopsworks.mcp.utils.sdk import connection_change, run_sdk
+from hopsworks.mcp.utils.sdk import connection_change, get_connection, run_sdk
 from hopsworks.mcp.utils.tags import TAGS
-from hopsworks_common import client
 
 
 if TYPE_CHECKING:
@@ -78,9 +77,7 @@ class ProjectTools:
 
         async with connection_change():
             # Read under the lock: a login queued ahead of this switch may change the connection.
-            conn = client._get_connection()
-            if conn is None:
-                raise ConnectionError("Not connected to Hopsworks.")
+            conn = get_connection()
             project = hopsworks.login(
                 host=conn.host,
                 port=conn.port,
@@ -116,7 +113,7 @@ class ProjectTools:
             await ctx.info(f"Creating project {name}...")
 
         progress = 0
-        conn = client._get_connection()
+        conn = get_connection()
         task = asyncio.create_task(
             self._create_project(conn, name=name, description=description)
         )
@@ -152,9 +149,7 @@ class ProjectTools:
         if ctx:
             await ctx.info("Listing all projects...")
 
-        conn = client._get_connection()
-        if conn is None:
-            raise ConnectionError("Not connected to Hopsworks.")
+        conn = get_connection()
         projects = conn._get_projects()
 
         return Projects(
@@ -206,7 +201,7 @@ class ProjectTools:
         if ctx:
             await ctx.info(f"Retrieving project details for {name}...")
 
-        conn = client._get_connection()
+        conn = get_connection()
         project = conn._get_project(name)
         return Project(
             name=project.name,

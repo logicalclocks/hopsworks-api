@@ -530,6 +530,18 @@ class TestLoginUnit:
 
         mock_conn_factory.assert_not_called()
 
+    def test_login_saas_without_a_terminal_names_the_ways_to_give_a_key(
+        self, mocker, tmp_path
+    ):
+        mocker.patch(
+            "hopsworks._get_cached_api_key_path",
+            return_value=str(tmp_path / ".hw_api_key"),
+        )
+        mocker.patch("getpass.getpass", side_effect=EOFError)
+
+        with pytest.raises(EOFError, match="set the HOPSWORKS_API_KEY"):
+            hopsworks.login()
+
     def test_login_saas_keeps_a_cached_key_the_server_accepted(self, mocker, tmp_path):
         api_key_path = tmp_path / ".hw_api_key"
         api_key_path.write_text("valid-key")

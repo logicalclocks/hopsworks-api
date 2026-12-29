@@ -24,6 +24,9 @@ import pytest
 
 pytest.importorskip("fastmcp")
 
+from hopsworks.mcp.resources.project import ProjectResources  # noqa: E402
+from hopsworks.mcp.tools.dataset import DatasetTools  # noqa: E402
+from hopsworks.mcp.tools.jobs import JobTools  # noqa: E402
 from hopsworks.mcp.tools.project import ProjectTools  # noqa: E402
 
 
@@ -40,24 +43,33 @@ def test_list_projects_accepts_projects_without_a_description():
     )
     tools = ProjectTools(mock.MagicMock())
 
-    with mock.patch(
-        "hopsworks.mcp.tools.project.client._get_connection", return_value=conn
-    ):
+    with mock.patch("hopsworks_common.client._get_connection", return_value=conn):
         result = asyncio.run(tools.list_projects())
 
     assert [p.description for p in result.projects] == [None, "Churn"]
 
 
-def test_list_projects_before_login_says_it_is_not_connected():
-    tools = ProjectTools(mock.MagicMock())
-
+@pytest.mark.parametrize(
+    "tools, call, arguments",
+    [
+        (ProjectTools, "use_project", {"name": "p"}),
+        (ProjectTools, "create_project", {"name": "p"}),
+        (ProjectTools, "list_projects", {}),
+        (ProjectTools, "get_project_details", {"name": "p"}),
+        (ProjectResources, "list_projects", {}),
+        (ProjectResources, "get_project_details", {"name": "p"}),
+        (JobTools, "get_jobs", {"project_name": "p"}),
+        (DatasetTools, "get_datasets", {"project_name": "p"}),
+        (DatasetTools, "list_files", {"project_name": "p", "path": "Resources"}),
+        (DatasetTools, "mkdir", {"project_name": "p", "path": "Resources/d"}),
+    ],
+)
+def test_a_call_before_login_says_it_is_not_connected(tools, call, arguments):
     with (
-        mock.patch(
-            "hopsworks.mcp.tools.project.client._get_connection", return_value=None
-        ),
+        mock.patch("hopsworks_common.client._get_connection", return_value=None),
         pytest.raises(ConnectionError, match="Not connected to Hopsworks"),
     ):
-        asyncio.run(tools.list_projects())
+        asyncio.run(getattr(tools(mock.MagicMock()), call)(**arguments))
 
 
 def test_the_server_without_the_mcp_extra_says_how_to_install_it(monkeypatch):

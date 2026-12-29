@@ -393,7 +393,10 @@ def login(
 
     if api_key is None and is_saas:
         print("Copy your API Key (first register/login at https://run.hopsworks.ai)")
-        api_key = getpass.getpass(prompt="\nPaste it here: ")
+        try:
+            api_key = getpass.getpass(prompt="\nPaste it here: ")
+        except EOFError:
+            raise EOFError(_no_api_key_message(host)) from None
 
         # If api key was provided as input, save the API key locally on disk to avoid users having to enter it again in the same environment
         Path(os.path.dirname(api_key_path)).mkdir(parents=True, exist_ok=True)
@@ -404,11 +407,7 @@ def login(
             fh.write(api_key.strip())
 
     if api_key is None:
-        raise ValueError(
-            f"No API key given for {host}. Pass api_key_value or api_key_file to hopsworks.login(), "
-            "or set the HOPSWORKS_API_KEY environment variable. "
-            "You can create an API key in the Hopsworks UI under Account settings > API keys."
-        )
+        raise ValueError(_no_api_key_message(host))
 
     try:
         _hw_connection = _hw_connection(
@@ -442,6 +441,14 @@ def login(
 
     _initialize_module_apis()
     return _connected_project
+
+
+def _no_api_key_message(host: str) -> str:
+    return (
+        f"No API key given for {host}. Pass api_key_value or api_key_file to hopsworks.login(), "
+        "or set the HOPSWORKS_API_KEY environment variable. "
+        "You can create an API key in the Hopsworks UI under Account settings > API keys."
+    )
 
 
 def _handle_ssl_errors(ssl_e):
