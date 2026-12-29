@@ -13,7 +13,7 @@ All Ruff configuration is in `python/pyproject.toml` under `[tool.ruff]`.
 
 - Line length: 88
 - Quote style: double
-- Target: Python 3.9+
+- Target: Python 3.11+
 - `E501` (line too long) is ignored — the formatter handles line length
 
 Active rule groups:
