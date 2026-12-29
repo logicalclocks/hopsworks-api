@@ -42,6 +42,9 @@ connection_lock = threading.Lock()
 def get_connection() -> Connection:
     """Return the connection of the current login.
 
+    Returns:
+        The connection that the MCP tools share.
+
     Raises:
         ConnectionError: If there has been no login yet.
     """
