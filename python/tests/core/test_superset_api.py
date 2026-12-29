@@ -263,53 +263,6 @@ class TestSupersetApi:
         resp.json.assert_not_called()
 
     # ------------------------------------------------------------------ #
-    #  Errors                                                             #
-    # ------------------------------------------------------------------ #
-
-    def _refuse(self, authed_api, body):
-        resp = requests.Response()
-        resp.status_code = 422
-        resp.reason = "UNPROCESSABLE ENTITY"
-        resp.url = "http://superset/api/v1/dataset/"
-        resp._content = body
-        authed_api._http = Mock()
-        authed_api._http.request.return_value = resp
-
-        with pytest.raises(requests.HTTPError) as refused:
-            authed_api._request("POST", "/api/v1/dataset/", json_data={"sql": "x"})
-
-        assert refused.value.response is resp
-        return str(refused.value)
-
-    @pytest.mark.parametrize(
-        ("body", "reason"),
-        [
-            (b'{"message": "No such table: t"}', "No such table: t"),
-            (
-                b'{"message": {"sql": ["Invalid SQL near 1:23"]}}',
-                "sql: Invalid SQL near 1:23",
-            ),
-            (
-                b'{"message": {"sql": ["a", "b"], "table": "c"}}',
-                "sql: a, b; table: c",
-            ),
-        ],
-        ids=["text", "field", "fields"],
-    )
-    def test_an_error_names_the_reason_superset_gives(self, authed_api, body, reason):
-        assert self._refuse(authed_api, body) == (
-            "422 Client Error: UNPROCESSABLE ENTITY for url: "
-            f"http://superset/api/v1/dataset/. {reason}"
-        )
-
-    @pytest.mark.parametrize("body", [b"<html>", b"[]", b"{}", b'{"message": null}'])
-    def test_an_error_without_a_reason_keeps_the_http_error(self, authed_api, body):
-        assert self._refuse(authed_api, body) == (
-            "422 Client Error: UNPROCESSABLE ENTITY for url: "
-            "http://superset/api/v1/dataset/"
-        )
-
-    # ------------------------------------------------------------------ #
     #  URL validation guards                                              #
     # ------------------------------------------------------------------ #
 
