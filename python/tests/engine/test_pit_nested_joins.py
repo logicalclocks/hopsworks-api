@@ -22,10 +22,12 @@ The labels join a sibling on `id`, and a middle feature group on `k2` that joins
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 
-RESOURCES = "tests/engine/resources"
+RESOURCES = os.path.join(os.path.dirname(__file__), "resources")
 
 TABLES = {
     # (id, k2, seconds, label)
