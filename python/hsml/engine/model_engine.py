@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# The answers for a path that is not there: 110018 (path), 110011 (dataset), 110008 (inode).
+_PATH_NOT_FOUND = (110018, 110011, 110008)
+
 
 def _model_cache_base_dirs():
     """Ordered list of base directories where downloaded models are cached.
@@ -77,6 +80,10 @@ class ModelEngine:
         self._dataset_api = dataset_api.DatasetApi()
 
         self._engine = local_engine.LocalEngine()
+
+        # The running save's moves out of the user's folder, as (from, to), and whether each has its answer.
+        self._moved = []
+        self._moves_answered = True
 
     def _poll_model_available(self, model_instance, await_registration):
         if await_registration > 0:
@@ -142,7 +149,53 @@ class ModelEngine:
         if keep_original_files:
             self._engine._copy(from_path, to_hdfs_path)
         else:
-            self._engine._move(from_path, to_hdfs_path)
+            self._moved.append((from_path, to_hdfs_path))
+            self._move(from_path, to_hdfs_path)
+
+    def _move(self, from_path, to_path):
+        """Move an item; one that is cut or gets a gateway error may still be at work in Hopsworks."""
+        answered, self._moves_answered = self._moves_answered, False
+        try:
+            self._engine._move(from_path, to_path)
+        except RestAPIError as e:
+            if e.response.status_code < 500:
+                self._moves_answered = answered
+            raise
+        self._moves_answered = answered
+
+    def _exists(self, path):
+        """Whether HopsFS holds the path; raises when Hopsworks does not say."""
+        try:
+            self._dataset_api.get(path)
+        except RestAPIError as e:
+            if getattr(e, "error_code", None) in _PATH_NOT_FOUND:
+                return False
+            raise
+        return True
+
+    def _undo_save(self, model_instance, model_path):
+        """Move the user's files back, then remove the version's folder.
+
+        The folder stays when it may hold one of the files, now or once a move without an answer ends.
+        """
+        all_back = False
+        try:
+            for from_path, to_path in reversed(self._moved):
+                if self._exists(to_path):
+                    self._move(to_path, from_path)
+            all_back = self._moves_answered
+        finally:
+            if all_back:
+                try:
+                    self._dataset_api.rm(model_instance.version_path)
+                except Exception as e:
+                    # The caller raises what ended the save.
+                    print(f"Could not remove '{model_instance.version_path}': {e}")
+            else:
+                print(
+                    f"A model file that is not in '{model_path}' is in "
+                    f"'{model_instance.model_files_path}'."
+                )
 
     def _copy_or_move_hopsfs_model(
         self,
@@ -393,7 +446,7 @@ class ModelEngine:
                 )
             if not model_backend_object_exists and model_version_folder_exists:
                 raise ModelRegistryException(
-                    f"Model with name {model_instance._name} and version {model_instance._version} looks to be corrupt as the version exists in the filesystem but it is not registered. To proceed, please delete the Models/{model_instance._name}/{model_instance._version} folder manually and try to save this model again."
+                    f"Model with name {model_instance._name} and version {model_instance._version} looks to be corrupt as the version exists in the filesystem but it is not registered. To proceed, please delete the Models/{model_instance._name}/{model_instance._version} folder manually and try to save this model again. It can hold model files of a save that failed: move those out first."
                 )
             if model_backend_object_exists and model_version_folder_exists:
                 raise ModelRegistryException(
@@ -460,12 +513,15 @@ class ModelEngine:
             ]
         )
 
+        self._moved, self._moves_answered = [], True
+        made_folder = registered = False
         for step in pbar:
             try:
                 pbar.set_description("{}".format(step["desc"]))
                 if step["id"] == 0:
                     # Create folders
                     self._engine._mkdir(model_instance.version_path)
+                    made_folder = True
                     self._engine._mkdir(model_instance.model_files_path)
                 if step["id"] == 1:
                     if not keep_original_files:
@@ -524,6 +580,7 @@ class ModelEngine:
                     model_instance = self._model_api._put(
                         model_instance, model_query_params
                     )
+                    registered = True
                 if step["id"] == 4:
                     model_instance = self._poll_model_available(
                         model_instance, await_registration
@@ -531,7 +588,9 @@ class ModelEngine:
                 if step["id"] == 5:
                     pass
             except BaseException as be:
-                self._dataset_api.rm(model_instance.version_path)
+                # The folder of another save that took this version, and a registered model's, are not this one's to remove.
+                if made_folder and not registered:
+                    self._undo_save(model_instance, model_path)
                 raise be
 
         print("Model created, explore it at " + model_instance.get_url())
