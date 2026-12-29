@@ -195,6 +195,62 @@ class TestResolveServingFile:
         assert out == f"/Projects/{project_name}/Resources/foo.py"
         local_engine._upload.assert_not_called()
 
+    def test_a_file_under_the_project_mounted_at_its_own_path_is_not_uploaded(
+        self, project_name, local_engine, mocker
+    ):
+        # A sandbox mounts HopsFS at /Projects/<project>: an upload of the
+        # deployment's own script onto itself removed it.
+        mocker.patch("os.path.exists", return_value=True)
+        path = f"/Projects/{project_name}/Deployments/my_dep/resources/predictor/p.py"
+        mocker.patch(
+            "hopsworks_common.util._hopsfs_path",
+            return_value="Deployments/my_dep/resources/predictor/p.py",
+        )
+
+        out = _resolve_serving_file(
+            local_engine, "my_dep", path, "script_file", subdir="predictor"
+        )
+
+        assert out == path
+        local_engine._upload.assert_not_called()
+
+    def test_a_file_on_the_local_disk_at_its_project_path_is_uploaded(
+        self, project_name, local_engine, mocker
+    ):
+        # A sandbox can hold the user's folder on its own disk at that path.
+        mocker.patch("os.path.exists", return_value=True)
+        mocker.patch("hopsworks_common.util._hopsfs_path", return_value=None)
+        path = f"/Projects/{project_name}/Users/ann/churn/p.py"
+
+        out = _resolve_serving_file(
+            local_engine, "my_dep", path, "script_file", subdir="predictor"
+        )
+
+        assert out == (
+            f"/Projects/{project_name}/Deployments/my_dep/resources/predictor/p.py"
+        )
+        local_engine._upload.assert_called_once_with(
+            path, "Deployments/my_dep/resources/predictor", overwrite=True
+        )
+
+    def test_a_local_file_under_another_projects_path_is_uploaded(
+        self, project_name, local_engine, mocker
+    ):
+        mocker.patch("os.path.exists", return_value=True)
+
+        out = _resolve_serving_file(
+            local_engine,
+            "my_dep",
+            "/Projects/other/Resources/p.py",
+            "script_file",
+            subdir="predictor",
+        )
+
+        assert out == (
+            f"/Projects/{project_name}/Deployments/my_dep/resources/predictor/p.py"
+        )
+        local_engine._upload.assert_called_once()
+
     def test_absolute_hopsfs_path_passthrough(self, project_name, local_engine):
         # /Projects/<p>/... that exists in HopsFS → return as-is, no upload.
         # `os.path.exists` is False (no FUSE mount), so step 3 runs.

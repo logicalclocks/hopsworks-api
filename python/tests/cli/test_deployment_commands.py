@@ -341,6 +341,23 @@ def test_create_uploads_a_local_predictor_and_deploys_its_project_path(
     assert f"Uploaded predictor -> {script}" in result.output
 
 
+@pytest.mark.parametrize("given", ["predict.py", "/Projects/demo/Users/ann/predict.py"])
+@pytest.mark.parametrize("mounted", [None, "Resources/deployments/scorer/predict.py"])
+def test_create_uploads_a_file_of_the_local_disk_and_passes_one_of_the_mount(
+    mock_project, model, monkeypatch, given, mounted
+):
+    monkeypatch.setattr("pathlib.Path.is_file", lambda self: str(self) == given)
+    monkeypatch.setattr("hopsworks_common.util._hopsfs_path", lambda *_: mounted)
+    dataset = mock_project.get_dataset_api.return_value
+    dataset.upload.return_value = "Resources/deployments/scorer/predict.py"
+    result = _invoke("create", "fraud", "--name", "scorer", "--script", given)
+    assert result.exit_code == 0, result.output
+    assert dataset.upload.called is (mounted is None)
+    assert model.deploy.call_args.kwargs["script_file"] == (
+        "/Projects/demo/Resources/deployments/scorer/predict.py"
+    )
+
+
 def test_create_passes_a_project_path_through(mock_project, model):
     result = _invoke("create", "fraud", "--script", "Resources/predict.py")
     assert result.exit_code == 0, result.output

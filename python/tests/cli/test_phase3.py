@@ -134,6 +134,66 @@ def test_deployment_create_via_model_deploy(mock_project):
     model.deploy.assert_called_once()
 
 
+def test_deployment_create_does_not_upload_a_script_under_the_mounted_project(
+    mock_project,
+):
+    # A sandbox mounts HopsFS at /Projects/<project>: the file is local and
+    # is already its Hopsworks path.
+    mr = mock.MagicMock()
+    model = mock.MagicMock()
+    model.version = 1
+    model.deploy.return_value.name = "fraud"
+    mr.get_models.return_value = [model]
+    mock_project.get_model_registry.return_value = mr
+    mock_project.name = "demo"
+    script = "/Projects/demo/Resources/deployments/fraud/predictor.py"
+    mounts = "31 20 0:40 / /Projects/demo rw - fuse.hopsfs hopsfs rw\n"
+    with (
+        mock.patch(
+            "hopsworks_common.util.open", mock.mock_open(read_data=mounts), create=True
+        ),
+        mock.patch("pathlib.Path.is_file", return_value=True),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["deployment", "create", "fraud", "--name", "fraud", "--script", script],
+        )
+    assert result.exit_code == 0, result.output
+    mock_project.get_dataset_api.return_value.upload.assert_not_called()
+    assert model.deploy.call_args.kwargs["script_file"] == script
+
+
+def test_deployment_create_uploads_a_script_that_leaves_the_mounted_project(
+    mock_project, tmp_path
+):
+    mr = mock.MagicMock()
+    model = mock.MagicMock()
+    model.version = 1
+    model.deploy.return_value.name = "fraud"
+    mr.get_models.return_value = [model]
+    mock_project.get_model_registry.return_value = mr
+    mock_project.name = "demo"
+    dataset = mock_project.get_dataset_api.return_value
+    dataset.upload.return_value = "Resources/deployments/fraud/predictor.py"
+    with (
+        mock.patch("pathlib.Path.is_file", return_value=True),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "deployment",
+                "create",
+                "fraud",
+                "--name",
+                "fraud",
+                "--script",
+                "/Projects/demo/../other/predictor.py",
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    dataset.upload.assert_called_once()
+
+
 def test_deployment_create_sets_the_cores_and_memory_it_is_given(mock_project):
     mr = mock.MagicMock()
     model = mock.MagicMock()
