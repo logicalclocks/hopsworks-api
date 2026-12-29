@@ -317,13 +317,14 @@ class _DatasetUploader:
         api = self._dataset_api()
         uploading = f"{self._staging_dir}/uploading"
         uploaded = f"{uploading}/{local_path.name}"
+        pending = f"{self._staging_dir}/pending/{local_path.name}"
         api.upload(str(local_path), uploading, overwrite=True)
+        # Not `overwrite=True`: that renames the chunk twice, and the commit job
+        # would not find it if this pod died in between.
+        if api.exists(pending):
+            api.remove(pending)
         try:
-            api.move(
-                uploaded,
-                f"{self._staging_dir}/pending/{local_path.name}",
-                overwrite=True,
-            )
+            api.move(uploaded, pending)
         except Exception:
             # A rename whose reply was lost has still happened. Only this writer
             # puts a file of this name under `uploading/`, so the file being gone

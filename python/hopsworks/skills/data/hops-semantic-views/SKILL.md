@@ -1,13 +1,13 @@
 ---
 name: hops-semantic-views
-description: Use when creating or reshaping a semantic view on Hopsworks, the semantic project that agents and Superset users read to answer questions with metrics. Scope it to one business domain and the questions it answers, compose it from semantic models joined through entities, metrics built on metrics (ratio, derived, nested derived, across models) and saved queries, scaffold it from only the feature groups those need, keep it under 100k tokens so it does not swamp an agent's context window, measure it, and split one that grew too large. Auto-invoke for a semantic view, a metric view, a semantic project meant for agents, model, metric or query composition, joins across semantic models, or metric and dimension lists that come back cut. Input the questions and the feature groups that hold the data; output a compiled semantic project sized for agents.
+description: Use when creating or reshaping a semantic view on Hopsworks, the semantic project that agents and Superset users read to answer questions with metrics. Scope it to one business domain and the questions it answers, compose it from datasets joined through relationships, calculations built on calculations (ratios, windows, two-step aggregates), constellations across datasets, entities and saved queries, scaffold it from only the feature groups those need, keep it under 100k tokens so it does not swamp an agent's context window, measure it, and split one that grew too large. Auto-invoke for a semantic view, a metric view, a semantic project meant for agents, dataset, metric or query composition, relationships across datasets, or metric and catalog lists that come back cut. Input the questions and the feature groups that hold the data; output a compiled semantic project sized for agents.
 ---
 
 # Semantic Views on Hopsworks
 
-A semantic view is one semantic project: the semantic models, metrics and saved queries that one set of questions needs.
-Hopsworks serves it to agents through the `hops semantic` CLI and the MCP tools, and to Superset as a schema of each member's own semantic connection, with a `metrics` table and one table per saved query.
-The YAML format, compiling and querying are in [hops-semantic](../hops-semantic/SKILL.md); this skill covers what goes in a view and how large it may get.
+A semantic view is one semantic project: the datasets, calculations, relationships, constellations, entities and saved queries that one set of questions needs.
+Hopsworks serves it to agents through the `hops semantic` CLI and the MCP tools, and to Superset as a schema of each member's own semantic connection, with one table per dataset, entity, constellation and saved query.
+The definition format, compiling and querying are in [hops-semantic](../hops-semantic/SKILL.md); this skill covers what goes in a view and how large it may get.
 
 ## Contract
 - **Input:** the questions the view answers, and the feature groups that hold the data.
@@ -19,17 +19,18 @@ The YAML format, compiling and querying are in [hops-semantic](../hops-semantic/
 hops semantic list                       # existing views; reuse one whose domain fits before creating another
 hops semantic show <name>                # root path, and the build that answers queries
 hops semantic metrics <name>             # what an agent sees first
+hops semantic catalog <name>             # every field an agent can name
 ```
 
 ## Budget: under 100k tokens per view
 
 Keep each view under 100k tokens, counting what an agent reads to change it and what it reads to query it:
-- the semantic YAML under the root path (`semantic_models:`, `metrics:`, `saved_queries:`);
-- the discovery lists: metrics, dimensions, entities and saved queries.
+- the definitions under the root path: the `knowledge:` YAML and the saved queries' `.sql` files;
+- the discovery lists: metrics, the catalog and the saved queries.
 
 An agent loads these into its context window before it writes a query.
 A view larger than that leaves too little room for the question, the query results and the agent's reasoning, and answers degrade well before the window is full.
-The MCP tools also cut each list at 50,000 characters and add a line saying so: an agent never sees the metrics or dimensions past the cut.
+The MCP tools also cut each list at 50,000 characters and add a line saying so: an agent never sees the metrics or fields past the cut.
 
 Estimate tokens as characters / 3, since YAML and CSV full of snake_case identifiers run at about 3 characters per token: 100k tokens is about 300,000 characters.
 
@@ -38,78 +39,78 @@ Estimate tokens as characters / 3, since YAML and CSV full of snake_case identif
 ```bash
 hops semantic show sales      # root path /Projects/<project>/<dir>; a terminal or job mounts it at /hopsfs/<dir>
 D=/hopsfs/Resources/semantic/sales
-grep -rlE --include='*.yml' --include='*.yaml' '^(semantic_models|metrics|saved_queries):' "$D" \
-  | xargs -r cat | wc -c                                             # the semantic YAML
-for list in metrics dimensions entities saved-queries; do
+{ grep -rlE --include='*.yml' --include='*.yaml' '^knowledge:' "$D"; grep -rlE --include='*.sql' 'metricflow *= *true' "$D"; } \
+  | xargs -r cat | wc -c                                              # the definitions
+for list in metrics catalog saved-queries; do
   printf '%-14s' "$list"; hops semantic "$list" sales --json | wc -c   # keep each list under 50,000
 done
 ```
 
-Add the YAML and the four lists, and divide by 3.
+Add the definitions and the three lists, and divide by 3.
 The `--json` lists are larger than the CSV the MCP tools return, so the estimate errs on the safe side.
-Measure again after every change that adds metrics, models or dimensions.
+Measure again after every change that adds datasets, calculations or relationships.
 
 ## Composition
 
 A view composes at three levels; YAML and the rules for each: [references/composition.md](references/composition.md).
-- **Models:** semantic models join through shared entities into one graph, automatically, at most two hops, never fanning out.
-- **Metrics:** ratio and derived metrics combine metrics from any models; derived metrics nest and take time offsets.
-- **Queries:** one query takes metrics from several models, filters on another metric's value per entity, or runs a saved query refined with its own group-bys and filters.
+- **Tables:** datasets connect through relationships, read across as `customer.country` with no join written; constellations put metrics of unrelated datasets side by side on shared roles; entities compose one business object from several datasets.
+- **Calculations:** a metric reads other metrics with `AGG()`, for ratios, differences, windows and two-step aggregates, within a dataset or across a constellation's facts.
+- **Queries:** one statement reads several metrics, fields across relationships, and saved queries as tables.
 
 | Capability | On Hopsworks |
 | --- | --- |
-| Derived metrics from existing metrics | Yes |
-| Derived metrics across logical tables | Yes, across semantic models |
-| Derived metrics referencing other derived metrics | Yes |
-| Relationships between entities | Yes, through `primary`, `unique`, `foreign` and `natural` entities |
-| Automatic joins across semantic models | Yes, across the semantic graph, at most two hops |
-| Semantic view built directly on another semantic view | No; semantic models form a graph within one view, and a model can be repeated in several views |
-| Query multiple semantic models together | Yes |
-| Reuse semantic query results as input | Yes, through a saved query's export into a feature group, or SQL from `hops semantic sql` in a dbt model |
+| Derived metrics from existing metrics | Yes, `AGG(a) / AGG(b)` in a calculation or a constellation metric |
+| Derived metrics across logical tables | Yes, a constellation's metrics over its facts' calculations |
+| Derived metrics referencing other derived metrics | Yes, `AGG()` reads any metric of the table, derived ones included |
+| Relationships between tables | Yes, `relationships:` on datasets, many-to-one or one-to-many, to datasets, entities or constellations |
+| Automatic joins | Yes, a `<relationship>.<field>` path adds the joins, to any depth, without double counting across one-to-many |
+| Semantic view built directly on another semantic view | No; a semantic project reads only the files under its root, and a dataset can be declared in several views |
+| Query multiple datasets together | Yes, across relationships, or through a constellation |
+| Reuse semantic query results as input | Yes: a saved query is a table that statements read, and its export writes it into a feature group a dataset can read |
 
-Composition keeps a view small: one shared `customers` model reached through the `customer` entity serves every fact model, and a derived metric replaces a second copy of the data it is computed from.
+Composition keeps a view small: one shared `customers` dataset reached through each fact's `customer` relationship serves every fact, and a ratio replaces a second copy of the data it is computed from.
 
 ## Scope a view
 
 - **One view per business domain or team** (sales, finance, support), named after it, rather than one per warehouse or data source.
   The Factory's gold layers already work this way: each data mart registers as its own semantic project ([hops-analytics](../hops-analytics/SKILL.md)).
-- **Start from the questions.** Write down the 10 to 20 questions the view answers, then add only the metrics and dimensions they need.
-- **Only the feature groups those metrics read**, plus the ones their dimensions join through: `hops semantic init sales --from-fg orders --from-fg customers` with nothing else.
-- **Dimensions people group or filter by.** Every categorical dimension of a joined model is listed for every metric that reaches it, so the dimensions list grows with each join.
-  Drop IDs, free text, and columns nobody slices by from the scaffold's `dimensions:`.
-- **Entities only for the joins the view uses.**
-- **One metric per measure and filter that matters.** `revenue` grouped by `customer__region` answers what `revenue_eu` and `revenue_us` would, at a fraction of the listing.
-- **Short labels, one-sentence descriptions.** A description that restates the name costs tokens and tells the agent nothing; one that says the unit, the filter and when to use the metric earns its place.
-- **Saved queries for the most-asked questions.** An agent runs one by name with `query_saved_query`, without discovering group-bys first, and Superset gets a table of it.
+- **Start from the questions.** Write down the 10 to 20 questions the view answers, then add only the datasets and metrics they need.
+- **Only the feature groups those metrics read**, plus the ones their breakdowns reach through relationships: `hops semantic init sales --from-fg orders --from-fg customers` with nothing else.
+- **Narrow feature groups.** The catalog lists every feature of each dataset's feature group, so a wide one costs its width on every read; prefer a gold table with the columns people group and filter by.
+- **Relationships only for the paths the questions use.**
+- **One calculation per measure and filter that matters.** `revenue` grouped by `customer.region` answers what `revenue_eu` and `revenue_us` would, at a fraction of the listing, and `AGG(revenue) FILTER (WHERE ...)` narrows it in a query.
+- **Short labels, one-sentence descriptions.** A description that restates the name costs tokens and tells the agent nothing; one that says the unit, the filter, the grain a window needs and when to use the metric earns its place.
+- **Saved queries for the most-asked questions.** An agent runs one by name with `run_saved_query`, without discovering the fields first, and Superset gets a table of it.
+- **Pages for what fits no single object**, such as which metric answers which question: one short page, which search finds.
 
 ## Exports for agents
 
-A saved query with `exports:` is also a feature group that a job keeps fresh ([hops-semantic](../hops-semantic/SKILL.md), Exports).
-`list_exports` tells an agent which saved queries are already materialized, under which feature group, and how fresh (`last_run`, `last_status`).
-Point feature views, models and pipelines at the export's feature group rather than re-running the saved query; answer a question with `query_saved_query`, which runs the saved query now.
+A saved query with `meta.hopsworks.export` is also a feature group that a job keeps fresh ([hops-semantic](../hops-semantic/SKILL.md), Exports).
+`list_exports` tells an agent which saved queries are materialized, under which feature group, and how fresh (`last_run`, `last_status`).
+Point feature views, models and pipelines at the export's feature group rather than re-running the saved query; answer a question with `run_saved_query`, which runs the saved query now.
 
 ## Split a view that grew too large
 
 - Split by domain into semantic projects with their own root paths.
-  Two semantic projects can model the same feature group, so a shared table such as customers goes into each view that joins it.
+  Two semantic projects can declare datasets over the same feature group, so a shared table such as customers goes into each view that reads it.
 - Move rarely asked metrics into a view of their own rather than deleting them; `hops search <word> --type metric` still finds them across views.
 - Compile and measure each view after the split.
 
 ## Steps (generic, non-binding)
 1. Write down the questions and pick the domain.
 2. `hops semantic init <domain> --from-fg <fg> ...` with only the feature groups the questions need.
-3. Prune the scaffold: dimensions, entities; uncomment only the metrics needed and give them labels and one-sentence descriptions.
-   Compose the rest from them: ratio and derived metrics across models rather than new measures ([references/composition.md](references/composition.md)).
+3. Uncomment only the calculations needed, give them labels and one-sentence descriptions, and add the relationships the questions follow.
+   Compose the rest from them: ratios, windows and constellation metrics rather than new copies of the data ([references/composition.md](references/composition.md)).
 4. Add saved queries for the top questions ([hops-semantic](../hops-semantic/SKILL.md) has the format).
 5. `hops semantic compile <name> --wait`, then `hops semantic test <name>`.
 6. Measure; prune or split until the view is under 100k tokens and each list under 50,000 characters.
 
 ## Toolset
-- **CLI:** `hops semantic init|compile|test|show|metrics|dimensions|entities|saved-queries`, `hops search --type metric|saved_query`
-- **MCP:** `list_semantic_projects`, `list_metrics`, `get_dimensions`, `get_entities`, `list_saved_queries`, `query_saved_query`, `list_exports`
+- **CLI:** `hops semantic init|compile|test|show|metrics|catalog|search|saved-queries`, `hops search --type metric|saved_query`
+- **MCP:** `list_semantic_projects`, `list_metrics`, `get_semantic_catalog`, `search_semantic_layer`, `list_saved_queries`, `run_saved_query`, `list_exports`
 - **SDK:** `project.get_semantic_layer_api().get_project(<name>)`
 
 ## Related skills
-- [hops-semantic](../hops-semantic/SKILL.md): the YAML, metric types, compiling, querying and tags.
+- [hops-semantic](../hops-semantic/SKILL.md): the definitions, compiling, querying and tags.
 - [hops-superset](../../dashboards/hops-superset/SKILL.md): dashboards on the semantic project's tables in Superset.
 - [hops-analytics](../hops-analytics/SKILL.md): gold data marts, one semantic project each.

@@ -367,7 +367,7 @@ class TestSearchResults:
         assert isinstance(sp, search_results.SemanticProjectSearchResult)
         assert sp.name == "sales"
         assert sp.root_path == "/Projects/test_project/Resources/semantic/sales"
-        assert sp.format == "DBT"
+        assert not hasattr(sp, "format")
         assert sp.deployment_mode == "FOLLOW"
         assert sp.semantic_project_id == 7
         assert sp.href == "project/1/semantic/projects/7"

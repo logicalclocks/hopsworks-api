@@ -260,21 +260,26 @@ hops superset dashboard create "My Dashboard" [--published]
 
 ## Semantic Layer
 
-Wraps `project.get_semantic_layer_api()`: metrics defined in YAML next to a dbt project, over feature groups.
-The `hops-semantic` skill covers the YAML and every command; `hops semantic --help` lists them.
+Wraps `project.get_semantic_layer_api()`: metrics defined in `knowledge:` YAML over feature groups, queried with MetricFlow SQL (`AGG(<metric>)`, `<relationship>.<field>`).
+The `hops-semantic` skill covers the definitions and every command; `hops semantic --help` lists them.
 
 ```bash
 hops semantic list
-hops semantic init <name> [--from-fg <fg>[:<version>] ...] [--path <dir>] [--repo new|<url>]   # scaffold, register, compile
-hops semantic create <name> --path <dbt project dir> [--mode FOLLOW|PINNED] [--tag NAME=VALUE]
+hops semantic init <name> --from-fg <fg>[:<version>] ... [--path <dir>] [--repo new|<url>]   # scaffold datasets, register, compile
+hops semantic create <name> --path <dir> [--mode FOLLOW|PINNED] [--tag NAME=VALUE]
 hops semantic show <name>                                   # settings, the build queries use, and whether it is stale
 hops semantic compile <name> [--wait]                       # --wait shows the issues and exits 1 on an INVALID or FAILED build
-hops semantic test <name> [--metrics a,b] [--no-compile]    # compile, then run each metric once on Trino; exit 1 on any failure
-hops semantic metrics <name> [--group-by a,b]
-hops semantic dimensions <name> [--metrics a,b]
-hops semantic query <name> --metrics a,b [--group-by metric_time__month,customer__country] [--where "..."] [--order-by -a] [--limit N] [--explain]
-hops semantic dashboard <name> --metrics a,b [--group-by customer__country] [--title T]   # Superset dashboard on your own semantic connection
-hops semantic export run <name> <export> [--wait]           # run an export's job now (Data Owner)
+hops semantic test <name> [--metric <table>.<field>] [--no-compile]   # compile, run each metric once on Trino, compile each saved query; exit 1 on any failure
+hops semantic metrics <name> [--tag T]                      # TABLE, METRIC (<table>.<field>), LABEL, DATATYPE, TAGS
+hops semantic catalog <name> [--table T]                    # every field a query can name: kind, datatype, target
+hops semantic search <name> <text> [--type Metric]          # the definitions that match
+hops semantic saved-queries <name>
+hops semantic sql <name> "SELECT AGG(revenue) FROM orders"  # the compiled Trino SQL; nothing runs
+hops semantic query <name> "SELECT customer.country, AGG(revenue) FROM orders GROUP BY 1" [--no-cache]
+hops semantic query <name> --saved-query <saved query>
+hops semantic dashboard <name> --table <t> --metric <m> [--metric <m2>] [--group-by <f>] [--time-column <c>] [--title T]   # Superset dashboard on your own semantic connection
+hops semantic connect <name>                                # catalog, schema, Flight host and port, JDBC URL, ADBC URI
+hops semantic export run <name> <saved query> [--wait]      # run an export's job now (Data Owner)
 ```
 
 ## File system (HopsFS)

@@ -20,10 +20,31 @@ from graphlib import CycleError, TopologicalSorter
 from typing import TYPE_CHECKING
 
 from hopsworks_common.client import exceptions
+from hsfs.core import arrow_udf
+from hsfs.hopsworks_udf import UDFExecutionMode
 
 
 if TYPE_CHECKING:
+    import pyarrow as pa
     from hsfs import transformation_function
+
+
+def _dropped_feature_names(
+    transformation_functions: list[transformation_function.TransformationFunction],
+) -> set[str]:
+    """Names of the features and outputs that the transformation functions drop from their result.
+
+    A model-dependent function whose output has the name of the input it drops has already replaced that input, so the name stays.
+    It still goes when another function drops it.
+    The output of such an on-demand function goes too, since the feature group was created without it.
+    """
+    return {
+        feature
+        for tf in transformation_functions
+        for feature in tf.hopsworks_udf.dropped_features or ()
+        if feature not in tf.hopsworks_udf.output_column_names
+        or tf.transformation_type.value == "on_demand"
+    }
 
 
 class TransformationExecutionDAG:
@@ -41,6 +62,7 @@ class TransformationExecutionDAG:
             When ``None`` or empty, the DAG is empty (no nodes, no dependencies).
         schema_feature_names: Raw feature names of the owning entity, when known.
             Used to warn when a consumed feature name exists both as a raw feature and as another transformation function's output, since the name then resolves to the transformation output (chained execution) rather than the raw feature.
+        feature_types: Offline types of the raw features by name, for the inputs of Arrow UDFs in online inference.
             Pass ``None`` to skip the ambiguity check.
 
     Raises:
@@ -53,7 +75,11 @@ class TransformationExecutionDAG:
         transformation_functions: list[transformation_function.TransformationFunction]
         | None = None,
         schema_feature_names: set[str] | None = None,
+        feature_types: dict[str, str] | None = None,
     ):
+        # Kept to build a copy anew, since the maps below are keyed by id(tf) and a copy has other objects.
+        self._transformation_functions = list(transformation_functions or [])
+        self._feature_types = dict(feature_types) if feature_types is not None else None
         self._nodes: list[transformation_function.TransformationFunction] = []
         self._dependencies: dict[
             int, list[transformation_function.TransformationFunction]
@@ -62,6 +88,12 @@ class TransformationExecutionDAG:
         # TopologicalSorter consumes. Built once here and reused for the static
         # order below and for every streaming sorter handed out at execution.
         self._id_dependencies: dict[int, list[int]] = {}
+        self._map_output_to_tfs: dict[
+            str, transformation_function.TransformationFunction
+        ] = {}
+        # Filled on first use: loading the metadata of a feature view does not need pyarrow.
+        self._arrow_input_types: dict[int, dict[str, pa.DataType | None]] = {}
+        self._has_pandas_udf = False
 
         if not transformation_functions:
             return
@@ -122,10 +154,7 @@ class TransformationExecutionDAG:
         # order, so it is rejected here rather than producing an unusable DAG.
         id_to_tf = {id(tf): tf for tf in transformation_functions}
         try:
-            self._nodes = [
-                id_to_tf[tid]
-                for tid in TopologicalSorter(self._id_dependencies).static_order()
-            ]
+            order = list(TopologicalSorter(self._id_dependencies).static_order())
         except CycleError as e:
             cycle_ids = e.args[1] if len(e.args) > 1 else []
             cycle_path = " -> ".join(
@@ -140,7 +169,103 @@ class TransformationExecutionDAG:
                 " with `.alias()` to break unintended cycles."
             ) from e
 
+        # A one-hot encoder names its outputs from its statistics, so a graph built before they are known lacks the dependencies on them.
+        # The order without those is kept while it is valid: it is the order of the columns, which must not change once the names are known.
+        order_without_one_hot = list(
+            TopologicalSorter(
+                {
+                    tf_id: [
+                        dep
+                        for dep in dependencies
+                        if id_to_tf[dep].hopsworks_udf.function_name
+                        != "one_hot_encoder"
+                    ]
+                    for tf_id, dependencies in self._id_dependencies.items()
+                }
+            ).static_order()
+        )
+        position = {tf_id: i for i, tf_id in enumerate(order_without_one_hot)}
+        if all(
+            position[dep] < position[tf_id]
+            for tf_id, dependencies in self._id_dependencies.items()
+            for dep in dependencies
+        ):
+            order = order_without_one_hot
+        self._nodes = [id_to_tf[tf_id] for tf_id in order]
+
         self._dependencies = deps
+        self._has_pandas_udf = any(
+            tf.hopsworks_udf.execution_mode == UDFExecutionMode.PANDAS
+            for tf in transformation_functions
+        )
+        self._map_output_to_tfs = map_output_to_tfs
+
+    def __reduce__(self):
+        # Without the schema: the ambiguity warnings were given when the graph was first built.
+        return (
+            type(self),
+            (self._transformation_functions, None, self._feature_types),
+        )
+
+    def __setstate__(self, state):
+        # Only a graph pickled by an older library, which kept its state rather than the functions to build it from, is restored with a state.
+        self.__init__(state["_nodes"])
+
+    def _rebuilt(self) -> TransformationExecutionDAG:
+        """This graph over the output names the functions have now.
+
+        The statistics of a `one_hot_encoder` determine how many outputs it has, so a graph built before they are known lacks the dependencies on them.
+        """
+        return type(self)(
+            self._transformation_functions, feature_types=self._feature_types
+        )
+
+    def _names_derived_from(self, features: list[str]) -> set[str]:
+        """The given features and every output computed from one of them, also through other functions."""
+        names = set(features)
+        for tf in self._nodes:
+            if not names.isdisjoint(tf.hopsworks_udf.transformation_features):
+                names.update(tf.hopsworks_udf.output_column_names)
+        return names
+
+    @staticmethod
+    def _resolve_input_types(
+        tf: transformation_function.TransformationFunction,
+        map_output_to_tfs: dict[str, transformation_function.TransformationFunction],
+        feature_types: dict[str, str] | None,
+    ) -> dict[str, pa.DataType | None]:
+        """The Arrow type of each input of `tf`, or `None` for one that is not known, such as a request parameter."""
+        types = {}
+        for feature in tf.hopsworks_udf.transformation_features:
+            producer = map_output_to_tfs.get(feature)
+            # A function that overwrites its own input reads the raw feature, as in the dependencies above.
+            if producer is not None and producer is not tf:
+                udf = producer.hopsworks_udf
+                # Not strict: a one-hot encoder knows its number of outputs only with its statistics.
+                offline_type = dict(
+                    zip(udf.output_column_names, udf.return_types, strict=False)
+                ).get(feature)
+            else:
+                offline_type = (feature_types or {}).get(feature)
+            types[feature] = arrow_udf._arrow_type(offline_type)
+        return types
+
+    def _input_types(
+        self, tf: transformation_function.TransformationFunction
+    ) -> dict[str, pa.DataType | None] | None:
+        """Arrow types of the inputs of `tf` by feature name, or `None` when it is not an Arrow UDF.
+
+        Raises:
+            ModuleNotFoundError: If pyarrow is not installed.
+        """
+        if tf.hopsworks_udf.execution_mode != UDFExecutionMode.ARROW:
+            return None
+        types = self._arrow_input_types.get(id(tf))
+        if types is None:
+            types = self._arrow_input_types[id(tf)] = self._resolve_input_types(
+                tf, self._map_output_to_tfs, self._feature_types
+            )
+        return types
 
     @property
     def nodes(self) -> list[transformation_function.TransformationFunction]:
@@ -232,15 +357,12 @@ class TransformationExecutionDAG:
         Returns:
             A tuple of (output_to_tf, raw_inputs, tf_outputs, pass_through_features).
         """
-        # Pass 1: map output columns to producing TFs and collect dropped features.
+        # Pass 1: map output columns to producing TFs.
         output_to_tf: dict[str, transformation_function.TransformationFunction] = {}
-        all_dropped: set[str] = set()
+        all_dropped = _dropped_feature_names(self.nodes)
         for tf in self.nodes:
-            udf = tf.hopsworks_udf
-            for col in udf.output_column_names:
+            for col in tf.hopsworks_udf.output_column_names:
                 output_to_tf[col] = tf
-            if udf.dropped_features:
-                all_dropped.update(udf.dropped_features)
 
         # Pass 2: identify raw inputs and non-dropped TF outputs.
         raw_inputs: set[str] = set()
