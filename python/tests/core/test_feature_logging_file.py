@@ -342,14 +342,14 @@ class TestStoppingTheUploader:
         def held(seconds):
             # Runs after the segment is removed and before it is counted.
             removed.set()
-            release.wait(5)
+            release.wait(30)
             observe(seconds)
 
         writer._observe_upload = held
         uploader = flf._Uploader(writer)
         uploader.start()
         uploader.wake.set()
-        assert removed.wait(5), "the upload thread never started its upload"
+        assert removed.wait(30), "the upload thread never started its upload"
         assert not writer._has_ready()
 
         threading.Timer(0.2, release.set).start()

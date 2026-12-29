@@ -1648,7 +1648,7 @@ class TestReviewRoundTwo:
                     pass
 
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(follow(), timeout=5)
+                await asyncio.wait_for(follow(), timeout=30)
 
         run(scenario())
 

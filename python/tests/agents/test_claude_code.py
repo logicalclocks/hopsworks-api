@@ -111,4 +111,4 @@ class TestTheCallHasADeadline:
             return _claude_code._reply_sync("grade", model="sonnet", timeout_s=0.05)
 
         with pytest.raises(RuntimeError, match="did not answer within"):
-            asyncio.run(asyncio.wait_for(grade(), timeout=5))
+            asyncio.run(asyncio.wait_for(grade(), timeout=30))

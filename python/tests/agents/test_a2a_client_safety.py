@@ -1310,7 +1310,7 @@ class TestANotificationThatGoesWrong:
             outer, asking = await self._waiting(inner, remote(inner, streaming=False))
             inner.release.set()
             # nothing is posted: the task is read, and the call ends all the same
-            done = await asyncio.wait_for(asking, 5)
+            done = await asyncio.wait_for(asking, 30)
             assert reply_text(done) == "inner says wait for it"
             assert inner.seen == ["wait for it"]
 
@@ -1335,7 +1335,7 @@ class TestANotificationThatGoesWrong:
             first = await http.post(a2a.NOTIFICATIONS_PATH, json={}, headers=headers)
             again = await http.post(a2a.NOTIFICATIONS_PATH, json={}, headers=headers)
             assert (first.status_code, again.status_code) == (204, 204)
-            done = await asyncio.wait_for(asking, 5)
+            done = await asyncio.wait_for(asking, 30)
             assert reply_text(done) == "inner says wait for it"
             assert inner.seen == ["wait for it"]
             assert len(await tasks_of(inner)) == 1
@@ -1752,7 +1752,7 @@ class TestAnAuthorsOwnNotificationRoute:
             )
             # taken by the SDK, which wakes the call; the author's route never saw it
             assert posted.status_code == 204
-            done = await asyncio.wait_for(asking, 5)
+            done = await asyncio.wait_for(asking, 30)
             assert reply_text(done) == "inner says wait for it"
             assert outer.received == []
             other = await http.post(

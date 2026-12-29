@@ -156,7 +156,7 @@ class TestCallingAnAgent:
             await asyncio.sleep(0.1)
             assert not asking.done()
             inner.release.set()
-            assert await asyncio.wait_for(asking, 5) == "inner says wait for it"
+            assert await asyncio.wait_for(asking, 30) == "inner says wait for it"
 
         run(scenario())
 

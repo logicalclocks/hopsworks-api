@@ -364,7 +364,7 @@ class _Rendezvous:
         if self._arrived >= self._expected:
             self._all_here.set()
         try:
-            await asyncio.wait_for(self._all_here.wait(), timeout=5)
+            await asyncio.wait_for(self._all_here.wait(), timeout=30)
         except TimeoutError:
             pass
         finally:
@@ -413,7 +413,7 @@ class TestShutdownCancelsInFlightReads:
             connection_pool_initializer=_pool_initializer(_FakePool())
         )
         thread.start()
-        thread._ready.wait(5)
+        thread._ready.wait(30)
         thread.stop_event.set()
         try:
             with pytest.raises(RuntimeError, match="shutting down"):

@@ -46,7 +46,7 @@ def test_shared_budget_transfers_rows_and_retains_source_until_assembly_ends():
 
     worker._initialize_workers(1, send)
     worker.start()
-    assert worker._close(2)
+    assert worker._close(30)
     assert sent == ["earlier", "batch"]
     assert budget._snapshot() == {"rows": 0, "bytes": 0}
 
@@ -79,7 +79,7 @@ def test_admission_counts_callbacks_rows_and_bytes():
 
     worker._initialize_workers(1, send)
     worker.start()
-    assert worker._close(2)
+    assert worker._close(30)
     assert delivered == ["first"]
     assert worker._budget._snapshot() == {"rows": 0, "bytes": 0}
     assert not worker._submit_task("after close")

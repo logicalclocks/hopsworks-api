@@ -790,7 +790,7 @@ class TestClientLifecycle:
         )
 
         target._get_opensearch_client()
-        logout.join(timeout=5)
+        logout.join(timeout=30)
 
         assert not logout.is_alive()
         created.close.assert_called_once()

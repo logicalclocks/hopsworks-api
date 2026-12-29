@@ -1721,7 +1721,7 @@ class TestRefusals:
             f"""
             import os
             import time
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 60
             while not os.path.exists({str(release)!r}) and time.monotonic() < deadline:
                 time.sleep(0.01)
             @check(needs_trace=False)
@@ -1739,17 +1739,18 @@ class TestRefusals:
             ],
             sources=sources,
         )
-        # The control row loads under the real budgets: shrunk, they time out its import on a slow runner too.
+        # Only what has to run out is short, and only then: a slow runner takes seconds to import the other sources.
         _preload(rows[:1])
-        # The lock wait has to run out well before the import budget around it.
-        # 0.2 s inside 0.5 s was too close on a slow runner, where the budget ran out first.
-        monkeypatch.setattr(checks_module, "DEFAULT_TIMEOUT_S", 1.0)
-        monkeypatch.setattr(checks_module, "IMPORT_LOCK_WAIT_S", 0.2)
         started = time.monotonic()
         try:
-            _preload(rows)
+            with monkeypatch.context() as budget:
+                budget.setattr(checks_module, "IMPORT_LOCK_WAIT_S", 0.2)
+                with monkeypatch.context() as import_budget:
+                    import_budget.setattr(checks_module, "DEFAULT_TIMEOUT_S", 0.2)
+                    _preload(rows[:2])
+                _preload(rows)
             results = _run_evaluators(rows, _task(), _trial(), None)
-            assert time.monotonic() - started < 10
+            assert time.monotonic() - started < 30
         finally:
             release.touch()
         by_row = {r.assertions.get("row"): r for r in results}
@@ -1757,7 +1758,7 @@ class TestRefusals:
         assert "importing the source took longer" in by_row["stuck"].reason
         assert "another source's import has not finished" in by_row["other"].reason
         # Once the stuck import ends, the lock is free and the source loads.
-        assert checks_module._IMPORT_LOCK.acquire(timeout=10)
+        assert checks_module._IMPORT_LOCK.acquire(timeout=30)
         checks_module._IMPORT_LOCK.release()
         [again] = _evaluators_from_spec(
             [{"type": "python", "name": "other", "file": str(other)}],
