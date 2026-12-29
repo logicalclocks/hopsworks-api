@@ -165,6 +165,10 @@ def test_sync_writes_nothing_when_in_step_and_keeps_a_chosen_helper(
     assert _helper(tmp_path) == "cache"
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="git for Windows can empty the credential store when several processes write it",
+)
 def test_sync_keeps_every_entry_when_hosts_are_saved_at_once(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 

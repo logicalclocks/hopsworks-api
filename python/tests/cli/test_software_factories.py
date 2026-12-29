@@ -1185,15 +1185,17 @@ def test_the_ranker_learns_from_earlier_purchases_and_labels_the_latest():
 def test_the_deployment_serves_requests_at_once():
     import asyncio
     import threading
-    import time
 
     predictor = _load(RECS / "predictor.py", "recs_predictor_under_test")
     serving = predictor.Predict.__new__(predictor.Predict)
     serving._local = threading.local()
     serving.pool = predictor.ThreadPoolExecutor(4)
 
+    all_waiting = threading.Barrier(4)
+
     def recommend(customer_id, k, recent):
-        time.sleep(0.2)  # waiting on the online store
+        # Waiting on the online store: no request gets past it before all four are here.
+        all_waiting.wait(timeout=30)
         return {"customer_id": customer_id, "generator": id(serving.rng)}
 
     serving.recommend = recommend
@@ -1202,9 +1204,7 @@ def test_the_deployment_serves_requests_at_once():
         requests = [{"instances": [{"customer_id": str(i)}]} for i in range(4)]
         return await asyncio.gather(*(serving.predict(r) for r in requests))
 
-    started = time.monotonic()
     replies = asyncio.run(four())
-    assert time.monotonic() - started < 0.6
     assert [r["predictions"][0]["customer_id"] for r in replies] == ["0", "1", "2", "3"]
     assert len({r["predictions"][0]["generator"] for r in replies}) == 4
 
