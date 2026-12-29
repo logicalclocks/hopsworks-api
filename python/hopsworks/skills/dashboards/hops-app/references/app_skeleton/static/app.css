@@ -10,6 +10,8 @@
   --danger: #d6455d;
   --warn: #e0a100;
   --radius: 12px;
+  /* Mono: code, ids, paths, SQL. */
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 4px 12px rgba(16, 24, 40, 0.06);
   color-scheme: light;
 }
@@ -75,16 +77,64 @@ main {
 
 form { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
 label { color: var(--muted); font-size: 0.9rem; }
-input, select, button { font: inherit; border-radius: 8px; padding: 0.5rem 0.75rem; }
-input, select {
+input, select, textarea, button { font: inherit; border-radius: 8px; padding: 0.5rem 0.75rem; }
+input, select, textarea {
   border: 1px solid var(--line); background: var(--bg); color: var(--text); min-width: 10rem;
 }
-input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+textarea { display: block; width: 100%; resize: vertical; }
 button {
   border: none; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer;
 }
 button:hover { filter: brightness(1.05); }
 button:disabled { opacity: 0.6; cursor: progress; }
+
+/* Tabs are text on one hairline, and the selected tab is underlined in the accent: a filled
+   button is the view's one primary action, never a tab. A long list scrolls sideways. */
+.tabs {
+  display: flex; gap: 0.5rem; overflow-x: auto; scrollbar-width: none;
+  border-bottom: 1px solid var(--line);
+}
+.tab {
+  flex: none; background: none; color: var(--muted); font-weight: 500; white-space: nowrap;
+  border-bottom: 2px solid transparent; border-radius: 0;
+}
+.tab:hover { color: var(--text); filter: none; }
+.tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+[role="tabpanel"] { padding-top: 1rem; }
+
+/* A question box: the textarea and its button share one border, the width of the container.
+   field-sizing grows the textarea with its text from two lines up to the cap, then it scrolls. */
+.ask {
+  display: flex; gap: 0.5rem; width: 100%; flex-wrap: nowrap; align-items: flex-end; padding: 0.5rem;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg);
+}
+.ask:focus-within { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+.ask textarea {
+  flex: 1; width: 100%; min-width: 0; min-height: 3.5rem; max-height: 12rem;
+  field-sizing: content; resize: none; overflow-y: auto;
+  border: none; outline: none; background: none; padding: 0.25rem 0.5rem;
+}
+.ask button { flex: none; }
+
+/* An agent's reply, rendered by renderMarkdown (app.js): blocks spaced evenly, tables with the
+   table look below, code in the mono stack on the page background. */
+.markdown > * { margin: 0; }
+.markdown > * + * { margin-top: 0.75rem; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4 { font-size: 1rem; font-weight: 600; }
+.markdown ul, .markdown ol { padding-left: 1.5rem; }
+.markdown a { color: var(--accent); }
+/* A column the Markdown aligns (`---:`) keeps that alignment over the table look's left headers. */
+.markdown [align="right"] { text-align: right; font-variant-numeric: tabular-nums; }
+.markdown [align="center"] { text-align: center; }
+.markdown blockquote { border-left: 2px solid var(--line); padding-left: 0.75rem; color: var(--muted); }
+.markdown code { font-family: var(--mono); font-size: 0.875em; background: var(--bg); border-radius: 4px; padding: 0 0.25rem; }
+.markdown pre {
+  font-family: var(--mono); font-size: 0.85rem; line-height: 1.45; overflow-x: auto;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem;
+}
+.markdown pre code { background: none; padding: 0; font-size: inherit; }
 
 table { width: 100%; border-collapse: collapse; }
 th {
