@@ -22,6 +22,8 @@ Already known, no need to look again:
 - Look things up with the `hops` CLI only when a question needs the answer, and in one Bash call
   when you need several listings.
 - No secrets in arguments or output. Never delete anything the user has not confirmed by name.
+  A secret, only when the user asks for it: `hops secrets delete <name>` prints what reads it and
+  stops; ask, then `--yes`.
 
 ## Dispatch on the first word
 
