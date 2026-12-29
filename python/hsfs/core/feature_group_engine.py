@@ -18,7 +18,7 @@ import warnings
 from typing import TYPE_CHECKING, Any
 
 from hopsworks_common.client import exceptions
-from hopsworks_common.core.constants import HAS_PYICEBERG
+from hopsworks_common.core.constants import HAS_PANDAS, HAS_PYICEBERG
 from hopsworks_common.core.sink_job_configuration import (
     FeatureColumnMapping,
     SinkJobConfiguration,
@@ -122,6 +122,41 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
             return dataframe
         return engine._get_instance()._widen_integer_arrays(dataframe, names)
 
+    @staticmethod
+    def _null_columns_without_values(feature_group, dataframe, dataframe_features):
+        """Give a pandas column with no value the type of its feature.
+
+        pandas types such a column by default, as double when it is read from a CSV file, which says nothing about its feature.
+        As a column of None it fits every type.
+        A column with a value keeps its type, and the schema check compares it.
+
+        Parameters:
+            feature_group: The feature group the DataFrame is written to.
+            dataframe: The DataFrame, of any kind.
+            dataframe_features: The features parsed from the DataFrame; the type of each such column is set in place.
+
+        Returns:
+            The DataFrame, with each such column as None when it is a pandas one.
+        """
+        if not HAS_PANDAS:
+            return dataframe
+        import pandas as pd
+
+        if not isinstance(dataframe, pd.DataFrame) or not dataframe.columns.is_unique:
+            return dataframe
+        types = {column.name: column.type for column in feature_group.columns or []}
+        empty = []
+        for parsed in dataframe_features:
+            feature_type = types.get(parsed.name)
+            if (
+                feature_type
+                and feature_type != parsed.type
+                and dataframe[parsed.name].isna().all()
+            ):
+                parsed.type = feature_type
+                empty.append(parsed.name)
+        return dataframe.assign(**dict.fromkeys(empty)) if empty else dataframe
+
     def _save(
         self,
         feature_group: fg.FeatureGroup | fg.ExternalFeatureGroup,
@@ -136,6 +171,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         )
         dataframe_features = engine._get_instance()._parse_schema_feature_group(
             feature_dataframe, feature_group.time_travel_format
+        )
+        feature_dataframe = self._null_columns_without_values(
+            feature_group, feature_dataframe, dataframe_features
         )
         dataframe_features = (
             self._update_feature_group_schema_on_demand_transformations(
@@ -274,6 +312,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
             feature_dataframe,
             feature_group.time_travel_format,
             features=feature_group.columns,
+        )
+        feature_dataframe = self._null_columns_without_values(
+            feature_group, feature_dataframe, dataframe_features
         )
 
         # Currently on-demand transformation functions not supported in external feature groups.
