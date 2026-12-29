@@ -111,6 +111,36 @@ def test_query_reads_sql_from_stdin(trino_api):
     assert cursor.executed == ["select 3"]
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "-- cities by size\nselect 1",
+        "--cities\nselect 1",
+        "--limit is not set\nselect 1",
+        "--a=b\nselect 1",
+    ],
+)
+@pytest.mark.parametrize("command", [["sql"], ["trino", "query"]])
+def test_query_takes_sql_that_begins_with_a_comment(trino_api, command, sql):
+    cursor = _serve(trino_api)
+    result = CliRunner().invoke(cli, [*command, "--limit", "5", sql, "--schema=a b"])
+    assert result.exit_code == 0, result.output
+    assert cursor.executed == [sql]
+    assert trino_api.connect.call_args.kwargs["schema"] == "a b"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["select 1", "--limt", "5"], ["--limit 5"], ["--project x"], ["--limt=5\n"]],
+    ids=["mistyped", "quoted-with-value", "of-another-command", "mistyped-newline"],
+)
+def test_query_still_refuses_what_is_no_comment(trino_api, args):
+    result = CliRunner().invoke(cli, ["trino", "query", *args])
+    assert result.exit_code == 2
+    assert "No such option" in result.output
+    trino_api.connect.assert_not_called()
+
+
 @pytest.mark.parametrize("args", [[], ["select 1", "-i"]])
 def test_query_needs_exactly_one_sql_source(trino_api, args):
     result = CliRunner().invoke(cli, ["trino", "query", *args])

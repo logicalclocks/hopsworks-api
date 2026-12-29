@@ -31,6 +31,7 @@ import click
 from hopsworks.cli import github_host, output, session
 from hopsworks.cli.commands import fg as fg_cmd
 from hopsworks.cli.commands import git as git_cmd
+from hopsworks.cli.sql_command import SqlCommand
 from hopsworks_common.client.exceptions import (
     GitException,
     JobExecutionException,
@@ -1111,7 +1112,9 @@ Examples:
 """
 
 
-@semantic_group.command("sql", epilog=_QUERY_EXAMPLES.format(command="sql"))
+@semantic_group.command(
+    "sql", cls=SqlCommand, epilog=_QUERY_EXAMPLES.format(command="sql")
+)
 @click.argument("name")
 @click.argument("statement", required=False)
 @_saved_query_option
@@ -1137,7 +1140,9 @@ def sql_cmd(
     click.echo(sql)
 
 
-@semantic_group.command("query", epilog=_QUERY_EXAMPLES.format(command="query"))
+@semantic_group.command(
+    "query", cls=SqlCommand, epilog=_QUERY_EXAMPLES.format(command="query")
+)
 @click.argument("name")
 @click.argument("statement", required=False)
 @_saved_query_option
