@@ -1255,7 +1255,7 @@ class DatasetApi:
             The tag values keyed by tag schema name, decoded from JSON.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the path does not exist, the user may not read it, or `name` is given for a dataset that has no such tag.
+            hopsworks.client.exceptions.RestAPIError: If the path does not exist, the user may not read it, or `name` is given for a path that has no such tag.
         """
         selector = ("all",) if name is None else ("schema", name)
         response = self._send_tag_request("GET", path, *selector)
