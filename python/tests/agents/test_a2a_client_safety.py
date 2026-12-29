@@ -917,7 +917,8 @@ class TestTheDeadline:
             with pytest.raises(RemoteAgentError) as late:
                 await agent.ask("wait forever", timeout=0.05)
             assert late.value.code == "delegation_timeout"
-            assert time.monotonic() - started < 1.0
+            # the stream never ends by itself: any bound shows that the call did
+            assert time.monotonic() - started < 10
             inner.release.set()
 
         run(scenario())

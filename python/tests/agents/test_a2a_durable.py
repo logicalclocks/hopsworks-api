@@ -1086,11 +1086,14 @@ class TestReviewOfTheLease:
             await stored_as_working(b, task.id)
             await change_leases(stale, fence=2, executor="other-pod")
             holder["go"].set()
-            await asyncio.sleep(0.3)
+
+            async def refused():
+                return task.id in stale._a2a.stores.fence.out
+
+            await wait_for(refused)
             # the answer was refused at the store: the task is as the taker left it
             current = await b.get_task(GetTaskRequest(id=task.id))
             assert state_name(current) == "TASK_STATE_WORKING"
-            assert task.id in stale._a2a.stores.fence.out
 
         run(scenario())
 

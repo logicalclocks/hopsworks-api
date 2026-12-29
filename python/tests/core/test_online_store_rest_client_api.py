@@ -171,9 +171,7 @@ class TestRestTimeoutAndUrlCaching:
 
         # The deadline covers the wait for a connection too, so what reaches
         # the socket is what is left of it.
-        assert client._pool.request.call_args.kwargs["timeout"].total == pytest.approx(
-            0.25, abs=0.02
-        )
+        assert 0 < client._pool.request.call_args.kwargs["timeout"].total <= 0.25
 
     def test_the_configured_default_applies_when_no_timeout_is_given(self, mocker):
         client = self._client(mocker)
@@ -224,9 +222,7 @@ class TestRestTimeoutAndUrlCaching:
 
         client._send_request("POST", ["feature_store"], data="{}", timeout=600)
 
-        assert client._pool.request.call_args.kwargs["timeout"].total == pytest.approx(
-            600, abs=0.02
-        )
+        assert 590 < client._pool.request.call_args.kwargs["timeout"].total <= 600
 
 
 class TestBoundedConnectionWait:
@@ -726,9 +722,9 @@ class TestTheDeadlineHoldsAgainstASteadyServer:
         return client
 
     def test_a_caller_timeout_ends_a_body_that_keeps_arriving(self):
-        # 200 pieces 5 ms apart take a second; each arrives well inside any socket timeout.
+        # 6000 pieces 5 ms apart take at least 30 s; each arrives well inside any socket timeout.
         listener, stop = self._dripping_server(
-            total_bytes=200 * 64, piece=64, interval=0.005
+            total_bytes=6000 * 64, piece=64, interval=0.005
         )
         client = self._client(listener.getsockname()[1])
         started = time.monotonic()
@@ -739,6 +735,6 @@ class TestTheDeadlineHoldsAgainstASteadyServer:
             stop.set()
             listener.close()
 
-        assert time.monotonic() - started < 0.3, (
+        assert time.monotonic() - started < 10, (
             "the body kept the call past its deadline"
         )

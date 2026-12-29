@@ -5081,9 +5081,11 @@ class TestFeedback:
         assert response.status_code == 503
         assert response.json()["detail"]["code"] == "platform_unavailable"
 
-    def test_remembered_traces_are_bounded(self):
+    def test_remembered_traces_are_bounded(self, monkeypatch):
         from hopsworks_agents.protocol import app as app_module
 
+        # the default is 10,000: as many requests use up the sockets of a Windows runner
+        monkeypatch.setattr(app_module, "LAST_TRACE_LIMIT", 20)
         app = build_feedback_app(FakePlatform())
         client = TestClient(app)
         for i in range(app_module.LAST_TRACE_LIMIT + 5):

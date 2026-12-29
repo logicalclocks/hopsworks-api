@@ -30,6 +30,8 @@ from hsfs.engine import python as python_engine_mod
 from hsfs.hopsworks_udf import udf
 from hsfs.transformation_function import TransformationType
 
+from tests import util
+
 
 if HAS_POLARS:
     import polars as pl
@@ -46,6 +48,19 @@ def _add_one_sleep(col1):
 @udf(int)
 def _add_two_sleep(col1):
     time.sleep(0.5)
+    return col1 + 2
+
+
+# Each of these two returns only once the other has started, so they pass when they overlap and fail when they run one after the other.
+@udf(int)
+def _add_one_overlapping(col1):
+    util.meet("one", "two")
+    return col1 + 1
+
+
+@udf(int)
+def _add_two_overlapping(col1):
+    util.meet("two", "one")
     return col1 + 2
 
 
@@ -87,6 +102,12 @@ def _real_python_engine():
     transformation_function_engine.TransformationFunctionEngine._shutdown_process_pool()
 
 
+@pytest.fixture
+def meeting_point(monkeypatch, tmp_path):
+    # In the environment, which the workers of the pool take over when they start.
+    monkeypatch.setenv(util.MEETING_POINT, str(tmp_path))
+
+
 def _remaining_segments(names: list[str]) -> list[str]:
     if sys.platform.startswith("linux"):
         return [name for name in names if os.path.exists(f"/dev/shm/{name}")]
@@ -97,41 +118,24 @@ def _remaining_segments(names: list[str]) -> list[str]:
     not HAS_PYARROW, reason="pyarrow required for the shared-memory IPC path"
 )
 class TestRealPoolExecution:
-    def test_apply_real_pool_parallel(self):
-        """Two overlapping roots: the parallel run must beat a sequential baseline."""
-        tf1 = _make_tf(_add_one_sleep)
-        tf2 = _make_tf(_add_two_sleep)
+    def test_apply_real_pool_parallel(self, meeting_point):
+        """Two independent roots run at the same time."""
+        tf1 = _make_tf(_add_one_overlapping)
+        tf2 = _make_tf(_add_two_overlapping)
         dag = transformation_execution_dag.TransformationExecutionDAG([tf1, tf2])
 
         df = pd.DataFrame({"col1": list(range(10))})
         cls = transformation_function_engine.TransformationFunctionEngine
 
-        # Sequential baseline (single worker, no overlap).
-        t0 = time.perf_counter()
-        cls._apply_transformation_functions(execution_graph=dag, data=df, n_processes=1)
-        sequential = time.perf_counter() - t0
-
-        # Pre-spawn the pool so the parallel measurement captures scheduler
-        # overlap, not worker startup — spawn cost (Windows, or POSIX with
-        # HOPSWORKS_TF_POOL_START_METHOD=spawn) would otherwise mask the signal.
+        # Started first, so that neither root waits for the other's worker to start.
         cls._warmup_online_workers(n_processes=2)
-
-        t0 = time.perf_counter()
         result = cls._apply_transformation_functions(
             execution_graph=dag, data=df, n_processes=2
         )
-        parallel = time.perf_counter() - t0
 
-        # Compare against the measured baseline rather than a fixed threshold:
-        # overlapping two independent roots must be faster than running them
-        # back to back, on any runner.
-        assert parallel < sequential, (
-            f"Parallel execution ({parallel:.2f}s) was not faster than the "
-            f"sequential baseline ({sequential:.2f}s)."
-        )
         assert set(result.columns) >= {
-            "_add_one_sleep_col1_",
-            "_add_two_sleep_col1_",
+            "_add_one_overlapping_col1_",
+            "_add_two_overlapping_col1_",
         }
 
     @pytest.mark.skipif(not HAS_POLARS, reason="polars not installed")
@@ -315,87 +319,51 @@ class TestRealPoolExecution:
         finally:
             module._IS_TF_WORKER = False
 
-    def test_single_dict_dag_parallel_overlaps_independent_branches(self):
+    def test_single_dict_dag_parallel_overlaps_independent_branches(
+        self, meeting_point
+    ):
         """Single dict with n_processes=2 must overlap independent DAG branches.
 
-        The parallel run must beat a measured sequential baseline. This is the
-        case that motivated honoring `n_processes` on the dict path: a chained
-        TF DAG where the user pays per-row latency and parallelism meaningfully
-        reduces it.
+        This is the case that motivated honoring `n_processes` on the dict
+        path: a chained TF DAG where the user pays per-row latency and
+        parallelism meaningfully reduces it.
         """
-        tf1 = _make_tf(_add_one_sleep)
-        tf2 = _make_tf(_add_two_sleep)
+        tf1 = _make_tf(_add_one_overlapping)
+        tf2 = _make_tf(_add_two_overlapping)
         dag = transformation_execution_dag.TransformationExecutionDAG([tf1, tf2])
 
         entry = {"col1": 5}
         cls = transformation_function_engine.TransformationFunctionEngine
 
-        # Sequential baseline (single worker, branches run back to back).
-        t0 = time.perf_counter()
-        cls._apply_transformation_functions(
-            execution_graph=dag, data=entry, n_processes=1
-        )
-        sequential = time.perf_counter() - t0
-
-        # Pre-spawn the pool so we measure scheduler overlap rather than
-        # cold-fork worker startup. This is the warmup that init_serving /
-        # init_batch_scoring trigger when n_processes > 1.
+        # The warmup that init_serving / init_batch_scoring trigger when n_processes > 1.
         cls._warmup_online_workers(n_processes=2)
-
-        t0 = time.perf_counter()
         result = cls._apply_transformation_functions(
             execution_graph=dag, data=entry, n_processes=2
         )
-        parallel = time.perf_counter() - t0
 
-        # Overlapping the two independent branches of the single-row DAG must
-        # beat the sequential baseline; compare measured times, not a fixed
-        # threshold.
-        assert parallel < sequential, (
-            f"DAG-parallel dict path ({parallel:.2f}s) was not faster than the "
-            f"sequential baseline ({sequential:.2f}s)."
-        )
-        assert result["_add_one_sleep_col1_"] == 6
-        assert result["_add_two_sleep_col1_"] == 7
+        assert result["_add_one_overlapping_col1_"] == 6
+        assert result["_add_two_overlapping_col1_"] == 7
 
-    def test_list_of_dicts_node_parallel_independent_tfs(self):
+    def test_list_of_dicts_node_parallel_independent_tfs(self, meeting_point):
         """A batch with two independent heavy TFs runs them concurrently.
 
-        Each TF sleeps per row; node-parallelism applies each TF to the whole
-        batch in its own worker, so running the two independent TFs concurrently
-        must beat running them back to back.
+        Node-parallelism applies each TF to the whole batch in its own worker.
         """
-        tf1 = _make_tf(_add_one_sleep)  # col1 -> _add_one_sleep_col1_
-        tf2 = _make_tf(_add_two_sleep)  # col1 -> _add_two_sleep_col1_
+        tf1 = _make_tf(_add_one_overlapping)  # col1 -> _add_one_overlapping_col1_
+        tf2 = _make_tf(_add_two_overlapping)  # col1 -> _add_two_overlapping_col1_
         dag = transformation_execution_dag.TransformationExecutionDAG([tf1, tf2])
         assert dag.max_parallelism >= 2, "Test fixture requires independent TFs"
 
         entries = [{"col1": i} for i in range(2)]
         cls = transformation_function_engine.TransformationFunctionEngine
 
-        # Sequential baseline (single worker, TFs back to back over the batch).
-        t0 = time.perf_counter()
-        cls._apply_transformation_functions(
-            execution_graph=dag, data=entries, n_processes=1
-        )
-        sequential = time.perf_counter() - t0
-
         cls._warmup_online_workers(n_processes=2)
-
-        t0 = time.perf_counter()
         result = cls._apply_transformation_functions(
             execution_graph=dag, data=entries, n_processes=2
         )
-        parallel = time.perf_counter() - t0
 
-        # Running the two independent TFs concurrently must beat the measured
-        # sequential baseline; compare measured times, not a fixed threshold.
-        assert parallel < sequential, (
-            f"Node-parallel batch path ({parallel:.2f}s) was not faster than the "
-            f"sequential baseline ({sequential:.2f}s)."
-        )
-        assert [row["_add_one_sleep_col1_"] for row in result] == [1, 2]
-        assert [row["_add_two_sleep_col1_"] for row in result] == [2, 3]
+        assert [row["_add_one_overlapping_col1_"] for row in result] == [1, 2]
+        assert [row["_add_two_overlapping_col1_"] for row in result] == [2, 3]
 
     def test_single_dict_linear_dag_falls_through_to_sequential(self):
         """A single dict over a strictly linear DAG has nothing to parallelize.

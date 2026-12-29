@@ -20,8 +20,11 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import py4j.clientserver
 import pytest
 
 
@@ -34,6 +37,10 @@ pytest_plugins = [
 
 os.environ["PYSPARK_PYTHON"] = sys.executable
 os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
+
+# Once a test has started Spark, a py4j thread calls time.sleep(1) in a loop for the rest of the process.
+# With a sleep of its own it does not call the one a later test puts in its place, which would move that test's fake clock.
+py4j.clientserver.time = SimpleNamespace(sleep=time.sleep)
 
 # set hadoop home if on windows
 if os.name == "nt":

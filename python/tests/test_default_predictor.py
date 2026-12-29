@@ -1283,7 +1283,8 @@ def test_job_transport_hands_posts_to_the_file_writer(pod_env, monkeypatch):
     assert batch.column("td_version").to_pylist() == [3, 3]
     assert predictor.close(timeout=7.0)
     # The writer gets what is left of the one shutdown budget, never a second one.
-    assert len(closed) == 1 and 0.0 <= closed[0] <= 7.0
+    # On a clock that has not ticked yet, (now + 7.0) - now can round to just above 7.0.
+    assert len(closed) == 1 and 0.0 <= closed[0] <= 7.0 + 1e-6
     assert len(triggered) == 1 and 0.0 <= triggered[0] <= closed[0]
 
 
