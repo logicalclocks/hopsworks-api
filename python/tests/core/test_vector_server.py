@@ -77,7 +77,12 @@ class TestVectorServer:
                 **{"_get_batch_feature_vectors.return_value": [{"a": 1}, {"a": 2}]}
             ),
         )
-        mocker.patch.object(VectorServer, "_assemble_feature_vector", return_value=[1])
+        mocker.patch.object(
+            VectorServer,
+            "_prepare_row",
+            side_effect=lambda result_dict, **_: result_dict,
+        )
+        mocker.patch.object(VectorServer, "_assemble_rows", return_value=[[1], [2]])
         mocker.patch.object(
             VectorServer,
             "_handle_feature_vector_return_type",
@@ -331,6 +336,34 @@ class TestVectorServer:
         )
 
         assert vector is None
+
+
+class TestClientChoice:
+    def test_both_clients_without_a_default_say_how_to_choose_one(self):
+        server = VectorServer.__new__(VectorServer)
+
+        with pytest.raises(ValueError, match="default_client='sql'"):
+            server._set_default_client(init_rest_client=True, init_sql_client=True)
+
+    def test_both_clients_with_a_default_use_it(self):
+        server = VectorServer.__new__(VectorServer)
+
+        server._set_default_client(
+            init_rest_client=True, init_sql_client=True, default_client="rest"
+        )
+
+        assert server.default_client == "rest"
+
+    def test_forcing_the_sql_client_when_only_rest_was_set_up_says_so(self):
+        server = VectorServer.__new__(VectorServer)
+        # init_serving(init_rest_client=True) leaves the SQL flag at None, not False.
+        server._init_rest_client = True
+        server._init_sql_client = None
+
+        with pytest.raises(ValueError, match="SQL Client is not initialised"):
+            server._which_client_and_ensure_initialised(
+                force_rest_client=False, force_sql_client=True
+            )
 
 
 class TestRequestParametersAreRequestLocal:

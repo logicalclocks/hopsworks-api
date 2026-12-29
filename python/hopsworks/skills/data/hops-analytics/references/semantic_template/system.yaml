@@ -19,12 +19,11 @@ tables: []            # the feature groups the program writes: {name, version, p
 schedule:
   catchup: true       # replay the windows missed while the scheduler was down
   cadences: {}        # one job per cadence: {daily: {cron, max_catchup_runs, args, tables}}
-semantic_project:     # the dbt project in this directory, registered as a semantic project
+semantic_project:     # the metric definitions in this directory, registered as a semantic project
   name: ""            # the slug with underscores
-  path: ""            # the dbt project, relative to this directory
-  time_spine: {}      # {start, end}: the time_spine_day feature group its cumulative and offset metrics need
-reconcile: {}         # metric name to the SQL over the tables whose total it must equal
-app:                  # the chat app: questions to metric queries through an LLM
+  path: ""            # their directory, relative to this one
+reconcile: {}         # metric, as <table>.<field>, to the SQL over the tables whose total it must equal
+app:                  # the chat app: questions to MetricFlow SQL through an LLM, run as the member who asks
   name: ""            # the Hopsworks app
   path: ""            # its code, relative to this directory
   environment: ""     # the Python environment it runs in

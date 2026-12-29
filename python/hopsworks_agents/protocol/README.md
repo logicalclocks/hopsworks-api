@@ -428,7 +428,7 @@ the turn span and the traces pick it up from there.
 
 ## Semantic layer tools
 
-An agent answers questions about metrics from a semantic project: the definitions hold the joins, filters and aggregations the metric's owners agreed on, so the model picks metrics and group-bys and never writes SQL.
+An agent answers questions about metrics from a semantic project: the definitions hold the joins and aggregations the metric's owners agreed on, so the model writes MetricFlow SQL, `SELECT customer.country, AGG(revenue) FROM orders GROUP BY 1`, and never a join or an aggregate of its own.
 Register the tools in the agent's tool list, as with `memory_tools`:
 
 ```python
@@ -440,20 +440,21 @@ agent = create_react_agent(llm, [*my_tools, *semantic_tools("langgraph", "sales"
 
 | Tool | Does |
 |---|---|
-| `list_metrics` | the metrics the semantic project serves |
-| `get_dimensions`, `get_entities` | what the metrics can be grouped and filtered by |
-| `get_dimension_values` | the values of one dimension, to write a filter |
+| `list_metrics` | the metrics the semantic project serves, each with its table |
+| `get_semantic_catalog` | the fields of the tables: what a statement can select, group and filter by |
+| `search_semantic_layer` | the definitions that match some words |
+| `get_semantic_objects` | the definitions behind ids, as JSON |
 | `list_saved_queries` | the named queries the owners agreed on |
-| `query_metrics`, `query_saved_query` | the rows, as CSV |
-| `get_metrics_compiled_sql` | the SQL of a query, without running it |
+| `query_semantic_layer`, `run_saved_query` | the rows of a MetricFlow SQL query or of a saved query, as CSV |
+| `get_compiled_sql` | the Trino SQL a query compiles to, without running it |
 
-- The names, arguments and answers are those of the Hopsworks MCP server's semantic layer tools, which follow dbt-mcp's. The tools are read only: none compiles or edits the definitions.
+- The names, arguments and answers are those of the Hopsworks MCP server's semantic layer tools. The tools are read only: none compiles or edits the definitions.
 - **Bound to one semantic project**, `semantic_tools("langgraph", "sales")`, the model never names it. Without a name every tool takes `semantic_project` and `list_semantic_projects` is added.
-- `include=("list_saved_queries", "query_saved_query")` registers a subset, for an agent that may run only the saved queries.
-- An answer is CSV, 100 rows unless the model asks for another `limit`, and cut at 50,000 characters with a line saying so. Keep the semantic project small enough for a model to read: see the `hops-semantic-views` skill.
+- `include=("list_saved_queries", "run_saved_query")` registers a subset, for an agent that may run only the saved queries.
+- A query's answer is CSV, its first 100 rows unless the model asks for another `limit`, and cut at 50,000 characters with a line saying so. Keep the semantic project small enough for a model to read: see the `hops-semantic-views` skill.
 - A refused query, a semantic project with no valid build, or a semantic layer that is off comes back as a sentence the model can act on, never an exception.
-- With tracing on, each query a tool runs has a span of its own, `semantic_layer.query`, with `hopsworks.semantic.project`, `.sql`, `.build_id`, `.stale`, `.truncated`, `.cache` and `.served_from`: the SQL behind a number, and whether it was computed, cached or read from an export.
-- After the rows, a blank line and then lines that start with `Note: ` say what to know about them: that the result reached the semantic layer's row limit, so there may be more rows; that an older build answered; or that the answer was cut at 50,000 characters.
+- With tracing on, each query a tool runs has a span of its own, `semantic_layer.query`, with `hopsworks.semantic.project`, `.sql`, `.build_id`, `.stale`, `.truncated` and `.cache`: the SQL behind a number, and whether it was computed or read from the result cache.
+- After the rows, a blank line and then lines that start with `Note: ` say what to know about them: that the query returned more rows than the `limit` shows; that the result reached the semantic layer's row limit, so there may be more rows; that an older build answered; or that the answer was cut at 50,000 characters.
 - Code that parses an answer as CSV calls `split_notes(answer)` from `hopsworks_agents.protocol.semantic` first: it returns the CSV and the notes. A row is never a blank line, so a cell that itself starts with `Note: ` stays a row.
 - `list_metrics` takes `tag`, to list only the metrics whose definitions set those tags.
 

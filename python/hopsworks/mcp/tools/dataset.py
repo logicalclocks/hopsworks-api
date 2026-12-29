@@ -22,8 +22,8 @@ from fastmcp import (
     Context,  # noqa: TC002
 )
 from hopsworks.mcp.models.dataset import Dataset, Datasets, File, Files
+from hopsworks.mcp.utils.sdk import get_connection
 from hopsworks.mcp.utils.tags import TAGS
-from hopsworks_common import client
 from hopsworks_common.core import dataset, inode
 
 
@@ -127,7 +127,7 @@ class DatasetTools:
         if isinstance(limit, str):
             limit = int(limit)
 
-        conn = client._get_connection()
+        conn = get_connection()
         project = conn._get_project(project_name)
         count, datasets = project.get_dataset_api()._list_dataset_path(
             "", dataset.Dataset, offset=offset, limit=limit
@@ -229,7 +229,7 @@ class DatasetTools:
         if isinstance(limit, str):
             limit = int(limit)
 
-        conn = client._get_connection()
+        conn = get_connection()
         project = conn._get_project(project_name)
         count, files = project.get_dataset_api()._list_dataset_path(
             path, inode.Inode, offset=offset, limit=limit
@@ -290,7 +290,7 @@ class DatasetTools:
                 f"Creating directory at path {path} in project {project_name} ..."
             )
 
-        conn = client._get_connection()
+        conn = get_connection()
         project = conn._get_project(project_name)
         project.get_dataset_api().mkdir(path=path)
 

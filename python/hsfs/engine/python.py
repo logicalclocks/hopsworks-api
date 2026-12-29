@@ -74,6 +74,7 @@ from hsfs import storage_connector as sc
 from hsfs.constructor import query
 from hsfs.constructor.fs_query import FsQuery
 from hsfs.core import (
+    arrow_udf,
     dataset_api,
     delta_engine,
     feature_group_api,
@@ -333,7 +334,10 @@ class Engine:
             )
         else:
             raise ValueError(
-                "Reading data with Hive is not supported when using hopsworks client version >= 4.0"
+                "The Python engine reads offline data through the Hopsworks Query Service, which cannot run this query. "
+                "It reads DELTA, HUDI and ICEBERG feature groups at their latest data or at a training dataset's commits, "
+                "but not time-travel reads with as_of, nor feature groups without a time travel format. "
+                "Read this query with the Spark engine instead."
             )
         if schema:
             result_df = Engine._cast_columns(result_df, schema)
@@ -1476,7 +1480,14 @@ class Engine:
             return [True] * len(dataframe)
         df = dataframe.reset_index(drop=True)
         if event_time:
-            max_idx = df.groupby(pk_cols, sort=False)[event_time].idxmax()
+            # Of the rows without an event time, only the last one of a key can be kept.
+            is_last = ~df.duplicated(pk_cols, keep="last")
+            is_candidate = df[event_time].notna() | is_last
+            columns = list({*pk_cols, event_time})
+            newest_first = df.loc[is_candidate, columns].sort_values(
+                event_time, ascending=False, kind="stable", na_position="last"
+            )
+            max_idx = newest_first.groupby(pk_cols, sort=False).head(1).index
         else:
             max_idx = df.groupby(pk_cols, sort=False).tail(1).index
         flags = pd.Series(False, index=df.index)
@@ -2135,6 +2146,7 @@ class Engine:
         dataframe: pd.DataFrame | pl.DataFrame,
         online: bool = False,
         engine_type: str | None = None,
+        input_types: dict[str, Any] | None = None,
     ) -> pd.DataFrame | pl.DataFrame:
         """Apply a UDF to a dataframe.
 
@@ -2149,15 +2161,21 @@ class Engine:
             dataframe: The dataframe to apply the UDF to.
             online: Whether the UDF is being applied in online serving context.
             engine_type: Override the engine type instead of auto-detecting it.
+            input_types: The declared Arrow type of each input of an Arrow UDF by feature name.
 
         Returns:
             A new DataFrame containing only the transformed output columns,
             indexed by the input DataFrame's index.
         """
-        if (
-            udf.execution_mode._get_current_execution_mode(online=online)
-            == UDFExecutionMode.PANDAS
-        ):
+        execution_mode = udf.execution_mode._get_current_execution_mode(online=online)
+        if execution_mode == UDFExecutionMode.ARROW:
+            return self._apply_arrow_udf(
+                hopsworks_udf=udf,
+                dataframe=dataframe,
+                engine_type=engine_type,
+                input_types=input_types,
+            )
+        if execution_mode == UDFExecutionMode.PANDAS:
             return self._apply_pandas_udf(
                 hopsworks_udf=udf,
                 dataframe=dataframe,
@@ -2170,6 +2188,35 @@ class Engine:
             online=online,
             engine_type=engine_type,
         )
+
+    def _apply_arrow_udf(
+        self,
+        hopsworks_udf: HopsworksUdf,
+        dataframe: pd.DataFrame | pl.DataFrame,
+        engine_type: str | None = None,
+        input_types: dict[str, Any] | None = None,
+    ) -> pd.DataFrame | pl.DataFrame:
+        """Apply an Arrow UDF to a dataframe.
+
+        A polars dataframe is passed and returned without a conversion to pandas.
+        An input of a declared type is cast to it, as it is online.
+
+        Returns:
+            A dataframe of the same kind with the transformed columns only.
+
+        Raises:
+            hopsworks.client.exceptions.TransformationFunctionException: If a feature has no Arrow type, or the result is not what the UDF declares.
+        """
+        features = hopsworks_udf.transformation_features
+        result = arrow_udf._call_like_inputs(
+            # Never the online wrapper: it leaves NaN in place, and a dataframe column has to hold one kind of missing value.
+            hopsworks_udf._get_udf(online=False, engine_type=engine_type),
+            [dataframe[feature] for feature in features],
+            hopsworks_udf.output_column_names,
+            hopsworks_udf.function_name,
+            [(input_types or {}).get(feature) for feature in features],
+        )
+        return result.to_frame() if len(hopsworks_udf.return_types) == 1 else result
 
     def _apply_python_udf(
         self,

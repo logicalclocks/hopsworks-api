@@ -24,7 +24,7 @@ import sys
 import threading
 import warnings
 import weakref
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from hopsworks_apigen import also_available_as
 from hopsworks_common import client, constants, usage, util, version
@@ -38,7 +38,6 @@ from hopsworks_common.core import (
 )
 from hopsworks_common.decorators import _connected, _not_connected
 from requests.exceptions import ConnectionError
-from typing_extensions import Self
 
 
 if TYPE_CHECKING:
@@ -526,7 +525,10 @@ class Connection:
                     # istio client, default resources,...
                     self._model_serving_api._load_default_configuration()
                 except RestAPIError as e:
-                    if e.response.error_code == 403 and e.error_code == 320004:
+                    if (
+                        e.response.status_code == RestAPIError.STATUS_CODE_FORBIDDEN
+                        and e.error_code == 320004
+                    ):
                         print(
                             'The used API key does not include "SERVING" scope, the related functionality will be disabled.'
                         )

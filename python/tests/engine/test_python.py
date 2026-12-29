@@ -351,6 +351,18 @@ class TestPython:
         assert mock_python_engine_sql_offline.call_count == 0
         assert mock_python_engine_jdbc.call_count == 1
 
+    def test_sql_offline_plain_sql_says_to_use_spark(self):
+        # Act
+        with pytest.raises(ValueError) as e_info:
+            python.Engine()._sql_offline("SELECT * FROM fg_1", dataframe_type="default")
+
+        # Assert
+        assert "Hopsworks Query Service, which cannot run this query" in str(
+            e_info.value
+        )
+        assert "Spark engine" in str(e_info.value)
+        assert "Hive" not in str(e_info.value)
+
     def test_jdbc(self, mocker):
         # Arrange
         mock_util_create_mysql_engine = mocker.patch(
@@ -10548,6 +10560,151 @@ class TestPython:
             # Assert
             assert len(result) == 1
             assert (result["val"][0] if use_polars else result["val"].iloc[0]) == "new"
+
+        @pytest.mark.parametrize(
+            "use_polars",
+            [
+                False,
+                pytest.param(
+                    True,
+                    marks=pytest.mark.skipif(
+                        not HAS_POLARS, reason="polars not installed"
+                    ),
+                ),
+            ],
+        )
+        def test_missing_event_times_keep_the_last_row_only_if_no_row_has_one(
+            self, use_polars
+        ):
+            # Arrange: id=1 has no event times at all, id=2 has one missing next to a set one
+            fg = self._make_fg(primary_key=["id"], event_time="ts")
+            pdf, pld = self._make_df(
+                {
+                    "id": [1, 1, 2, 2],
+                    "val": ["first", "last", "set", "missing"],
+                    "ts": [None, None, datetime(2024, 1, 1), None],
+                }
+            )
+            df = pld if use_polars else pdf
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+            result = self._apply_flags(df, flags)
+
+            # Assert
+            assert list(result["val"]) == ["last", "set"]
+
+        @pytest.mark.parametrize(
+            "use_polars",
+            [
+                False,
+                pytest.param(
+                    True,
+                    marks=pytest.mark.skipif(
+                        not HAS_POLARS, reason="polars not installed"
+                    ),
+                ),
+            ],
+        )
+        def test_equal_event_times_keep_the_first_row_in_pandas_and_the_last_in_polars(
+            self, use_polars
+        ):
+            # Arrange
+            fg = self._make_fg(primary_key=["id"], event_time="ts")
+            pdf, pld = self._make_df(
+                {
+                    "id": [1, 1, 1],
+                    "val": ["old", "first", "last"],
+                    "ts": [
+                        datetime(2024, 1, 1),
+                        datetime(2024, 6, 1),
+                        datetime(2024, 6, 1),
+                    ],
+                }
+            )
+            df = pld if use_polars else pdf
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+            result = self._apply_flags(df, flags)
+
+            # Assert
+            assert list(result["val"]) == ["last" if use_polars else "first"]
+
+        @pytest.mark.parametrize(
+            "use_polars",
+            [
+                False,
+                pytest.param(
+                    True,
+                    marks=pytest.mark.skipif(
+                        not HAS_POLARS, reason="polars not installed"
+                    ),
+                ),
+            ],
+        )
+        def test_event_time_skips_rows_with_a_null_primary_key(self, use_polars):
+            # Arrange
+            fg = self._make_fg(primary_key=["id", "region"], event_time="ts")
+            pdf, pld = self._make_df(
+                {
+                    "id": ["a", "a", None, "a", None],
+                    "region": ["eu", "eu", "eu", None, None],
+                    "val": ["new", "old", "no id", "no region", "no key"],
+                    "ts": [
+                        datetime(2024, 6, 1),
+                        datetime(2024, 1, 1),
+                        datetime(2024, 1, 1),
+                        datetime(2024, 1, 1),
+                        None,
+                    ],
+                }
+            )
+            df = pld if use_polars else pdf
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+            result = self._apply_flags(df, flags)
+
+            # Assert
+            assert list(result["val"]) == ["new"]
+
+        @pytest.mark.parametrize("index", [[7, 7, 7, 7], [3, 2, 1, 0]])
+        def test_event_time_ignores_the_index_of_the_dataframe(self, index):
+            # Arrange
+            fg = self._make_fg(primary_key=["id"], event_time="ts")
+            df = pd.DataFrame(
+                {
+                    "id": [1, 1, 2, 2],
+                    "val": ["new", "old", "first", "last"],
+                    "ts": [datetime(2024, 6, 1), datetime(2024, 1, 1), None, None],
+                },
+                index=index,
+            )
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+            result = self._apply_flags(df, flags)
+
+            # Assert
+            assert list(result["val"]) == ["new", "last"]
+
+        def test_event_time_can_be_part_of_the_primary_key(self):
+            # Arrange
+            fg = self._make_fg(primary_key=["id", "ts"], event_time="ts")
+            df = pd.DataFrame(
+                {
+                    "id": [1, 1],
+                    "val": ["old", "new"],
+                    "ts": [datetime(2024, 1, 1), datetime(2024, 6, 1)],
+                }
+            )
+
+            # Act
+            flags = python.Engine()._mark_online_rows(fg, df)
+
+            # Assert
+            assert flags == [True, True]
 
         @pytest.mark.parametrize(
             "use_polars",

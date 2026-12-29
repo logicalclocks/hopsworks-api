@@ -8,15 +8,12 @@ from unittest import mock
 
 import pandas as pd
 import pytest
-from hopsworks.cli import output
 from hopsworks.cli.commands import semantic
 from hopsworks_common.client.exceptions import SemanticLayerException
 from hopsworks_common.core.semantic_layer_api import SemanticLayerApi
 from hopsworks_common.semantic_layer import (
     SemanticBuild,
     SemanticExport,
-    SemanticGroupBy,
-    SemanticMetric,
     SemanticProject,
     SemanticServing,
 )
@@ -29,11 +26,23 @@ def _project(**kwargs):
         "id": 5,
         "name": "sales",
         "root_path": "/Projects/demo/Resources/semantic/sales",
-        "format": "DBT",
         "deployment_mode": "FOLLOW",
         "current_build_id": 12,
     }
     return SemanticProject(**{**fields, **kwargs})
+
+
+def _metric(table, field):
+    return {
+        "name": f"{table}.{field}",
+        "table": table,
+        "field": field,
+        "label": None,
+        "description": None,
+        "datatype": None,
+        "expr": None,
+        "tags": {},
+    }
 
 
 @pytest.fixture
@@ -70,6 +79,23 @@ def test_list_json_prints_each_project(sl):
     assert [p["name"] for p in json.loads(result.stdout)] == ["sales", "ops"]
 
 
+def test_list_table_has_no_format_column(sl):
+    sl.get_projects.return_value = [_project()]
+    result = invoke("semantic", "list")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[0].split() == [
+        "NAME",
+        "ID",
+        "MODE",
+        "CURRENT",
+        "BUILD",
+        "LATEST",
+        "BUILD",
+        "ROOT",
+        "PATH",
+    ]
+
+
 @pytest.mark.parametrize(
     ("json_args", "expected"),
     [([], "Created semantic project sales (id=5)"), (["--json"], '"id": 5')],
@@ -78,6 +104,9 @@ def test_create_reports_the_project(sl, json_args, expected):
     sl.create_project.return_value = _project()
     result = invoke(*json_args, "semantic", "create", "sales", "--path", "x")
     assert result.exit_code == 0, result.output
+    sl.create_project.assert_called_once_with(
+        "sales", "x", git_repository_id=None, deployment_mode="FOLLOW"
+    )
     assert expected in result.output
 
 
@@ -104,7 +133,10 @@ def test_delete_declined_keeps_the_project(sl):
 @pytest.mark.parametrize(
     ("serving", "expected"),
     [
-        (SemanticServing(build_id=12), {"build_id": 12, "stale": False}),
+        (
+            SemanticServing(build_id=12, session_seconds=60),
+            {"build_id": 12, "stale": False, "session_seconds": 60},
+        ),
         (SemanticLayerException("no build"), None),
     ],
 )
@@ -133,7 +165,7 @@ def test_show_marks_a_stale_serving_build(sales, monkeypatch):
 
 @pytest.mark.parametrize(
     ("args", "recompiles"),
-    [(["--mode", "pinned"], False), (["--format", "native"], True)],
+    [(["--mode", "pinned"], False), (["--path", "Resources/semantic/v2"], True)],
 )
 def test_update_says_whether_it_compiles_again(sales, monkeypatch, args, recompiles):
     updated = _project(deployment_mode="PINNED")
@@ -142,7 +174,7 @@ def test_update_says_whether_it_compiles_again(sales, monkeypatch, args, recompi
     assert result.exit_code == 0, result.output
     assert "Updated semantic project sales" in result.output
     assert ("It compiles again" in result.output) is recompiles
-    assert mocks["update"].call_args.kwargs["root_path"] is None
+    assert set(mocks["update"].call_args.kwargs) == {"root_path", "deployment_mode"}
 
 
 def test_update_json_prints_the_project(sales, monkeypatch):
@@ -222,56 +254,45 @@ def test_builds_table_marks_the_current_build(sales, monkeypatch):
     assert rows[1][:4] == ["12", "VALID", "*", "abc123"]
 
 
-# region Discovery
-
-
-def test_dimensions_json(sales, monkeypatch):
-    country = SemanticGroupBy(name="customer__country", type="CATEGORICAL")
-    stub(monkeypatch, sales, dimensions=[country])
-    result = invoke("--json", "semantic", "dimensions", "sales")
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)[0]["name"] == "customer__country"
-
-
-CUSTOMER = SemanticGroupBy(
-    name="customer", type="ENTITY", description="The buyer\nmore"
-)
-
-
-def test_entities_lists_the_join_keys(sales, monkeypatch):
-    mocks = stub(monkeypatch, sales, entities=[CUSTOMER])
-    result = invoke("semantic", "entities", "sales", "--metrics", "a,b")
-    assert result.exit_code == 0, result.output
-    mocks["entities"].assert_called_once_with(metrics=["a", "b"])
-    assert "customer" in result.stdout
-    assert "The buyer" in result.stdout
-
-
-def test_entities_lists_the_join_keys_as_json(sales, monkeypatch):
-    stub(monkeypatch, sales, entities=[CUSTOMER])
-    result = invoke("--json", "semantic", "entities", "sales", "--metrics", "a,b")
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)[0]["type"] == "ENTITY"
+# region Discovery and queries
 
 
 @pytest.mark.parametrize(
-    ("json_args", "expected"),
-    [([], "SE\n\nNO\n"), (["--json"], '[\n  "SE",\n  null,\n  "NO"\n]\n')],
+    "command", ["dimensions", "entities", "dimension-values", "time-spine"]
 )
-def test_dimension_values_print_one_per_line_or_json(
-    sales, monkeypatch, json_args, expected
-):
-    stub(monkeypatch, sales, dimension_values=["SE", None, "NO"])
-    result = invoke(*json_args, "semantic", "dimension-values", "sales", "c__country")
-    assert result.exit_code == 0, result.output
-    assert result.stdout == expected
+def test_there_is_no_dimension_entity_or_time_spine_command(sl, command):
+    result = invoke("semantic", command, "sales")
+    assert result.exit_code == 2
+    assert "No such command" in result.output
 
 
 def test_sql_json_wraps_the_statement(sales, monkeypatch):
-    stub(monkeypatch, sales, sql="SELECT 1")
-    result = invoke("--json", "semantic", "sql", "sales", "--metrics", "revenue")
+    mocks = stub(monkeypatch, sales, sql="SELECT 1")
+    result = invoke(
+        "--json", "semantic", "sql", "sales", "SELECT AGG(revenue) FROM orders"
+    )
     assert result.exit_code == 0, result.output
+    mocks["sql"].assert_called_once_with(sql="SELECT AGG(revenue) FROM orders")
     assert json.loads(result.stdout) == {"sql": "SELECT 1"}
+
+
+def test_search_without_a_next_page_says_nothing_more(sales, monkeypatch):
+    stub(
+        monkeypatch,
+        sales,
+        search={"results": [], "total": 0, "next_offset": None},
+    )
+    result = invoke("semantic", "search", "sales", "nothing")
+    assert result.exit_code == 0, result.output
+    assert "--offset" not in result.stderr
+
+
+def test_objects_in_json_mode_print_the_same_definitions(sales, monkeypatch):
+    objects = {"dataset:orders": {"name": "orders", "primary_key": ["order_id"]}}
+    stub(monkeypatch, sales, get_objects=objects)
+    result = invoke("--json", "semantic", "objects", "sales", "dataset:orders")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == objects
 
 
 # region History
@@ -280,21 +301,15 @@ def test_sql_json_wraps_the_statement(sales, monkeypatch):
 @pytest.mark.parametrize(
     ("request_", "shown"),
     [
-        ("not a dict", "-"),
-        (
-            {"call": "dimensionValues", "args": {"group_by": "c__country"}},
-            "values of c__country",
-        ),
-        (
-            {"call": "dimensionValues", "args": {"groupBy": "c__city"}},
-            "values of c__city",
-        ),
+        ("not a dict", "not a dict"),
         ({"savedQuery": "revenue_by_country"}, "saved query revenue_by_country"),
         (
-            {"metrics": ["revenue"], "groupBy": ["order__status"]},
-            "revenue by order__status",
+            {"sql": "SELECT AGG(revenue)\n\tFROM orders"},
+            "SELECT AGG(revenue) FROM orders",
         ),
+        ({"sql": "  "}, "-"),
         ({}, "-"),
+        (None, "-"),
     ],
 )
 def test_history_summarizes_each_request(sales, monkeypatch, request_, shown):
@@ -304,7 +319,7 @@ def test_history_summarizes_each_request(sales, monkeypatch, request_, shown):
                 "started_at": None,
                 "finished_at": None,
                 "user": None,
-                "surface": "GRAPHQL",
+                "surface": "REST",
                 "status": "SUCCEEDED",
                 "duration_ms": 5,
                 "rows": 1,
@@ -320,7 +335,7 @@ def test_history_summarizes_each_request(sales, monkeypatch, request_, shown):
     assert shown in result.output.splitlines()[2]
 
 
-# region Exports and connect
+# region Exports
 
 
 @pytest.mark.parametrize(
@@ -347,77 +362,6 @@ def test_export_run_with_wait_prints_the_outcome(sales, monkeypatch, outcome, sh
     assert shown in result.output
 
 
-def test_connect_without_a_ca_path_omits_the_certificate_line(sales, monkeypatch):
-    monkeypatch.setattr(output, "WINDOWS", False)
-    info = {
-        "environment_id": 7,
-        "graphql_url": "https://g",
-        "adbc_url": "grpc+tls://f:1",
-        "jdbc_url": "jdbc:x",
-        "env": {"DBT_SL_HOST": "h"},
-        "ca_path": None,
-    }
-    stub(monkeypatch, sales, connection_info=info)
-    result = invoke("semantic", "connect", "sales")
-    assert result.exit_code == 0, result.output
-    assert result.stdout == "export DBT_SL_HOST=h\n"
-    assert "CA certificate" not in result.stderr
-
-
-def test_connect_on_windows_prints_powershell_lines(sales, monkeypatch):
-    monkeypatch.setattr(output, "WINDOWS", True)
-    monkeypatch.delenv("MSYSTEM", raising=False)
-    monkeypatch.delenv("SHELL", raising=False)
-    ca = r"C:\Users\o'neil\ca dir\ca.pem"
-    info = {
-        "environment_id": 7,
-        "graphql_url": "https://g",
-        "adbc_url": "grpc+tls://f:1",
-        "jdbc_url": "jdbc:x",
-        "env": {"DBT_SL_HOST": "h", "SSL_CERT_FILE": ca},
-        "ca_path": ca,
-    }
-    stub(monkeypatch, sales, connection_info=info)
-    result = invoke("semantic", "connect", "sales")
-    assert result.exit_code == 0, result.output
-    assert result.stdout.splitlines() == [
-        "$env:DBT_SL_HOST = 'h'",
-        r"$env:SSL_CERT_FILE = 'C:\Users\o''neil\ca dir\ca.pem'",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("windows", "environment", "options", "line"),
-    [
-        (True, {"MSYSTEM": "MINGW64"}, [], "export DBT_SL_HOST=h"),
-        (True, {"SHELL": "/usr/bin/bash"}, [], "export DBT_SL_HOST=h"),
-        (True, {}, ["--shell", "posix"], "export DBT_SL_HOST=h"),
-        (False, {}, ["--shell", "powershell"], "$env:DBT_SL_HOST = 'h'"),
-    ],
-    ids=["git-bash", "shell-set", "posix-asked", "powershell-asked"],
-)
-def test_connect_prints_lines_for_the_shell_it_runs_in_or_is_given(
-    sales, monkeypatch, windows, environment, options, line
-):
-    monkeypatch.setattr(output, "WINDOWS", windows)
-    monkeypatch.delenv("MSYSTEM", raising=False)
-    monkeypatch.delenv("SHELL", raising=False)
-    for key, value in environment.items():
-        monkeypatch.setenv(key, value)
-    info = {
-        "environment_id": 7,
-        "graphql_url": "https://g",
-        "adbc_url": "grpc+tls://f:1",
-        "jdbc_url": "jdbc:x",
-        "env": {"DBT_SL_HOST": "h"},
-        "ca_path": None,
-    }
-    stub(monkeypatch, sales, connection_info=info)
-    result = invoke("semantic", "connect", "sales", *options)
-    assert result.exit_code == 0, result.output
-    assert result.stdout == line + "\n"
-
-
 # region Test
 
 
@@ -430,7 +374,8 @@ def test_test_polls_until_the_gateway_serves_the_new_build(sales, monkeypatch):
         sales,
         compile=SemanticBuild(id=12, status="VALID"),
         serving=None,
-        list_metrics=[SemanticMetric(name="revenue")],
+        list_metrics=[_metric("orders", "revenue")],
+        list_saved_queries=[],
         query=[{"revenue": 1}],
     )
     sales.serving.side_effect = [
@@ -447,18 +392,41 @@ def test_test_table_names_failed_metrics_and_exits_one(sales, monkeypatch):
     stub(
         monkeypatch,
         sales,
-        list_metrics=[SemanticMetric(name="revenue"), SemanticMetric(name="bad")],
+        list_metrics=[_metric("orders", "revenue"), _metric("orders", "bad")],
+        list_saved_queries=[{"name": "by_country"}],
         query=None,
+        sql="SELECT 1",
     )
 
-    def answer(metrics, **_):
-        # The query for both fails on the bad one, and so does its own.
-        if "bad" in metrics:
+    def answer(statement, **_):
+        # The statement of both fails on the bad one, and so does its own.
+        if "bad" in statement:
             raise SemanticLayerException("failed", error_msg="cannot aggregate varchar")
         return [{"revenue": 1}]
 
     sales.query.side_effect = answer
     result = invoke("semantic", "test", "sales", "--no-compile")
     assert result.exit_code == 1
-    assert "cannot aggregate varchar" in result.output
-    assert "1 of 2 metrics ran" in result.output
+    rows = [line.split() for line in result.stdout.splitlines()[2:]]
+    assert rows == [
+        ["orders.revenue", "metric", "PASS"],
+        ["orders.bad", "metric", "FAIL", "cannot", "aggregate", "varchar"],
+        ["by_country", "saved", "query", "PASS"],
+    ]
+    assert "1 of 2 metrics ran, 1 of 1 saved queries compiled" in result.stderr
+
+
+def test_test_of_saved_queries_alone(sales, monkeypatch):
+    mocks = stub(
+        monkeypatch,
+        sales,
+        list_metrics=[],
+        list_saved_queries=[{"name": "by_country"}],
+        sql="SELECT 1",
+        query=None,
+    )
+    result = invoke("semantic", "test", "sales", "--no-compile")
+    assert result.exit_code == 0, result.output
+    mocks["query"].assert_not_called()
+    assert "1 of 1 saved queries compiled" in result.stderr
+    assert "metrics ran" not in result.stderr

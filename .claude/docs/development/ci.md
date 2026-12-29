@@ -36,7 +36,7 @@ uv run --project python python python/scripts/check_pep8_public.py
 
 ### Unit Tests — Main Matrix
 
-Python versions: 3.10, 3.11, 3.12, 3.13, 3.14.
+Python versions: 3.11, 3.12, 3.13, 3.14.
 Full dev install.
 `PYSPARK_SUBMIT_ARGS` set to include the Avro package.
 Timezone set to `UTC`.
@@ -62,13 +62,13 @@ uv run --project python pytest python/tests/core/test_kafka_engine_native.py pyt
 
 ### Unit Tests — No Optional Dependencies
 
-Python 3.10.
+Python 3.11.
 Core install only, no extras.
 Ensures optional-dep code paths do not accidentally import optional packages at module load time.
 
 ### Unit Tests — Pandas 1.x
 
-Python 3.9–3.11.
+Python 3.11.
 Installs `pandas<2.0`.
 Verifies backwards compatibility.
 

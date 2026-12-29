@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import yaml
 from click.testing import CliRunner
 from hopsworks.cli.commands import fg as fg_cmd
 from hopsworks.cli.commands import git as git_cmd
@@ -33,9 +34,6 @@ from hopsworks.cli.commands import semantic
 from hopsworks.cli.main import cli
 from hopsworks_common.client.exceptions import GitException, SemanticBuildException
 from hopsworks_common.semantic_layer import SemanticBuild, SemanticIssue
-
-
-yaml = pytest.importorskip("yaml")
 
 
 def _feature(name, type, description=None):
@@ -78,280 +76,178 @@ CUSTOMERS = _fg(
 )
 
 
-def _semantic(files):
-    return yaml.safe_load(files["models/semantic.yml"])
+def _text(files, name="sales"):
+    return files[f"models/{name}.yml"]
 
 
-def _uncommented_metrics(files):
-    text = files["models/semantic.yml"]
-    block = text[text.index("# metrics:") :]
-    return yaml.safe_load(
-        "\n".join(line[2:] for line in block.splitlines() if line.startswith("# "))
-    )["metrics"]
+def _datasets(files, name="sales"):
+    return yaml.safe_load(_text(files, name))["knowledge"]["datasets"]
+
+
+def _uncommented(files, name="sales"):
+    """The datasets as they read once every commented-out calculation is uncommented."""
+    text = "\n".join(
+        line.replace("# ", "", 1)
+        if line.lstrip().startswith("# ") and "  # " in line
+        else line
+        for line in _text(files, name).splitlines()
+    )
+    return yaml.safe_load(text)["knowledge"]["datasets"]
 
 
 def _by_name(items):
     return {item["name"]: item for item in items}
 
 
+def _calculations(dataset):
+    return {c["name"]: c["expr"] for c in dataset["calculations"]}
+
+
 class TestScaffold:
-    def test_dbt_project_is_named_after_the_semantic_project(self):
+    def test_one_definition_file_named_after_the_semantic_project(self):
         files = semantic._scaffold("sales", [ORDERS], "demo_featurestore")
 
-        assert set(files) == {"dbt_project.yml", "models/semantic.yml"}
-        project = yaml.safe_load(files["dbt_project.yml"])
-        assert project["name"] == "sales"
-        assert project["model-paths"] == ["models"]
+        assert set(files) == {"models/sales.yml"}
+        assert list(yaml.safe_load(_text(files))) == ["knowledge"]
 
-    def test_a_feature_group_becomes_a_semantic_model_pinned_to_its_version(self):
-        model = _semantic(semantic._scaffold("sales", [ORDERS], "demo_featurestore"))[
-            "semantic_models"
-        ][0]
+    def test_a_feature_group_becomes_a_dataset_pinned_to_its_version(self):
+        datasets = _datasets(semantic._scaffold("sales", [ORDERS], "demo_featurestore"))
 
-        assert model["name"] == "orders"
-        assert model["description"] == "One row per order."
-        assert model["model"] == "ref('orders')"
-        assert model["config"]["meta"]["hopsworks"] == {
-            "feature_group": "orders",
-            "version": 1,
-        }
-        assert model["defaults"] == {"agg_time_dimension": "order_ts"}
-        assert model["entities"] == [
-            {"name": "order", "type": "primary", "expr": "order_id"}
+        assert datasets == [
+            {
+                "name": "orders",
+                "description": "One row per order.",
+                "source": "ref('orders')",
+                "meta": {"hopsworks": {"version": 1}},
+                "primary_key": ["order_id"],
+                "calculations": [
+                    {
+                        "name": "row_count",
+                        "expr": "COUNT(*)",
+                        "description": "Rows of feature group orders.",
+                    }
+                ],
+            }
         ]
-        dimensions = _by_name(model["dimensions"])
-        assert dimensions["order_ts"]["type"] == "time"
-        assert dimensions["order_ts"]["type_params"] == {"time_granularity": "day"}
-        assert dimensions["status"] == {
-            "name": "status",
-            "type": "categorical",
-            "expr": "status",
-            "description": "Where the order is",
-        }
-        assert set(dimensions) == {"order_ts", "status"}
-        measures = _by_name(model["measures"])
-        assert measures["orders_count"]["agg"] == "count"
-        assert measures["orders_count"]["expr"] == "order_id"
-        assert {name: m["agg"] for name, m in measures.items()} == {
-            "orders_count": "count",
-            "customer_id": "sum",
-            "amount": "sum",
-            "quantity": "sum",
-        }
 
-    def test_metrics_are_commented_out_one_per_measure(self):
+    def test_a_sum_per_numeric_feature_is_commented_out(self):
         files = semantic._scaffold("sales", [ORDERS], "demo_featurestore")
 
-        assert "metrics" not in _semantic(files)
-        metrics = _uncommented_metrics(files)
-        assert [m["name"] for m in metrics] == [
-            "orders_count",
-            "customer_id",
-            "amount",
-            "quantity",
-        ]
-        assert metrics[0] == {
-            "name": "orders_count",
-            "label": "Orders count",
-            "type": "simple",
-            "type_params": {"measure": "orders_count"},
+        # Neither the primary key nor the event time is summed.
+        assert _calculations(_uncommented(files)[0]) == {
+            "row_count": "COUNT(*)",
+            "total_customer_id": "SUM(customer_id)",
+            "total_amount": "SUM(amount)",
+            "total_quantity": "SUM(quantity)",
         }
-        assert "hops semantic compile sales --wait" in files["models/semantic.yml"]
+        assert "hops semantic compile sales --wait" in _text(files)
 
-    def test_a_column_named_like_another_models_key_is_a_foreign_entity(self):
-        models = _by_name(
-            _semantic(
+    def test_a_shared_feature_group_names_its_feature_store(self):
+        datasets = _by_name(
+            _datasets(
                 semantic._scaffold("sales", [ORDERS, CUSTOMERS], "demo_featurestore")
-            )["semantic_models"]
+            )
         )
 
-        assert models["orders"]["entities"][1] == {
-            "name": "customer",
-            "type": "foreign",
-            "expr": "customer_id",
-        }
-        # A key is not a measure.
-        assert "customer_id" not in _by_name(models["orders"]["measures"])
-        assert models["customers"]["entities"] == [
-            {"name": "customer", "type": "primary", "expr": "customer_id"}
-        ]
-
-    def test_a_shared_feature_group_is_named_with_its_feature_store(self):
-        models = _by_name(
-            _semantic(
-                semantic._scaffold("sales", [ORDERS, CUSTOMERS], "demo_featurestore")
-            )["semantic_models"]
-        )
-
-        assert "feature_store" not in models["orders"]["config"]["meta"]["hopsworks"]
-        assert models["customers"]["config"]["meta"]["hopsworks"] == {
-            "feature_group": "customers",
-            "version": 2,
-            "feature_store": "crm_featurestore",
+        assert datasets["orders"]["meta"] == {"hopsworks": {"version": 1}}
+        assert datasets["customers"]["meta"] == {
+            "hopsworks": {"version": 2, "feature_store": "crm_featurestore"}
         }
 
-    def test_without_an_event_time_a_model_has_dimensions_but_no_measures(self):
-        files = semantic._scaffold("sales", [CUSTOMERS], "crm_featurestore")
-        model = _semantic(files)["semantic_models"][0]
-
-        assert "measures" not in model and "defaults" not in model
-        assert _by_name(model["dimensions"])["country"]["type"] == "categorical"
-        assert "the feature group has no event time" in files["models/semantic.yml"]
-        assert "A measure added here has no time" in files["models/semantic.yml"]
-        assert "# metrics:" not in files["models/semantic.yml"]
-
-    def test_an_event_time_that_is_not_a_time_gives_no_measures(self):
-        fg = _fg("clicks", 1, [("id", "bigint"), ("ts", "bigint")], ["id"], "ts")
-
-        files = semantic._scaffold("web", [fg])
-
-        assert "measures" not in _semantic(files)["semantic_models"][0]
-        assert (
-            "event time ts is not a timestamp or date" in files["models/semantic.yml"]
-        )
-        # The compiler refuses a measure without agg_time_dimension over such an event time.
-        assert "needs agg_time_dimension" in files["models/semantic.yml"]
-        assert "has no time" not in files["models/semantic.yml"]
-
-    def test_a_composite_or_missing_key_makes_the_model_its_own_primary_entity(self):
-        lines = _fg(
-            "order_lines",
-            1,
-            [
-                ("order_id", "bigint"),
-                ("line_no", "int"),
-                ("sku", "string"),
-                ("price", "double"),
-                ("line_date", "date"),
-            ],
-            ["order_id", "line_no"],
-            "line_date",
-        )
+    def test_a_feature_group_without_a_key_or_numbers_counts_its_rows_only(self):
         events = _fg("events", 3, [("ts", "timestamp"), ("kind", "string")], [], "ts")
 
-        models = _by_name(
-            _semantic(semantic._scaffold("sales", [ORDERS, lines, events]))[
-                "semantic_models"
-            ]
-        )
+        files = semantic._scaffold("web", [events])
 
-        assert models["order_lines"]["primary_entity"] == "order_lines"
-        # order_id is the orders model's key, so it joins there.
-        assert models["order_lines"]["entities"] == [
-            {"name": "order", "type": "foreign", "expr": "order_id"}
-        ]
-        assert set(_by_name(models["order_lines"]["measures"])) == {
-            "order_lines_count",
-            "price",
-        }
-        assert set(_by_name(models["order_lines"]["dimensions"])) == {
-            "line_date",
-            "sku",
-        }
-        assert models["events"]["primary_entity"] == "events"
-        assert "entities" not in models["events"]
-        assert _by_name(models["events"]["measures"])["events_count"]["expr"] == "ts"
+        (dataset,) = _datasets(files, "web")
+        assert "primary_key" not in dataset
+        assert _calculations(dataset) == {"row_count": "COUNT(*)"}
+        assert "# - name" not in _text(files, "web")
 
-    def test_features_named_like_sql_keywords_are_quoted(self):
-        fg = _fg(
+    def test_features_named_like_sql_keywords_are_quoted_in_their_sum(self):
+        readings = _fg(
             "readings",
             1,
-            [("id", "bigint"), ("date", "date"), ("value", "double")],
+            [
+                ("id", "bigint"),
+                ("date", "date"),
+                ("value", "double"),
+                ("Paid Amount", "double"),
+            ],
             ["id"],
             "date",
         )
 
-        model = _semantic(semantic._scaffold("iot", [fg]))["semantic_models"][0]
+        files = semantic._scaffold("iot", [readings])
 
-        assert model["defaults"] == {"agg_time_dimension": "date"}
-        assert _by_name(model["dimensions"])["date"]["expr"] == '"date"'
-        assert _by_name(model["measures"])["value"]["expr"] == '"value"'
-        assert model["entities"][0] == {
-            "name": "readings",
-            "type": "primary",
-            "expr": "id",
+        assert _calculations(_uncommented(files, "iot")[0]) == {
+            "row_count": "COUNT(*)",
+            "total_value": 'SUM("value")',
+            "total_paid_amount": 'SUM("Paid Amount")',
         }
 
-    def test_names_stay_unique_across_models_and_versions(self):
-        orders_v2 = _fg(
+    def test_a_calculation_name_a_feature_has_is_prefixed_with_the_dataset(self):
+        fg = _fg(
             "orders",
-            2,
-            [("order_id", "bigint"), ("order_ts", "timestamp"), ("amount", "double")],
+            1,
+            [
+                ("order_id", "bigint"),
+                ("row_count", "bigint"),
+                ("amount", "double"),
+                ("total_amount", "double"),
+            ],
             ["order_id"],
-            "order_ts",
         )
 
-        files = semantic._scaffold("sales", [ORDERS, orders_v2])
-        models = _semantic(files)["semantic_models"]
+        files = semantic._scaffold("sales", [fg])
 
-        assert [m["name"] for m in models] == ["orders", "orders_v2"]
-        measures = [m["name"] for model in models for m in model["measures"]]
-        assert len(measures) == len(set(measures))
-        assert "orders_v2_amount" in measures
+        assert list(_calculations(_uncommented(files)[0])) == [
+            "orders_row_count",
+            "total_row_count",
+            "orders_total_amount",
+            "total_total_amount",
+        ]
+
+    def test_dataset_names_are_snake_case_valid_and_unique(self):
+        orders_v2 = _fg("orders", 2, [("order_id", "bigint")], ["order_id"])
+        lines = _fg("Order Lines", 1, [("line_id", "bigint")], ["line_id"])
+        order = _fg("order", 1, [("id", "bigint")], ["id"])
+
+        datasets = _datasets(
+            semantic._scaffold("sales", [ORDERS, orders_v2, lines, order])
+        )
+
+        assert [(d["name"], d["source"]) for d in datasets] == [
+            ("orders", "ref('orders')"),
+            ("orders_v2", "ref('orders')"),
+            ("order_lines", "ref('Order Lines')"),
+            ("order_value", "ref('order')"),
+        ]
+        assert datasets[1]["meta"] == {"hopsworks": {"version": 2}}
+
+    def test_a_primary_key_column_yaml_would_read_as_a_boolean_stays_a_string(self):
+        fg = _fg("switches", 1, [("on", "boolean"), ("id", "bigint")], ["on", "id"])
+
+        (dataset,) = _datasets(semantic._scaffold("plant", [fg]), "plant")
+
+        assert dataset["primary_key"] == ["on", "id"]
 
     def test_no_feature_groups_writes_an_empty_project(self):
         files = semantic._scaffold("blank", [])
 
-        assert _semantic(files) == {"version": 2}
-        assert "hops-semantic skill" in files["models/semantic.yml"]
+        assert yaml.safe_load(_text(files, "blank")) == {"knowledge": {"datasets": []}}
+        assert "hops-semantic skill" in _text(files, "blank")
 
+    def test_the_scaffold_is_the_same_on_every_run(self):
+        feature_groups = [ORDERS, CUSTOMERS]
 
-# hopsworks-semantic validate/Validator.java: NAME, RESERVED_NAMES, TimeGranularity and SQL_KEYWORDS.
-_VALID_NAME = re.compile(r"^[a-z]((?!__)[a-z0-9_])*[a-z0-9]$")
-_RESERVED = {
-    "metric_time",
-    "mf_internal_uuid",
-    "nanosecond",
-    "microsecond",
-    "millisecond",
-    "second",
-    "minute",
-    "hour",
-    "day",
-    "week",
-    "month",
-    "quarter",
-    "year",
-}
-_KEYWORDS = set(
-    """
-    and as create distinct for from full having in inner into is join left like
-    natural not null on or right select union using where with
-    """.split()  # noqa: SIM905
-)
-
-
-def _assert_compilable_names(files):
-    """Every name in the scaffold passes the compiler's name rules."""
-    models = _semantic(files)["semantic_models"]
-    kinds = {}
-    measure_owner = {}
-    pairs = {}
-    for model in models:
-        assert _VALID_NAME.match(model["name"]) and model["name"] not in _RESERVED
-        elements = [(e["name"], "entity") for e in model.get("entities", [])]
-        elements += [(d["name"], d["type"]) for d in model.get("dimensions", [])]
-        elements += [(m["name"], "measure") for m in model.get("measures", [])]
-        names = [name for name, _ in elements]
-        assert len(names) == len(set(names)), names
-        for name, kind in elements:
-            assert _VALID_NAME.match(name), name
-            assert name not in _RESERVED, name
-            assert name not in _KEYWORDS, name
-            # ELEMENT_CONSISTENCY and DIMENSION_CONSISTENCY across models.
-            assert kinds.setdefault(name, kind) == kind, name
-        for name, kind in elements:
-            if kind == "measure":
-                assert measure_owner.setdefault(name, model["name"]) == model["name"]
-        primary = model.get("primary_entity") or next(
-            e["name"] for e in model["entities"] if e["type"] == "primary"
+        assert semantic._scaffold("sales", feature_groups) == semantic._scaffold(
+            "sales", feature_groups
         )
-        for name, kind in elements:
-            if kind in ("time", "categorical"):
-                assert pairs.setdefault((primary, name), model["name"]) == model["name"]
-    if "# metrics:" in files["models/semantic.yml"]:
-        for metric in _uncommented_metrics(files):
-            assert _VALID_NAME.match(metric["name"]) and metric["name"] not in _RESERVED
+
+
+# hopsworks-semantic-compiler definitions.py: NAME and MAX_NAME_LENGTH.
+_COMPILER_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 
 class TestScaffoldNames:
@@ -363,176 +259,84 @@ class TestScaffoldNames:
             ("a__b", "a_b"),
             ("amount_", "amount"),
             ("1st_visit", "f_1st_visit"),
-            ("x", "x_value"),
-            ("_", "f_value"),
-            ("day", "day_value"),
-            ("week", "week_value"),
-            ("month", "month_value"),
-            ("quarter", "quarter_value"),
-            ("year", "year_value"),
-            ("hour", "hour_value"),
-            ("metric_time", "metric_time_value"),
-            ("mf_internal_uuid", "mf_internal_uuid_value"),
+            ("x", "x"),
+            ("_", "f"),
+            ("metric_time", "metric_time"),
             ("select", "select_value"),
             ("FROM", "from_value"),
-            ("date", "date"),
+            ("order", "order_value"),
+            ("date", "date_value"),
         ],
     )
-    def test_element_names_pass_the_compiler(self, raw, name):
+    def test_element_names_read_unquoted(self, raw, name):
         assert semantic._element_name(raw) == name
 
     @pytest.mark.parametrize(
-        ("column", "entity"),
+        ("raw", "identifier"),
         [
-            ("customer_id", "customer"),
-            ("id", "readings"),
-            ("x_id", "x_id"),
-            ("day_id", "day_id"),
-            ("in_id", "in_id"),
-            ("month", "month_value"),
+            ("amount", "amount"),
+            ("value", '"value"'),
+            ("Paid Amount", '"Paid Amount"'),
+            ('a"b', '"a""b"'),
         ],
     )
-    def test_an_entity_keeps_the_key_column_when_its_stem_is_refused(
-        self, column, entity
-    ):
-        assert semantic._entity_name(column, "readings") == entity
+    def test_a_name_that_is_not_a_plain_column_is_quoted(self, raw, identifier):
+        assert semantic._column(raw) == identifier
 
-    def test_reserved_and_short_features_get_a_value_suffix(self):
-        fg = _fg(
-            "d",
-            1,
-            [
-                ("id", "bigint"),
-                ("day", "date"),
-                ("x", "string"),
-                ("year", "string"),
-                ("select", "string"),
-                ("metric_time", "string"),
-                ("q", "double"),
-                ("week", "int"),
-            ],
-            ["id"],
-            "day",
-        )
+    # The names sqlglot 30.40's Trino dialect reads as a function without parentheses
+    # (its parser's NO_PAREN_FUNCTIONS and NO_PAREN_FUNCTION_PARSERS) or refuses as a bare
+    # column, which the UI's catalog quotes too. sqlglot is not a dependency of the
+    # client, so the list is fixed here.
+    NOT_A_BARE_COLUMN = [
+        "connect_by_root",
+        "current_catalog",
+        "current_date",
+        "current_path",
+        "current_schema",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "glob",
+        "ilike",
+        "localtime",
+        "localtimestamp",
+        "lock",
+        "notnull",
+        "partitioned_by",
+        "regexp",
+        "returning",
+        "rlike",
+        "uncache",
+        "xor",
+        "any",
+        "case",
+    ]
 
-        files = semantic._scaffold("calendar", [fg])
-        model = _semantic(files)["semantic_models"][0]
-
-        assert model["name"] == "d_value"
-        assert model["entities"] == [
-            {"name": "d_value", "type": "primary", "expr": "id"}
-        ]
-        assert model["defaults"] == {"agg_time_dimension": "day_value"}
-        assert {d["name"]: d["expr"] for d in model["dimensions"]} == {
-            "day_value": '"day"',
-            "x_value": "x",
-            "year_value": '"year"',
-            "select_value": '"select"',
-            "metric_time_value": "metric_time",
-        }
-        assert {m["name"]: m["expr"] for m in model["measures"]} == {
-            "d_value_count": "id",
-            "q_value": "q",
-            "week_value": "week",
-        }
-        assert [m["name"] for m in _uncommented_metrics(files)] == [
-            "d_value_count",
-            "q_value",
-            "week_value",
-        ]
-        _assert_compilable_names(files)
-
-    def test_a_suffixed_name_that_is_taken_gets_the_model_prefix(self):
-        fg = _fg(
-            "events",
-            1,
-            [
-                ("id", "bigint"),
-                ("ts", "timestamp"),
-                ("x", "string"),
-                ("x_value", "string"),
-            ],
-            ["id"],
-            "ts",
-        )
-
-        model = _semantic(semantic._scaffold("web", [fg]))["semantic_models"][0]
-
-        assert {d["name"]: d["expr"] for d in model["dimensions"]} == {
-            "ts": "ts",
-            "x_value": "x",
-            "events_x_value": "x_value",
-        }
-
-    def test_a_name_is_one_kind_of_element_across_models(self):
-        # customer is the customers model's entity, so the visits model's string
-        # feature customer, written first, cannot be a dimension of that name.
-        visits = _fg(
-            "visits",
-            1,
-            [
-                ("visit_id", "bigint"),
-                ("ts", "timestamp"),
-                ("customer", "string"),
-                ("amount", "string"),
-            ],
-            ["visit_id"],
-            "ts",
-        )
-        customers = _fg(
-            "customers",
-            1,
-            [("customer_id", "bigint"), ("since", "date"), ("amount", "double")],
-            ["customer_id"],
-            "since",
-        )
-
-        files = semantic._scaffold("crm", [visits, customers])
-        models = _by_name(_semantic(files)["semantic_models"])
-
-        assert "visits_customer" in _by_name(models["visits"]["dimensions"])
-        assert models["customers"]["entities"] == [
-            {"name": "customer", "type": "primary", "expr": "customer_id"}
-        ]
-        assert "amount" in _by_name(models["visits"]["dimensions"])
-        assert "customers_amount" in _by_name(models["customers"]["measures"])
-        _assert_compilable_names(files)
-
-    def test_models_with_one_primary_entity_do_not_share_a_dimension_name(self):
-        orders_v2 = _fg(
-            "orders",
-            2,
-            [("order_id", "bigint"), ("order_ts", "timestamp"), ("status", "string")],
-            ["order_id"],
-            "order_ts",
-        )
-
-        files = semantic._scaffold("sales", [ORDERS, orders_v2])
-        models = _by_name(_semantic(files)["semantic_models"])
-
-        assert models["orders_v2"]["entities"][0]["name"] == "order"
-        assert models["orders_v2"]["defaults"] == {
-            "agg_time_dimension": "orders_v2_order_ts"
-        }
-        assert set(_by_name(models["orders_v2"]["dimensions"])) == {
-            "orders_v2_order_ts",
-            "orders_v2_status",
-        }
-        _assert_compilable_names(files)
-
-    def test_the_scaffold_is_the_same_on_every_run(self):
-        feature_groups = [ORDERS, CUSTOMERS]
-
-        assert semantic._scaffold("sales", feature_groups) == semantic._scaffold(
-            "sales", feature_groups
-        )
+    @pytest.mark.parametrize("name", NOT_A_BARE_COLUMN)
+    def test_a_name_trino_reads_as_no_column_is_quoted(self, name):
+        assert semantic._column(name) == f'"{name}"'
+        assert semantic._element_name(name) == f"{name}_value"
 
     @pytest.mark.parametrize(
         "feature_groups",
-        [[ORDERS], [ORDERS, CUSTOMERS], [CUSTOMERS, ORDERS]],
+        [
+            [ORDERS],
+            [ORDERS, CUSTOMERS],
+            [CUSTOMERS, ORDERS, _fg("orders", 2, [("order", "int")], [])],
+            [_fg("Select", 1, [("1st", "double"), ("row_count", "int")], [])],
+        ],
     )
-    def test_the_existing_scaffolds_pass_the_name_rules(self, feature_groups):
-        _assert_compilable_names(semantic._scaffold("sales", feature_groups))
+    def test_every_name_passes_the_compilers_rules(self, feature_groups):
+        datasets = _uncommented(semantic._scaffold("sales", feature_groups))
+        names = [d["name"] for d in datasets]
+        assert len(names) == len(set(names))
+        for dataset, fg in zip(datasets, feature_groups, strict=True):
+            columns = {f.name for f in fg.features}
+            calculations = [c["name"] for c in dataset["calculations"]]
+            assert len(calculations) == len(set(calculations))
+            for name in [dataset["name"], *calculations]:
+                assert _COMPILER_NAME.match(name) and len(name) <= 100, name
+            assert not columns & set(calculations)
 
 
 @pytest.fixture
@@ -607,20 +411,26 @@ class TestInitInAFolder:
         datasets.mkdir.assert_called_once_with("/Projects/demo/Resources/semantic")
         assert datasets.uploaded["parent"] == "/Projects/demo/Resources/semantic"
         assert datasets.uploaded["name"] == "sales"
-        assert set(datasets.uploaded["files"]) == {
-            "dbt_project.yml",
-            "models/semantic.yml",
+        assert set(datasets.uploaded["files"]) == {"models/sales.yml"}
+        written = _by_name(_datasets(datasets.uploaded["files"]))
+        assert list(written) == ["orders", "customers"]
+        # The project's own feature store is not named, a shared one is.
+        assert written["orders"]["meta"] == {"hopsworks": {"version": 1}}
+        assert written["customers"]["meta"] == {
+            "hopsworks": {"version": 2, "feature_store": "crm_featurestore"}
         }
         sl.create_project.assert_called_once_with(
             "sales",
             "/Projects/demo/Resources/semantic/sales",
             git_repository_id=None,
-            format="DBT",
             deployment_mode="FOLLOW",
         )
         sl.create_project.return_value.compile.assert_called_once_with(wait=True)
         assert "Build 1: VALID" in result.output
-        assert "Uncomment the metrics" in result.output
+        assert (
+            "Uncomment the calculations to serve in models/sales.yml, then run "
+            "`hops semantic compile sales --wait`."
+        ) in result.output
 
     def test_a_missing_mandatory_tag_is_refused_before_anything_is_written(
         self, sl, datasets, feature_groups
@@ -647,7 +457,7 @@ class TestInitInAFolder:
         assert "the backend refused it" in result.output
         assert (
             "hops semantic create sales --path /Projects/demo/Resources/semantic/sales"
-            " --format DBT --tag 'quality={\"tier\": 1}'"
+            " --tag 'quality={\"tier\": 1}'"
         ) in result.output.replace("\n", " ")
 
     def test_path_mode_and_tags_reach_the_registration(
@@ -727,10 +537,16 @@ class TestInitInAFolder:
         assert result.exit_code == 0, result.output
         sl.create_project.return_value.compile.assert_not_called()
         assert json.loads(result.output)["build"] is None
+        assert _datasets(datasets.uploaded["files"]) == []
+
+    def test_without_feature_groups_the_hint_says_to_add_datasets(self, sl, datasets):
+        result = _run("sales")
+
+        assert result.exit_code == 0, result.output
         assert (
-            "semantic_models"
-            not in datasets.uploaded["files"]["models/semantic.yml"].split("#", 1)[0]
-        )
+            "Add datasets to models/sales.yml, then run "
+            "`hops semantic compile sales --wait`."
+        ) in result.output
 
     def test_an_invalid_build_shows_its_issues_and_exits_one(
         self, sl, datasets, feature_groups
@@ -744,7 +560,7 @@ class TestInitInAFolder:
                     level="ERROR",
                     rule="EXPR",
                     message="unknown column",
-                    file="models/semantic.yml",
+                    file="models/sales.yml",
                     line=9,
                 )
             ],
@@ -806,9 +622,7 @@ class TestInitInAFolder:
         result = _run("sales", "--from-fg", "crm_accounts")
 
         assert result.exit_code == 0, result.output
-        assert (
-            "ref('crm_accounts')" in datasets.uploaded["files"]["models/semantic.yml"]
-        )
+        assert "ref('crm_accounts')" in datasets.uploaded["files"]["models/sales.yml"]
         sl.create_project.assert_called_once()
 
     @pytest.mark.parametrize(
@@ -848,7 +662,7 @@ class TestInitInAFolder:
                     level="ERROR",
                     rule="RELATION",
                     message="no feature group in demo_featurestore matches crm_accounts",
-                    file="models/semantic.yml",
+                    file="models/sales.yml",
                     line=3,
                 )
             ],
@@ -878,7 +692,7 @@ class TestInitInAFolder:
                     level="ERROR",
                     rule="EXPR",
                     message="unknown column",
-                    file="models/semantic.yml",
+                    file="models/sales.yml",
                     line=9,
                 )
             ],
@@ -925,7 +739,6 @@ class TestInitFromAnExistingRepository:
             "sales",
             "/Projects/demo/Resources/semantic/metrics",
             git_repository_id=31,
-            format="AUTO",
             deployment_mode="FOLLOW",
         )
         datasets.upload.assert_not_called()
@@ -1161,8 +974,7 @@ class TestInitInANewRepository:
                 "--private",
             ]
         ]
-        assert shell.pushed_files is not None
-        assert {"dbt_project.yml", "models/semantic.yml"} <= set(shell.pushed_files)
+        assert shell.pushed_files == ["models/sales.yml"]
         commit = next(c for c in shell.calls if "commit" in c)
         assert "user.email=octo@users.noreply.github.com" in commit
         git_api._clone.assert_called_once_with(
@@ -1175,7 +987,6 @@ class TestInitInANewRepository:
             "sales",
             "/Projects/demo/Resources/semantic/hops-semantic-sales-2",
             git_repository_id=44,
-            format="DBT",
             deployment_mode="FOLLOW",
         )
         datasets.upload.assert_not_called()

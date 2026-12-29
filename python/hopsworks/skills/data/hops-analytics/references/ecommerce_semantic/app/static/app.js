@@ -6,6 +6,8 @@ const MAX_SERIES = 8;
 const MAX_BARS = 25;
 const MAX_ROWS = 500;
 const FILTER = /^(\S+)\s+(NOT IN|IN|!=|>=|<=|=|>|<|LIKE)\s+(.+)$/i;
+// A group-by of a date or timestamp at a grain, as the API takes it: DATE_TRUNC('month', ordered_at).
+const TRUNC = /^DATE_TRUNC\('([a-z]+)',\s*([a-z][a-z0-9_.]*)\)$/i;
 const state = { catalog: null, history: [], busy: false };
 const $ = (id) => document.getElementById(id);
 
@@ -62,16 +64,21 @@ function fmt(value, unit, short = false) {
   return short ? compact.format(value) : plain.format(value);
 }
 
-const grainOf = (column) => GRAINS.find((g) => column.endsWith("__" + g));
+// A group-by as its field and grain: DATE_TRUNC('month', ordered_at) is ordered_at at month.
+function splitGroupBy(groupBy) {
+  const m = String(groupBy).match(TRUNC);
+  return m ? { field: m[2], grain: m[1].toLowerCase() } : { field: groupBy, grain: null };
+}
 
-function label(name) {
-  const catalog = state.catalog;
-  const metric = catalog?.metrics.find((m) => m.name === name);
+const tableOf = (name) => state.catalog?.tables.find((t) => t.name === name);
+const fieldOf = (table, name) => tableOf(table)?.fields.find((f) => f.name === name);
+const isTime = (table, groupBy) => ["time", "date"].includes(fieldOf(table, splitGroupBy(groupBy).field)?.kind);
+
+function label(table, name) {
+  const metric = tableOf(table)?.metrics.find((m) => m.name === name);
   if (metric) return metric.label;
-  const grain = grainOf(name);
-  const base = grain ? name.slice(0, -(grain.length + 2)) : name;
-  const dim = catalog?.dimensions.find((d) => d.name === base);
-  const text = base === "metric_time" ? "Time" : dim?.label ?? base;
+  const { field, grain } = splitGroupBy(name);
+  const text = fieldOf(table, field)?.label ?? field;
   return grain ? `${text} (${grain})` : text;
 }
 
@@ -85,8 +92,7 @@ function timeText(value, grain) {
 
 function cell(answer, column, value) {
   if (answer.query.metrics.includes(column)) return fmt(value, answer.units[column]);
-  const grain = grainOf(column);
-  if (grain && value) return timeText(value, grain);
+  if (isTime(answer.query.table, column) && value) return timeText(value, splitGroupBy(column).grain);
   return value ?? "–";
 }
 
@@ -116,7 +122,7 @@ function lineChart(answer, timeCol, categoryCols) {
   const at = (c) => columns.indexOf(c);
   const metric = query.metrics[0];
   const unit = units[metric];
-  const grain = grainOf(timeCol);
+  const grain = splitGroupBy(timeCol).grain;
   const xs = [...new Set(rows.map((r) => r[at(timeCol)]))].sort();
   let series;
   if (categoryCols.length) {
@@ -133,7 +139,7 @@ function lineChart(answer, timeCol, categoryCols) {
   } else {
     series = query.metrics
       .filter((m) => units[m] === unit)
-      .map((m) => ({ name: label(m), values: new Map(rows.map((r) => [r[at(timeCol)], r[at(m)]])) }));
+      .map((m) => ({ name: label(query.table, m), values: new Map(rows.map((r) => [r[at(timeCol)], r[at(m)]])) }));
   }
   const values = series.flatMap((x) => [...x.values.values()]).filter((v) => typeof v === "number");
   const yTicks = ticks(Math.min(0, ...values), Math.max(0, ...values));
@@ -143,7 +149,7 @@ function lineChart(answer, timeCol, categoryCols) {
   const hi = yTicks[yTicks.length - 1];
   const y = (v) => top + (1 - (v - lo) / (hi - lo)) * (H - top - bottom);
   const every = Math.max(1, Math.ceil(xs.length / 8));
-  const svgEl = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${label(metric)} by ${label(timeCol)}` },
+  const svgEl = s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${label(query.table, metric)} by ${label(query.table, timeCol)}` },
     s("g", { class: "grid" }, yTicks.map((t) => s("line", { x1: left, x2: W - right, y1: y(t), y2: y(t) }))),
     yTicks.map((t) => s("text", { x: left - 8, y: y(t) + 4, "text-anchor": "end" }, fmt(t, unit, true))),
     xs.map((v, i) => (i % every === 0 || i === xs.length - 1)
@@ -174,7 +180,7 @@ function barChart(answer, categoryCols) {
   const [W, rowH, labelW, valueW] = [760, 26, 200, 96];
   const scale = (v) => ((v - min) / ((max - min) || 1)) * (W - labelW - valueW);
   const H = bars.length * rowH + 8;
-  return [s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${label(metric)} by ${categoryCols.map(label).join(", ")}` },
+  return [s("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${label(query.table, metric)} by ${categoryCols.map((c) => label(query.table, c)).join(", ")}` },
     bars.map((b, i) => s("g", {},
       s("text", { x: labelW - 8, y: i * rowH + 17, "text-anchor": "end" }, b.name.length > 30 ? b.name.slice(0, 29) + "…" : b.name),
       s("rect", {
@@ -187,7 +193,7 @@ function barChart(answer, categoryCols) {
 function chart(answer) {
   const { query, columns, rows, units } = answer;
   if (!rows.length) return [h("p", { class: "empty" }, "No rows match this query.")];
-  const timeCol = query.group_by.find((g) => grainOf(g));
+  const timeCol = query.group_by.find((g) => isTime(query.table, g));
   const categoryCols = query.group_by.filter((g) => g !== timeCol);
   let kind = query.chart;
   if (!query.group_by.length) kind = "number";
@@ -195,7 +201,7 @@ function chart(answer) {
   else if (kind === "line" || kind === "number") kind = "bar";
   if (kind === "number") {
     return [h("div", { class: "tiles" }, query.metrics.map((m) => h("div", { class: "card stat" },
-      h("div", { class: "label" }, label(m)),
+      h("div", { class: "label" }, label(query.table, m)),
       h("div", { class: "value accent" }, fmt(rows[0][columns.indexOf(m)], units[m])))))];
   }
   if (kind === "line") return lineChart(answer, timeCol, categoryCols);
@@ -206,7 +212,7 @@ function chart(answer) {
 function table(answer) {
   const { columns, rows } = answer;
   return h("div", { class: "table-wrap" }, h("table", {},
-    h("thead", {}, h("tr", {}, columns.map((c) => h("th", {}, label(c))))),
+    h("thead", {}, h("tr", {}, columns.map((c) => h("th", {}, label(answer.query.table, c))))),
     h("tbody", {}, rows.slice(0, MAX_ROWS).map((r) => h("tr", {}, r.map((v, i) => h("td",
       { class: answer.query.metrics.includes(columns[i]) ? "num" : undefined }, cell(answer, columns[i], v))))))));
 }
@@ -219,13 +225,16 @@ const tag = (name, value) => h("span", { class: "tag" }, h("b", {}, name), value
 
 function queryTags(q) {
   const out = [
-    ...q.metrics.map((m) => tag("metric", label(m))),
-    ...q.group_by.map((g) => tag("by", label(g))),
-    ...q.filters.map((f) => tag("where", `${label(f.dimension)} ${f.op.toLowerCase()} ${[f.value].flat().join(", ")}`)),
+    tag("from", tableOf(q.table)?.label ?? q.table),
+    ...q.metrics.map((m) => tag("metric", label(q.table, m))),
+    ...q.group_by.map((g) => tag("by", label(q.table, g))),
+    ...q.filters.map((f) => tag("where", `${label(q.table, f.field)} ${f.op.toLowerCase()} ${[f.value].flat().join(", ")}`)),
   ];
-  if (q.time_range) out.push(tag("time", `${q.time_range.start ?? "the start"} to ${q.time_range.end ?? "today"}`));
+  if (q.time_range) {
+    out.push(tag("time", `${label(q.table, q.time_range.field)} ${q.time_range.start ?? "the start"} to ${q.time_range.end ?? "today"}`));
+  }
   if (q.order_by.length) {
-    out.push(tag("sort", q.order_by.map((o) => `${label(o.replace(/^-/, ""))} ${o.startsWith("-") ? "descending" : "ascending"}`).join(", ")));
+    out.push(tag("sort", q.order_by.map((o) => `${label(q.table, o.replace(/^-/, ""))} ${o.startsWith("-") ? "descending" : "ascending"}`).join(", ")));
   }
   out.push(tag("limit", q.limit));
   return h("div", { class: "meta" }, out);
@@ -247,7 +256,8 @@ function renderAnswer(card, answer) {
     queryTags(q),
     ...chart(answer).filter(Boolean),
     table(answer),
-    h("details", {}, h("summary", {}, "SQL"), h("pre", {}, answer.sql)),
+    h("details", {}, h("summary", {}, "MetricFlow SQL"), h("pre", {}, answer.statement)),
+    h("details", {}, h("summary", {}, "SQL run on Trino"), h("pre", {}, answer.sql)),
     h("div", { class: "actions" }, toggle,
       answer.attempts > 1 ? h("span", { class: "muted" }, "The first query was refused and corrected.") : null,
       answer.rows.length >= q.limit ? h("span", { class: "muted" }, `Showing the first ${q.limit} rows.`) : null),
@@ -329,42 +339,57 @@ function runEdited(query) {
 
 function parseFilter(line) {
   const m = line.match(FILTER);
-  if (!m) return { dimension: line, op: "?", value: "" };
+  if (!m) return { field: line, op: "?", value: "" };
   const op = m[2].toUpperCase();
   const value = op.endsWith("IN") ? m[3].split(",").map((v) => v.trim()).filter(Boolean) : m[3].trim();
-  return { dimension: m[1], op, value };
+  return { field: m[1], op, value };
+}
+
+// The group-bys a table offers: each field, and each date or timestamp at each grain.
+function groupOptions(table) {
+  return (tableOf(table)?.fields ?? []).flatMap((f) => {
+    const grains = GRAINS.map((g) => `DATE_TRUNC('${g}', ${f.name})`);
+    if (f.kind === "time") return grains;
+    if (f.kind === "date") return [f.name, ...grains];
+    return [f.name];
+  });
 }
 
 function editor(q, onRun) {
-  const catalog = state.catalog;
-  const groupOptions = [
-    ...GRAINS.map((g) => `metric_time__${g}`),
-    ...catalog.dimensions.filter((d) => d.name !== "metric_time").flatMap((d) => (d.type === "TIME"
-      ? GRAINS.filter((g) => !d.grains?.length || d.grains.includes(g)).map((g) => `${d.name}__${g}`)
-      : [d.name])),
-  ];
-  const metrics = h("select", { multiple: true },
-    catalog.metrics.map((m) => h("option", { value: m.name, selected: q?.metrics.includes(m.name) }, m.label)));
-  const groupBy = h("select", { multiple: true },
-    groupOptions.map((g) => h("option", { value: g, selected: q?.group_by.includes(g) }, `${label(g)} (${g})`)));
-  const filters = h("textarea", { rows: 3, placeholder: "One per line, such as: customer__region IN Europe, Asia Pacific" });
-  filters.value = (q?.filters ?? []).map((f) => `${f.dimension} ${f.op} ${[f.value].flat().join(", ")}`).join("\n");
+  const tables = state.catalog.tables;
+  const chosen = h("select", {}, tables.map((t) => h("option", { value: t.name, selected: q?.table === t.name }, t.label)));
+  const metrics = h("select", { multiple: true });
+  const groupBy = h("select", { multiple: true });
+  const fill = (keep) => {
+    const name = chosen.value;
+    metrics.replaceChildren(...tableOf(name).metrics.map((m) => h("option", { value: m.name, selected: keep?.metrics.includes(m.name) }, m.label)));
+    groupBy.replaceChildren(...groupOptions(name).map((g) => h("option", { value: g, selected: keep?.group_by.includes(g) }, `${label(name, g)} (${g})`)));
+  };
+  chosen.addEventListener("change", () => fill(null));
+  fill(q);
+  const filters = h("textarea", { rows: 3, placeholder: "One per line, such as: customer.region IN Europe, Asia Pacific" });
+  filters.value = (q?.filters ?? []).map((f) => `${f.field} ${f.op} ${[f.value].flat().join(", ")}`).join("\n");
   const start = h("input", { type: "date", value: q?.time_range?.start ?? "" });
   const end = h("input", { type: "date", value: q?.time_range?.end ?? "" });
   const order = h("input", { type: "text", value: (q?.order_by ?? []).join(", "), placeholder: "-revenue" });
   const limit = h("input", { type: "number", min: 1, max: 500, value: q?.limit ?? 200 });
   const chartKind = h("select", {}, ["line", "bar", "table", "number"].map((k) => h("option", { value: k, selected: (q?.chart ?? "line") === k }, k)));
   const read = () => ({
+    table: chosen.value,
     metrics: [...metrics.selectedOptions].map((o) => o.value),
     group_by: [...groupBy.selectedOptions].map((o) => o.value),
     filters: filters.value.split("\n").map((l) => l.trim()).filter(Boolean).map(parseFilter),
-    time_range: start.value || end.value ? { start: start.value || null, end: end.value || null } : null,
+    // The server bounds the first date or timestamp the query groups by, or the table's first, unless the query named one.
+    time_range: start.value || end.value
+      ? { field: q?.table === chosen.value ? q?.time_range?.field ?? null : null, start: start.value || null, end: end.value || null }
+      : null,
     order_by: order.value.split(",").map((o) => o.trim()).filter(Boolean),
     limit: Number(limit.value) || 200,
     chart: chartKind.value,
     explanation: "",
   });
   return h("form", { class: "editor", onsubmit: (e) => { e.preventDefault(); onRun(read()); } },
+    h("label", { class: "wide" }, "Table", chosen),
     h("label", {}, "Metrics", metrics),
     h("label", {}, "Group by", groupBy),
     h("label", { class: "wide" }, "Filters", filters),
@@ -378,7 +403,18 @@ function editor(q, onRun) {
 
 function buildQuery() {
   $("welcome").hidden = true;
-  const start = { metrics: ["revenue"], group_by: ["metric_time__month"], filters: [], time_range: null, order_by: [], limit: 200, chart: "line" };
+  const first = state.catalog.tables.find((t) => t.metrics.some((m) => m.name === "revenue")) ?? state.catalog.tables[0];
+  const time = first.fields.find((f) => f.kind === "time" || f.kind === "date");
+  const start = {
+    table: first.name,
+    metrics: [first.metrics.find((m) => m.name === "revenue")?.name ?? first.metrics[0].name],
+    group_by: time ? [`DATE_TRUNC('month', ${time.name})`] : [],
+    filters: [],
+    time_range: null,
+    order_by: [],
+    limit: 200,
+    chart: "line",
+  };
   const card = h("div", { class: "card answer" }, h("h2", {}, "Build a query"), editor(start, (q) => runEdited(q)));
   $("thread").append(h("div", { class: "turn" }, card));
   reveal(card);
@@ -391,12 +427,21 @@ function buildQuery() {
 function renderCatalog() {
   const term = $("catalog-filter").value.trim().toLowerCase();
   const match = (x) => !term || `${x.name} ${x.label} ${x.description}`.toLowerCase().includes(term);
-  $("metric-list").replaceChildren(...state.catalog.metrics.filter(match).map((m) => h("li", {},
-    h("div", {}, h("strong", {}, m.label), " ", h("code", {}, m.name)),
-    h("div", { class: "desc" }, m.description))));
-  $("dimension-list").replaceChildren(...state.catalog.dimensions.filter((d) => d.name !== "metric_time").filter(match).map((d) => h("li", {},
-    h("div", {}, h("strong", {}, d.label), " ", h("code", {}, d.name)),
-    h("div", { class: "desc" }, [d.description, d.values?.length ? `Values: ${d.values.join(", ")}` : ""].filter(Boolean).join(" ")))));
+  const item = (x, extra = "") => h("li", {},
+    h("div", {}, h("strong", {}, x.label), " ", h("code", {}, x.name)),
+    h("div", { class: "desc" }, [x.description, extra].filter(Boolean).join(" ")));
+  $("catalog-tables").replaceChildren(...state.catalog.tables.flatMap((t) => {
+    const metrics = t.metrics.filter(match);
+    const fields = t.fields.filter(match);
+    if (!metrics.length && !fields.length && !match(t)) return [];
+    return [
+      h("h2", {}, t.label, " ", h("code", {}, t.name)),
+      h("h3", {}, "Metrics"),
+      h("ul", { class: "defs" }, metrics.map((m) => item(m))),
+      h("h3", {}, "Fields"),
+      h("ul", { class: "defs" }, fields.map((f) => item(f, f.values?.length ? `Values: ${f.values.join(", ")}` : ""))),
+    ];
+  }));
 }
 
 async function start() {
@@ -426,10 +471,11 @@ async function start() {
     state.catalog = await api("api/catalog");
   } catch (err) {
     $("notice").hidden = false;
-    $("notice").textContent = `The semantic layer cannot be read: ${err.message}`;
+    $("notice").textContent = err.message;
     return;
   }
-  $("subtitle").textContent = `Semantic project ${state.catalog.semantic_project}, ${state.catalog.metrics.length} metrics`
+  const metricCount = state.catalog.tables.reduce((n, t) => n + t.metrics.length, 0);
+  $("subtitle").textContent = `Semantic project ${state.catalog.semantic_project}, ${metricCount} metrics in ${state.catalog.tables.length} tables`
     + (state.catalog.llm.model ? `, questions translated by ${state.catalog.llm.model}` : "");
   if (!state.catalog.llm.configured) {
     $("notice").hidden = false;

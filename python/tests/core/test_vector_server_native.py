@@ -886,6 +886,25 @@ def test_a_read_with_a_timeout_that_cannot_reach_the_server_raises(
     assert _RdrsStandIn.requests == []
 
 
+def test_a_read_with_a_timeout_that_is_refused_names_the_sql_client(
+    server, monkeypatch
+):
+    rest = online_store_rest_client._get_instance()
+    monkeypatch.setattr(
+        rest, "_native_client", lambda: _Unreachable(ConnectionError("refused"))
+    )
+
+    with pytest.raises(requests.exceptions.ConnectionError) as e_info:
+        server._get_feature_vector(
+            entry={"id": 3},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+            timeout=5,
+        )
+    assert "force_sql_client=True" in str(e_info.value)
+
+
 def test_a_read_without_a_timeout_that_cannot_reach_the_server_tries_urllib3(
     server, monkeypatch
 ):
