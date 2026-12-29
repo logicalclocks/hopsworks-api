@@ -294,12 +294,20 @@ class OnlineIngestion:
 
                 # Check if the timeout has been reached (if timeout is 0 we will wait indefinitely)
                 if timeout_delta != timedelta(0) and datetime.now() >= timeout_time:
-                    warnings.warn(
-                        f"Timeout of {timeout_delta} was exceeded while waiting for online ingestion completion. "
-                        "Records the online feature store refused, for example over the project's storage quota, "
-                        "are listed by get_failures().",
-                        stacklevel=1,
-                    )
+                    message = f"Timeout of {timeout_delta} was exceeded while waiting for online ingestion completion. "
+                    if rows_processed == 0:
+                        message += (
+                            "No row has been counted yet: the project's online storage quota may be used up, "
+                            "or the online ingestion service may be down or behind. "
+                            "get_failures() lists the records the online feature store refused; "
+                            "if it stays empty, contact your administrator."
+                        )
+                    else:
+                        message += (
+                            "Records the online feature store refused, for example over the project's storage quota, "
+                            "are listed by get_failures()."
+                        )
+                    warnings.warn(message, stacklevel=1)
                     break
 
                 # Sleep for the specified period in seconds

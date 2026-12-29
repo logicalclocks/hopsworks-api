@@ -424,7 +424,12 @@ class TestARunOverProduction:
             [summary("a", 1), summary("b", 2)], {"a": detail(), "b": detail()}
         )
         result = _run_sample(
-            FakeClient(), session, "https://h", 1, sample_run(), with_judge(StubJudge())
+            FakeClient(),
+            session,
+            "https://h",
+            1,
+            sample_run(),
+            with_judge(StubJudge(criterion="supported")),
         )
         assert {t.task_id for t in result.trials} == {"a", "b"}
         assert result.status == "SUCCEEDED"
@@ -783,6 +788,129 @@ class TestTheWindowIsTheServersJob:
         assert result.status == "FAILED"
         assert "could be read" in result.error_message
         assert result.processed_through_ms is None
+
+    def test_a_window_no_check_could_grade_fails_and_says_why(self):
+        # A judge without a key graded nothing; reported SUCCEEDED the run read as one with
+        # nothing to grade, and the watermark moved over the traffic nobody graded.
+        class NoKey:
+            def __call__(self, prompt: str) -> str:
+                raise RuntimeError("no API key for the openai judge")
+
+        summaries = [summary("a", 2), summary("b", 1)]
+        traces = {
+            trace_id: {"trace_id": trace_id, "tool_calls": [], "tool_error_count": 0}
+            for trace_id in ("a", "b")
+        }
+        session = FakeSession(summaries, {"a": detail(), "b": detail()}, count=3)
+        result = _run_sample(
+            FakeClient(traces),
+            session,
+            "https://h",
+            1,
+            sample_run(nTrials=2),
+            with_judge(NoKey()),
+        )
+
+        assert [t.status for t in result.trials] == [TrialStatus.EVALUATOR_ERROR] * 2
+        assert result.status == "FAILED"
+        assert result.error_message.startswith(
+            "none of the 2 conversations could be graded: "
+        )
+        assert "no API key for the openai judge" in result.error_message
+        assert result.processed_through_ms is None
+
+    def test_a_window_whose_checks_had_nothing_to_judge_is_a_success(self):
+        # A check scoped to a tool the conversations did not call ran and found nothing to grade; failing the run
+        # for it kept the watermark, and the same conversations were picked again on every run.
+        spec = json.dumps(
+            [
+                {
+                    "type": "tool_latency",
+                    "name": "fast_search",
+                    "max_ms": 1000,
+                    "tool": "search",
+                }
+            ]
+        )
+        summaries = [summary("a", 2), summary("b", 1)]
+        traces = {
+            trace_id: {"trace_id": trace_id, "tool_calls": [], "tool_error_count": 0}
+            for trace_id in ("a", "b")
+        }
+        session = FakeSession(summaries, {"a": detail(), "b": detail()}, count=3)
+        result = _run_sample(
+            FakeClient(traces),
+            session,
+            "https://h",
+            1,
+            sample_run(nTrials=2),
+            _evaluators_for({"sampleEvaluators": spec}),
+        )
+
+        assert result.status == "SUCCEEDED"
+        assert result.error_message == ""
+        assert result.processed_through_ms is not None
+
+    def test_a_conversation_the_judge_cannot_grade_does_not_hold_the_window(self):
+        # The judge answers, but never with a verdict on the oldest conversation; failing the run for it kept the
+        # watermark, and a monitor sampling one conversation graded the same one on every run.
+        class NoVerdictOnThePoem:
+            def __call__(self, prompt: str) -> str:
+                if "a poem" in prompt:
+                    return "I cannot grade this."
+                return StubJudge(criterion="supported")(prompt)
+
+        summaries = [summary("p", 3), summary("b", 1)]
+        traces = {
+            trace_id: {"trace_id": trace_id, "tool_calls": [], "tool_error_count": 0}
+            for trace_id in ("p", "b")
+        }
+        session = FakeSession(
+            summaries, {"p": detail(answer="a poem"), "b": detail()}, count=2
+        )
+        result = _run_sample(
+            FakeClient(traces),
+            session,
+            "https://h",
+            1,
+            sample_run(nTrials=1),
+            with_judge(NoVerdictOnThePoem()),
+        )
+
+        assert [t.status for t in result.trials] == [TrialStatus.EVALUATOR_ERROR]
+        assert result.status == "SUCCEEDED"
+        assert result.processed_through_ms is not None
+
+    def test_a_window_the_checks_graded_in_part_is_a_success(self):
+        # the judge failing on one conversation is that trial's error, not the run's
+        class FailsOnUb40:
+            def __call__(self, prompt: str) -> str:
+                if "UB40" in prompt:
+                    raise RuntimeError("judge call failed")
+                return StubJudge(criterion="supported")(prompt)
+
+        summaries = [summary("a", 2), summary("b", 1)]
+        traces = {
+            trace_id: {"trace_id": trace_id, "tool_calls": [], "tool_error_count": 0}
+            for trace_id in ("a", "b")
+        }
+        session = FakeSession(
+            summaries, {"a": detail(), "b": detail(answer="Bob Marley")}, count=2
+        )
+        result = _run_sample(
+            FakeClient(traces),
+            session,
+            "https://h",
+            1,
+            sample_run(),
+            with_judge(FailsOnUb40()),
+        )
+
+        statuses = [t.status for t in result.trials]
+        assert TrialStatus.EVALUATOR_ERROR in statuses
+        assert TrialStatus.PASSED in statuses
+        assert result.status == "SUCCEEDED"
+        assert result.error_message == ""
 
     def test_an_empty_window_is_still_a_success(self):
         # an agent with no traffic in the window is a normal state, and failing it would page

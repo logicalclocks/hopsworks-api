@@ -543,6 +543,10 @@ AWAITING_REVIEW = "awaiting_review"
 #: judgement never happened, rather than reporting the checks that did run as
 #: the whole answer.
 SKIPPED = "skipped"
+#: Marked next to SKIPPED when the check ran but could not grade this one
+#: conversation, such as a judge reply with no usable verdict.
+#: Another conversation may grade, so a sample run does not fail for it.
+ONE_CONVERSATION = "one_conversation"
 
 
 class SkippedEvaluator:

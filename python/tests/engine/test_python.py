@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 import decimal
+import io
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ from hsfs.client import exceptions
 from hsfs.constructor import query
 from hsfs.constructor.hudi_feature_group_alias import HudiFeatureGroupAlias
 from hsfs.core import data_source as ds
-from hsfs.core import inode, job, online_ingestion
+from hsfs.core import inode, job, kafka_engine, online_ingestion
 from hsfs.core.constants import GE_MAJOR, HAS_GREAT_EXPECTATIONS
 from hsfs.engine import python
 from hsfs.expectation_suite import ExpectationSuite
@@ -2564,6 +2565,55 @@ class TestPython:
             validation_id=None,
             operation="insert",
         )
+
+    def test_iter_dataframe_rows_keeps_python_keyword_column_names(self):
+        # Arrange
+        df = pd.DataFrame({"id": [1, 2], "class": [1.5, 2.5], "from": ["x", "y"]})
+
+        # Act
+        rows = list(python.Engine._iter_dataframe_rows(df))
+
+        # Assert
+        assert rows == [
+            {"id": 1, "class": 1.5, "from": "x"},
+            {"id": 2, "class": 2.5, "from": "y"},
+        ]
+
+    def test_produce_row_kafka_writes_python_keyword_features(self, mocker):
+        # Arrange
+        fastavro = pytest.importorskip("fastavro")
+        schema = {
+            "type": "record",
+            "name": "test_1",
+            "fields": [
+                {"name": "class", "type": ["null", "long"]},
+                {"name": "from", "type": ["null", "double"]},
+            ],
+        }
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=["class"],
+            partition_key=[],
+            time_travel_format="NONE",
+        )
+        fg._online_topic_name = "test_topic"
+        mock_kafka_produce = mocker.patch("hsfs.core.kafka_engine._kafka_produce")
+        writer = kafka_engine._get_encoder_func(json.dumps(schema))
+        df = pd.DataFrame({"class": [7], "from": [1.5]})
+
+        # Act
+        for row in python.Engine._iter_dataframe_rows(df):
+            python.Engine._produce_row_kafka(fg, None, row, {}, {}, writer, None, {})
+
+        # Assert
+        produced = mock_kafka_produce.call_args.kwargs
+        assert produced["key"] == "7"
+        record = fastavro.schemaless_reader(
+            io.BytesIO(produced["encoded_row"]), fastavro.parse_schema(schema)
+        )
+        assert record == {"class": 7, "from": 1.5}
 
     def test_to_arrow_table_pandas(self):
         # Arrange

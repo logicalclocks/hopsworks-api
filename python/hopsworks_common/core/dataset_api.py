@@ -23,6 +23,7 @@ import os
 import posixpath
 import shutil
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, Literal
 
@@ -62,7 +63,8 @@ class DatasetApi:
     DEFAULT_UPLOAD_MAX_CHUNK_RETRIES = 1
 
     DEFAULT_DOWNLOAD_FLOW_CHUNK_SIZE = 1024 * 1024
-    FLOW_PERMANENT_ERRORS = [404, 413, 415, 500, 501]
+    # A 400 refuses the chunk itself, so sending it again cannot succeed.
+    FLOW_PERMANENT_ERRORS = [400, 404, 413, 415, 500, 501]
 
     # Backend error code for DatasetErrorCode.UPLOAD_DISK_SPACE_ERROR (110000 + 55)
     DATASET_ERROR_CODE_UPLOAD_DISK_SPACE = 110055
@@ -214,7 +216,7 @@ class DatasetApi:
 
         Raises:
             hopsworks.client.exceptions.DatasetException:
-                If the destination path already exists and overwrite is not set to `True`, if the upload fails because the HopsFS storage quota is exhausted, or if the cluster upload policy does not permit this user to upload.
+                If the destination path already exists and overwrite is not set to `True`, if the upload fails because the HopsFS storage quota is exhausted, if the cluster upload policy does not permit this user to upload, or if the upload did not complete on the server.
                 With `overwrite=True` the policy is checked before the existing path is removed, so a refusal leaves it untouched.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
@@ -324,6 +326,7 @@ class DatasetApi:
             except Exception:
                 self._log.exception("Failed to initialize progress bar.")
                 self._log.info("Starting upload")
+            completed = False
             with ThreadPoolExecutor(simultaneous_chunks) as executor:
                 all_chunks_processed = False
 
@@ -361,7 +364,7 @@ class DatasetApi:
 
                     try:
                         for future in futures:
-                            future.result()
+                            completed = future.result() or completed
                     except Exception:
                         if pbar:
                             pbar.close()
@@ -369,7 +372,8 @@ class DatasetApi:
 
             if pbar is not None:
                 pbar.close()
-            else:
+            self._check_upload_completed(completed, upload_path, file_name)
+            if pbar is None:
                 self._log.info("Upload finished")
 
     def _upload_chunk(
@@ -389,7 +393,7 @@ class DatasetApi:
         chunk.status = "uploading"
         while True:
             try:
-                self._upload_request(
+                completed = self._upload_request(
                     query_params, upload_path, file_name, chunk.content
                 )
                 break
@@ -421,17 +425,28 @@ class DatasetApi:
 
         if pbar is not None:
             pbar.update(query_params["flowCurrentChunkSize"])
+        return completed
 
     def _get_flow_base_params(self, file_name, num_chunks, size, chunk_size):
         return {
             "templateId": -1,
             "flowChunkSize": chunk_size,
             "flowTotalSize": size,
-            "flowIdentifier": str(size) + "_" + file_name,
+            # Unique per upload, so no other upload of the file, earlier or at the same time, shares its chunks.
+            "flowIdentifier": f"{size}_{file_name}_{uuid.uuid4().hex}",
             "flowFilename": file_name,
             "flowRelativePath": file_name,
-            "flowTotalChunks": num_chunks,
+            # An empty file is sent as one empty chunk.
+            "flowTotalChunks": max(num_chunks, 1),
         }
+
+    @staticmethod
+    def _check_upload_completed(completed: bool, upload_path: str, file_name: str):
+        """Raise when no chunk completed the file: the server lost the upload, for example on a restart."""
+        if not completed:
+            raise DatasetException(
+                f"The upload of {file_name} to {upload_path} did not complete on the server. Upload it again."
+            )
 
     def _assert_upload_allowed(self, destination_path: str) -> None:
         """Refuse an upload the cluster policy will not accept, before anything is removed.
@@ -496,9 +511,24 @@ class DatasetApi:
         path_params = ["project", _client._project_id, "dataset", "upload", path]
 
         # Flow configuration params are sent as form data
-        _client._send_request(
-            "POST", path_params, data=params, files={"file": (file_name, chunk)}
-        )
+        with _client._send_request(
+            "POST",
+            path_params,
+            data=params,
+            files={"file": (file_name, chunk)},
+            stream=True,
+        ) as response:
+            if response.status_code == 202:
+                self._log.warning(
+                    "The server is still assembling %s. It appears in %s once it is complete.",
+                    file_name,
+                    path,
+                )
+                return True
+            # Servers before 201 said that a chunk completed the file only in its message.
+            return response.status_code == 201 or response.json().get(
+                "successMessage", ""
+            ).startswith("Successfuly uploaded")
 
     def _get(self, path: str) -> dict:
         """Get dataset metadata.
@@ -853,10 +883,11 @@ class DatasetApi:
         parquet_length = len(df_parquet)
         num_chunks = math.ceil(parquet_length / self.DEFAULT_FLOW_CHUNK_SIZE)
 
+        file_name = util._feature_group_name(feature_group)
         base_params = self._get_flow_base_params(
-            feature_group, num_chunks, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE
+            file_name, num_chunks, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE
         )
-
+        completed = False
         chunk_number = 1
         for i in range(0, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE):
             query_params = base_params
@@ -865,14 +896,18 @@ class DatasetApi:
             )
             query_params["flowChunkNumber"] = chunk_number
 
-            self._upload_request(
-                query_params,
-                path,
-                util._feature_group_name(feature_group),
-                df_parquet[i : i + self.DEFAULT_FLOW_CHUNK_SIZE],
+            completed = (
+                self._upload_request(
+                    query_params,
+                    path,
+                    file_name,
+                    df_parquet[i : i + self.DEFAULT_FLOW_CHUNK_SIZE],
+                )
+                or completed
             )
 
             chunk_number += 1
+        self._check_upload_completed(completed, path, file_name)
 
     @public
     @usage._method_logger
