@@ -827,7 +827,7 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
 1. **Deploy the chat agent.**
    The chat is an agent deployment of the Hopsworks agent SDK: it holds each member's conversations, traces every turn and records the thumbs a member gives a reply on its trace.
    It works on a question with the system's `llm`, read from `ontology.yaml`, and asks the app, which reads the ontology, for whoever is chatting; while that model cannot be reached, the app's chat answers alone.
-   Its shell runs in its pod as you, the member who deploys it.
+   It reads tables and metrics as the member who asks, and has no shell.
    It is started here and not waited for, since the app's start below takes longer.
    Its name is the one `system.yaml` records for it, and a system that records none yet gets the name `agent_name` in [agent_deployment.py](agent_deployment.py) gives its slug: `<slug>agent` for a slug without dashes, else the slug without them, `agent` and the positions of its dashes joined by `x` (`sales-ontology` gives `salesontologyagent5`), so no two slugs share a name.
    A name longer than 46 characters, the most the deployment's Kubernetes objects take, gives way to the slug's first 29 letters and digits, `agent` and 12 hex digits of the slug's sha256: two long slugs share such a name only when those digits agree.
@@ -863,7 +863,6 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
        tracing={"enabled": True},              # the thumbs are recorded on a turn's trace
        # The conversations only: the agent is given each turn's history as it was written.
        memory=DeploymentMemoryConfig(long_term=False, search=False),
-       # The commands its shell runs share this limit.
        resources=PredictorResources(limits=Resources(cores=None, memory=2048, gpus=None)),
    )
    try:
