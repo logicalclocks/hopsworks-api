@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_8e412babf0efab20_files_ingestion_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-29 14:48 +0000
+            created at 2026-12-29 16:21 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -2702,15 +2702,15 @@
     <p class="run run2"><span class="n"><a id="t2620" href="#t2620">2620</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t2621" href="#t2621">2621</a></span><span class="t">        <span class="nam">recreated</span> <span class="op">=</span> <span class="nam">self</span><span class="op">.</span><span class="nam">_get_feature_logging</span><span class="op">(</span><span class="nam">fv</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t2622" href="#t2622">2622</a></span><span class="t">        <span class="nam">feature_logging</span><span class="op">.</span><span class="nam">_update</span><span class="op">(</span><span class="nam">recreated</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t2623" href="#t2623">2623</a></span><span class="t">        <span class="key">if</span> <span class="nam">was_job</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t2624" href="#t2624">2624</a></span><span class="t">            <span class="com"># The backend drops the logging feature group, not the chunks</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t2625" href="#t2625">2625</a></span><span class="t">            <span class="com"># deployments staged in HopsFS. Left there, the next commit job run</span>&nbsp;</span><span class="r"></span></p>
-    <p class="pln"><span class="n"><a id="t2626" href="#t2626">2626</a></span><span class="t">            <span class="com"># appends pre-delete rows to the group that replaced it.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t2627" href="#t2627">2627</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_discard_staged_chunks</span><span class="op">(</span><span class="nam">fv</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t2628" href="#t2628">2628</a></span><span class="t">        <span class="key">if</span> <span class="nam">recreated</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">and</span> <span class="nam">recreated</span><span class="op">.</span><span class="nam">transport</span> <span class="op">==</span> <span class="str">&quot;job&quot;</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t2629" href="#t2629">2629</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_commit_job</span><span class="op">(</span><span class="nam">fv</span><span class="op">,</span> <span class="nam">recreated</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t2630" href="#t2630">2630</a></span><span class="t">        <span class="key">elif</span> <span class="nam">was_job</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t2631" href="#t2631">2631</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_unschedule_commit_job</span><span class="op">(</span><span class="nam">fv</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t2623" href="#t2623">2623</a></span><span class="t">        <span class="key">if</span> <span class="nam">recreated</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">and</span> <span class="nam">recreated</span><span class="op">.</span><span class="nam">transport</span> <span class="op">==</span> <span class="str">&quot;job&quot;</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t2624" href="#t2624">2624</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_commit_job</span><span class="op">(</span><span class="nam">fv</span><span class="op">,</span> <span class="nam">recreated</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t2625" href="#t2625">2625</a></span><span class="t">        <span class="key">elif</span> <span class="nam">was_job</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t2626" href="#t2626">2626</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_unschedule_commit_job</span><span class="op">(</span><span class="nam">fv</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t2627" href="#t2627">2627</a></span><span class="t">        <span class="key">if</span> <span class="nam">was_job</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t2628" href="#t2628">2628</a></span><span class="t">            <span class="com"># The backend drops the logging feature group, not the chunks</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t2629" href="#t2629">2629</a></span><span class="t">            <span class="com"># deployments staged in HopsFS. Left there, the next commit job run</span>&nbsp;</span><span class="r"></span></p>
+    <p class="pln"><span class="n"><a id="t2630" href="#t2630">2630</a></span><span class="t">            <span class="com"># appends pre-delete rows to the group that replaced it.</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t2631" href="#t2631">2631</a></span><span class="t">            <span class="nam">self</span><span class="op">.</span><span class="nam">_discard_staged_chunks</span><span class="op">(</span><span class="nam">fv</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t2632" href="#t2632">2632</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t2633" href="#t2633">2633</a></span><span class="t">    <span class="key">def</span> <span class="nam">_discard_staged_chunks</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">fv</span><span class="op">)</span> <span class="op">-&gt;</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t2634" href="#t2634">2634</a></span><span class="t">        <span class="str">&quot;&quot;&quot;Drop the job transport&#x27;s staged chunks for the view, claimed or not.</span>&nbsp;</span><span class="r"></span></p>
@@ -2751,7 +2751,7 @@
             <a class="nav" href="z_8e412babf0efab20_files_ingestion_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.18.0">coverage.py v7.18.0</a>,
-            created at 2026-12-29 14:48 +0000
+            created at 2026-12-29 16:21 +0000
         </p>
     </div>
 </footer>
