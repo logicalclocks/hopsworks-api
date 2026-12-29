@@ -224,6 +224,18 @@ def test_create_refuses_a_spark_application_of_another_kind(job_api):
     job_api.create_job.assert_not_called()
 
 
+@pytest.mark.parametrize("command", ["create", "deploy"])
+def test_docker_is_not_a_job_type(job_api, command):
+    args = ["--app-path", "a.py"] if command == "create" else ["Resources/a.py"]
+    result = _invoke(command, "ingest", *args, "--type", "docker")
+    assert result.exit_code == 2
+    # Click before 8.2 lists the choices in capitals
+    assert "'docker' is not one of 'python', 'pyspark', 'spark'" in (
+        result.output.casefold()
+    )
+    job_api.get_configuration.assert_not_called()
+
+
 def test_create_passes_the_description(job_api):
     result = _invoke(
         "create",

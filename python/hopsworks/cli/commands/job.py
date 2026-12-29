@@ -273,7 +273,7 @@ def _size(
     if "resourceConfig" not in config:
         if named:
             raise click.UsageError(
-                "--cores, --memory and --gpus size a Python or Docker job; "
+                "--cores, --memory and --gpus size a Python job; "
                 "a Spark job is sized by its spark.* settings."
             )
         return
@@ -292,19 +292,19 @@ def _resource_options(command: Any) -> Any:
                 "--cores",
                 type=click.FloatRange(min=0, min_open=True),
                 default=None,
-                help="CPU cores of a Python or Docker job. When omitted, an existing job keeps its own.",
+                help="CPU cores of a Python job. When omitted, an existing job keeps its own.",
             ),
             click.option(
                 "--memory",
                 type=click.IntRange(min=1),
                 default=None,
-                help="Memory in MB of a Python or Docker job. When omitted, an existing job keeps its own.",
+                help="Memory in MB of a Python job. When omitted, an existing job keeps its own.",
             ),
             click.option(
                 "--gpus",
                 type=click.IntRange(min=0),
                 default=None,
-                help="GPUs of a Python or Docker job. When omitted, an existing job keeps its own.",
+                help="GPUs of a Python job. When omitted, an existing job keeps its own.",
             ),
         )
     ):
@@ -317,7 +317,7 @@ def _resource_options(command: Any) -> Any:
 @click.option(
     "--type",
     "job_type",
-    type=click.Choice(["PYTHON", "PYSPARK", "SPARK", "DOCKER"], case_sensitive=False),
+    type=click.Choice(["PYTHON", "PYSPARK", "SPARK"], case_sensitive=False),
     required=True,
     help="Job type.",
 )
@@ -357,15 +357,15 @@ def job_create(
     Args:
         ctx: Click context.
         name: Job name.
-        job_type: One of ``PYTHON``/``PYSPARK``/``SPARK``/``DOCKER``.
+        job_type: One of ``PYTHON``/``PYSPARK``/``SPARK``.
         app_path: HopsFS path to the script or JAR.
         environment: Python environment the job runs in; the type's default when omitted.
         main_class: JVM entry class for a Spark JAR.
         app_args: Optional argument string passed to the job.
         description: Optional free-form description.
-        cores: CPU cores of a Python or Docker job.
-        memory: Memory in MB of a Python or Docker job.
-        gpus: GPUs of a Python or Docker job.
+        cores: CPU cores of a Python job.
+        memory: Memory in MB of a Python job.
+        gpus: GPUs of a Python job.
     """
     project = session.get_project(ctx)
     api = project.get_job_api()
@@ -389,7 +389,7 @@ def job_create(
 @click.option(
     "--type",
     "job_type",
-    type=click.Choice(["PYTHON", "PYSPARK", "SPARK", "DOCKER"], case_sensitive=False),
+    type=click.Choice(["PYTHON", "PYSPARK", "SPARK"], case_sensitive=False),
     default="PYTHON",
     show_default=True,
     help="Job type.",
@@ -464,7 +464,7 @@ def job_deploy(
         ctx: Click context.
         name: Job name (created or updated).
         script: Local file to upload, or an existing HopsFS path.
-        job_type: One of PYTHON/PYSPARK/SPARK/DOCKER.
+        job_type: One of PYTHON/PYSPARK/SPARK.
         environment: Python environment name; the type default if omitted.
         main_class: JVM entry class for a Spark JAR.
         app_args: Argument string passed to the job.
@@ -475,9 +475,9 @@ def job_deploy(
         overwrite: Overwrite an existing uploaded script.
         description: Free-form description of the job.
         llm: The model of the project's LLM gateway the job's code gets, or None to keep an existing job's and have a new one follow the project default.
-        cores: CPU cores of a Python or Docker job.
-        memory: Memory in MB of a Python or Docker job.
-        gpus: GPUs of a Python or Docker job.
+        cores: CPU cores of a Python job.
+        memory: Memory in MB of a Python job.
+        gpus: GPUs of a Python job.
     """
     project = session.get_project(ctx)
     api = project.get_job_api()

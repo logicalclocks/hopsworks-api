@@ -1080,6 +1080,13 @@ class TestValidateJobConf:
         with pytest.raises(JobException):
             util._validate_job_conf({"type": "pythonJobConfiguration"}, "proj")
 
+    def test_docker_job_configuration_is_left_to_the_backend(self):
+        # Docker jobs were removed: asking for appPath here would hide the
+        # backend's refusal, which tells the user to create a Python job.
+        config = {"type": "dockerJobConfiguration", "imagePath": "alpine"}
+
+        assert util._validate_job_conf(config, "proj") is config
+
 
 class TestVerifyAttributeKeyNames:
     class _FeatureGroupStub:
