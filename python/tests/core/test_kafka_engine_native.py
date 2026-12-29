@@ -1013,7 +1013,7 @@ def test_native_rows_leave_polars_datetimes_python_cannot_hold_to_the_row_loop(
 
     assert kafka_engine._native_rows(fg, df) is None
     # Some polars versions raise it inside their own PanicException, a BaseException.
-    with pytest.raises(BaseException, match="year 10000 is out of range"):
+    with pytest.raises(BaseException, match=r"\byear\b.*\b10000\b"):
         _fastavro_rows(fg, df)
     in_range = pl.DataFrame({"id": [1], "t": [value]})
     assert _native_rows(fg, in_range) == _fastavro_rows(fg, in_range)

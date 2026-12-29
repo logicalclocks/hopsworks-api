@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import queue
 import signal
 import threading
 import time
@@ -303,6 +304,91 @@ def _vector_server(rdrs, monkeypatch, view_features):
         default_client="rest",
     )
     return server
+
+
+@pytest.mark.parametrize("native_reads", [True, False], ids=["native", "python"])
+def test_logout_closes_rondb_connections(rdrs, monkeypatch, native_reads):
+    import hopsworks
+
+    closed = queue.Queue()
+    finish = _RdrsStandIn.finish
+
+    def record_disconnect(handler):
+        try:
+            finish(handler)
+        finally:
+            closed.put(handler.client_address)
+
+    monkeypatch.setattr(_RdrsStandIn, "finish", record_disconnect)
+    monkeypatch.setattr(
+        online_store_rest_client.OnlineStoreRestClientSingleton,
+        "_DEFAULT_ONLINE_STORE_REST_CLIENT_MAX_CONNECTIONS",
+        1,
+    )
+    server = _vector_server(rdrs, monkeypatch, FEATURES)
+    if not native_reads:
+        monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "read")
+
+    # Retain the traceback through logout, as a caller handling a failed read can.
+    with pytest.raises(RestAPIError) as failure:
+        server._get_feature_vector(
+            entry={"id": 503},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+        )
+    previous = online_store_rest_client._get_instance()
+    assert (previous._native is not None) == native_reads
+    assert closed.empty()
+    hopsworks.logout()
+
+    assert failure.value.response.status_code == 503
+    assert online_store_rest_client._online_store_rest_client is None
+    expected = 2 if native_reads else 1
+    assert len({closed.get(timeout=5) for _ in range(expected)}) == expected
+    hopsworks.logout()
+
+    online_store_rest_client._init_or_reset_online_store_rest_client(
+        optional_config={"api_key": "new-key", "use_ssl": False, "verify_certs": False}
+    )
+    assert online_store_rest_client._get_instance() is not previous
+    hopsworks.logout()
+    assert closed.get(timeout=5)
+
+
+@pytest.mark.parametrize("native_reads", [True, False], ids=["native", "python"])
+def test_a_read_in_flight_finishes_after_logout(server, monkeypatch, native_reads):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import hopsworks
+
+    received = threading.Event()
+    reply = threading.Event()
+    post = _RdrsStandIn.do_POST
+
+    def wait_for_logout(handler):
+        received.set()
+        if reply.wait(timeout=5):
+            post(handler)
+
+    monkeypatch.setattr(_RdrsStandIn, "do_POST", wait_for_logout)
+    if not native_reads:
+        monkeypatch.setenv("HOPSWORKS_DISABLE_NATIVE", "read")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        read = executor.submit(
+            server._get_feature_vector,
+            entry={"id": 3},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+            timeout=10,
+        )
+        try:
+            assert received.wait(timeout=5)
+            hopsworks.logout()
+        finally:
+            reply.set()
+        assert read.result(timeout=5)[0] == 3
 
 
 def _record_native_reads(server, monkeypatch):

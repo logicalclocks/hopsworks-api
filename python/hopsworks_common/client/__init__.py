@@ -83,6 +83,9 @@ def _stop() -> None:
         istio._client._close()
     if istio is not None:
         istio._client = None
+    online_store = sys.modules.get("hopsworks_common.client.online_store_rest_client")
+    if online_store is not None:
+        online_store._stop()
     # The serving defaults belong to the connection that loaded them; the next
     # connection reloads them on first use instead of reading the old cluster's.
     global _kserve_installed, _serving_num_instances_limits, _knative_domain
