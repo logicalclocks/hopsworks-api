@@ -192,10 +192,34 @@ class SupersetApi:
                 method, url, json=json_data, headers=headers, params=params, timeout=60
             )
 
-        resp.raise_for_status()
+        self._raise_for_status(resp)
         if resp.status_code == 204:
             return {}
         return resp.json()
+
+    def _raise_for_status(self, resp: requests.Response) -> None:
+        """Raise for an error status, with the reason Superset gives in the response body."""
+        try:
+            resp.raise_for_status()
+        except requests.HTTPError as err:
+            reason = self._error_reason(resp)
+            if not reason:
+                raise
+            raise requests.HTTPError(f"{err}. {reason}", response=resp) from err
+
+    @staticmethod
+    def _error_reason(resp: requests.Response) -> str | None:
+        """The "message" of a Superset error, which is a text or the reasons by field."""
+        try:
+            message = resp.json()["message"]
+        except (ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(message, dict):
+            return message
+        return "; ".join(
+            f"{field}: {', '.join(reasons) if isinstance(reasons, list) else reasons}"
+            for field, reasons in message.items()
+        )
 
     # ------------------------------------------------------------------ #
     #  Databases                                                          #
