@@ -38,9 +38,7 @@ def _tools_and_patches(order):
 
     conn = SimpleNamespace(host="h", port=443, api_key_value="k", _engine="python")
     patches = (
-        mock.patch(
-            "hopsworks.mcp.tools.project.client._get_connection", return_value=conn
-        ),
+        mock.patch("hopsworks_common.client._get_connection", return_value=conn),
         mock.patch("hopsworks.mcp.tools.project.hopsworks.login", side_effect=login),
     )
     return ProjectTools(mock.MagicMock()), patches
@@ -119,7 +117,7 @@ def test_a_project_switch_reads_the_connection_under_the_lock():
     with (
         patches[1],
         mock.patch(
-            "hopsworks.mcp.tools.project.client._get_connection",
+            "hopsworks_common.client._get_connection",
             side_effect=current_connection,
         ),
     ):

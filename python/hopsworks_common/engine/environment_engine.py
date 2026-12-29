@@ -66,7 +66,10 @@ class EnvironmentEngine:
         )
 
     def _await_environment_command(
-        self, environment_name, timeout: float | None = None
+        self,
+        environment_name,
+        timeout: float | None = None,
+        raise_on_failure: bool = True,
     ):
         self._await_command(
             lambda request_timeout: self._poll_commands_environment(
@@ -74,6 +77,7 @@ class EnvironmentEngine:
             ),
             f"environment '{environment_name}'",
             timeout,
+            raise_on_failure,
         )
 
     def _await_custom_command(
@@ -85,12 +89,19 @@ class EnvironmentEngine:
             timeout,
         )
 
-    def _await_command(self, poll, description, timeout: float | None = None):
+    def _await_command(
+        self,
+        poll,
+        description,
+        timeout: float | None = None,
+        raise_on_failure: bool = True,
+    ):
         """Poll until the command reaches a final status, the artifact is gone, or time runs out.
 
         A missing artifact ends the wait rather than failing it: an uninstall whose library has already been removed is done, not broken.
         The same goes for an artifact that carries no commands at all, which is how the backend reports that nothing is in flight.
         Those cases were always handled; a command that stalls in ONGOING was not, which is what the deadline is for.
+        With `raise_on_failure` false, a failed command ends the wait without raising: a wait before submitting an operation must not fail on an earlier operation's failure.
         """
         timeout = self.AWAIT_COMMAND_TIMEOUT if timeout is None else timeout
         deadline = time.monotonic() + timeout
@@ -107,7 +118,11 @@ class EnvironmentEngine:
                     "running, or it may have stopped without reporting a final status: check "
                     "the environment page in the UI, where the command and its state are shown."
                 )
-            if not commands or self._is_final_status(commands[0]):
+            if not commands:
+                return
+            if not raise_on_failure and commands[0].status == "FAILED":
+                return
+            if self._is_final_status(commands[0]):
                 return
             interval = min(
                 self.POLL_INTERVAL,

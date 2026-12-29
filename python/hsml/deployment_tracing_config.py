@@ -87,7 +87,7 @@ class DeploymentTracingConfig:
     @public
     def describe(self):
         """Print a JSON description of the tracing configuration."""
-        util.pretty_print(self)
+        util._pretty_print(self)
 
     @classmethod
     def _validate_otel_tracing_storage(cls, otel_tracing_storage: str | None):

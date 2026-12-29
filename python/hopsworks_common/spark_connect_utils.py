@@ -13,11 +13,24 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-"""Utilities for detecting Spark Connect (thin gRPC client) sessions."""
+"""Utilities for requiring PySpark and for detecting Spark Connect (thin gRPC client) sessions."""
 
 from __future__ import annotations
 
+import importlib.util
 import os
+
+from hopsworks_common.client.exceptions import FeatureStoreException
+
+
+def _require_pyspark(engine_type: str) -> None:
+    """Raise a `FeatureStoreException` if the engine is a Spark one and PySpark is not installed."""
+    spark_types = ("spark", "spark-no-metastore", "spark-delta")
+    if engine_type in spark_types and importlib.util.find_spec("pyspark") is None:
+        raise FeatureStoreException(
+            f"The '{engine_type}' engine needs PySpark, which is not installed. "
+            "Install PySpark, or log in with engine='python'."
+        )
 
 
 def _is_spark_connect_env() -> bool:

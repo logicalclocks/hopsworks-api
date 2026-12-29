@@ -31,6 +31,8 @@ from hopsworks_common.client.exceptions import (
     HopsworksSSLClientError,
     ProjectException,
     RestAPIError,
+    _ProjectLookupError,
+    _ProjectNotChosenError,
 )
 from hopsworks_common.constants import CLIENT
 
@@ -348,8 +350,8 @@ def login(
             api_key = Path(api_key_file).read_text()
         else:
             raise OSError(f"Could not find api key file on path: {api_key_file}")
-    # If user connected to Hopsworks SaaS, and the cached .hw_api_key exists, then use it.
-    elif os.path.exists(api_key_path) and is_saas:
+    # If user connected to Hopsworks SaaS without HOPSWORKS_API_KEY, and the cached .hw_api_key exists, then use it.
+    elif api_key is None and os.path.exists(api_key_path) and is_saas:
         try:
             _hw_connection = _hw_connection(
                 host=host,
@@ -369,17 +371,32 @@ def login(
             )
             _initialize_module_apis()
             return _connected_project
-        except RestAPIError:
-            logout()
-            # API Key may be invalid, have the user supply it again
-            os.remove(api_key_path)
+        except RestAPIError as e:
+            if (
+                e.response.status_code == RestAPIError.STATUS_CODE_UNAUTHORIZED
+                or e.error_code == 320004
+            ):
+                print(
+                    'The saved API key is invalid or lacks the "PROJECT" scope, enter a new one.'
+                )
+                logout()
+                os.remove(api_key_path)
+            elif isinstance(e, ProjectException):
+                # Only the project lookup failed: keep the connection, so the caller can create or list projects.
+                raise
+            else:
+                logout()
+                raise
         except SSLError as ssl_e:
             logout()
             _handle_ssl_errors(ssl_e)
 
     if api_key is None and is_saas:
         print("Copy your API Key (first register/login at https://run.hopsworks.ai)")
-        api_key = getpass.getpass(prompt="\nPaste it here: ")
+        try:
+            api_key = getpass.getpass(prompt="\nPaste it here: ")
+        except EOFError:
+            raise EOFError(_no_api_key_message(host)) from None
 
         # If api key was provided as input, save the API key locally on disk to avoid users having to enter it again in the same environment
         Path(os.path.dirname(api_key_path)).mkdir(parents=True, exist_ok=True)
@@ -388,6 +405,9 @@ def login(
         )
         with open(descriptor, "w") as fh:
             fh.write(api_key.strip())
+
+    if api_key is None:
+        raise ValueError(_no_api_key_message(host))
 
     try:
         _hw_connection = _hw_connection(
@@ -402,9 +422,12 @@ def login(
         _connected_project = _prompt_project(_hw_connection, project, is_saas)
         if _connected_project:
             _set_active_project(_connected_project)
-    except RestAPIError as hw_e:
+    except ProjectException:
+        # Only the project lookup failed: keep the connection, so the caller can create or list projects.
+        raise
+    except RestAPIError:
         logout()
-        raise hw_e
+        raise
     except SSLError as ssl_e:
         logout()
         _handle_ssl_errors(ssl_e)
@@ -418,6 +441,14 @@ def login(
 
     _initialize_module_apis()
     return _connected_project
+
+
+def _no_api_key_message(host: str) -> str:
+    return (
+        f"No API key given for {host}. Pass api_key_value or api_key_file to hopsworks.login(), "
+        "or set the HOPSWORKS_API_KEY environment variable. "
+        "You can create an API key in the Hopsworks UI under Account settings > API keys."
+    )
 
 
 def _handle_ssl_errors(ssl_e):
@@ -476,9 +507,16 @@ def _prompt_project(valid_connection, project, is_saas):
             for index in range(len(saas_projects)):
                 print("\t (" + str(index + 1) + ") " + saas_projects[index].name)
             while True:
-                project_index = input(
-                    "\nEnter number corresponding to the project to use: "
-                )
+                try:
+                    project_index = input(
+                        "\nEnter number corresponding to the project to use: "
+                    )
+                except EOFError:
+                    names = ", ".join(p.name for p in saas_projects)
+                    raise _ProjectNotChosenError(
+                        f"Several projects are available ({names}), and there is no terminal to choose one in. "
+                        "Name the project with hopsworks.login(project=...) or the HOPSWORKS_PROJECT environment variable."
+                    ) from None
                 # Handle invalid input type
                 try:
                     project_index = int(project_index)
@@ -501,6 +539,9 @@ def _prompt_project(valid_connection, project, is_saas):
         try:
             return valid_connection._project_api._get_project(project)
         except RestAPIError as x:
+            # Only a 404 means the project does not exist; a refused key or a missing membership must keep the server's reason.
+            if x.response.status_code != RestAPIError.STATUS_CODE_NOT_FOUND:
+                raise _ProjectLookupError(x.url, x.response) from x
             raise ProjectException(f"Could not find project {project}") from x
 
 
@@ -513,6 +554,7 @@ def logout():
     global _env_vars_api
     global _users_api
     global _costs_api
+    global _connected_project
 
     if _is_connection_active():
         _hw_connection._close()
@@ -523,6 +565,7 @@ def logout():
     _env_vars_api = None
     _users_api = None
     _costs_api = None
+    _connected_project = None
     _hw_connection = _make_connection
 
 

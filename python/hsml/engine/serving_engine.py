@@ -1787,9 +1787,14 @@ class ServingEngine:
                 raise ModelServingException(
                     f"Inference inputs is missing one or more keys. Required keys are [{', '.join(required_keys)}]."
                 )
-        elif not recursive_call or (api_protocol == IE.API_PROTOCOL_GRPC):
-            # if it is the first call to this method, inputs have an invalid type/format
+        elif api_protocol == IE.API_PROTOCOL_GRPC:
             # if GRPC protocol is used, only Dict type is valid for the input values
+            raise ModelServingException(
+                "Inference inputs for deployments with gRPC protocol enabled must be a dictionary, "
+                "or a list of dictionaries, with the keys [name, shape, datatype, data]."
+            )
+        elif not recursive_call:
+            # if it is the first call to this method, inputs have an invalid type/format
             raise ModelServingException(
                 "Inference inputs type is not valid. Supported types are dictionary and list."
             )
