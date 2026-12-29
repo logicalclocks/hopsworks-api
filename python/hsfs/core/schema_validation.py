@@ -191,6 +191,8 @@ class PandasValidator(DataFrameValidator):
         string_columns = self._get_string_columns(df)
         for col in string_columns:
             currentmax = df[col].str.len().max()
+            # pd.NA for a string column with no value
+            currentmax = 0 if pd.isna(currentmax) else currentmax
             col_max_len = (
                 self._get_online_varchar_length(
                     self._get_feature_from_list(col, feature_group.columns)
@@ -228,6 +230,8 @@ class PolarsValidator(DataFrameValidator):
         # Check string lengths
         for col in df.select(pl.col(pl.String)).columns:
             currentmax = df[col].str.len_chars().max()
+            # None for a column with no value
+            currentmax = 0 if currentmax is None else currentmax
             col_max_len = (
                 self._get_online_varchar_length(
                     self._get_feature_from_list(col, feature_group.columns)

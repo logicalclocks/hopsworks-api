@@ -223,6 +223,25 @@ class BaseDataFrameTest:
         "online_enabled",
         [True, False],
     )
+    def test_string_column_without_values(self, online_enabled, df, feature_group_data):
+        # Arrange
+        self._update_online_enabled(feature_group_data, online_enabled)
+        for row in range(3):
+            df = self._modify_row(df, row, string_col=None)
+
+        # Act
+        df_features = DataFrameValidator()._validate_schema(
+            feature_group_data, df, feature_group_data.columns
+        )
+
+        # Assert
+        expected = "varchar(200)" if online_enabled else None
+        assert df_features[2].online_type == expected
+
+    @pytest.mark.parametrize(
+        "online_enabled",
+        [True, False],
+    )
     def test_string_with_features(self, online_enabled, df, feature_group_data):
         # Arrange
         # test with feature group with explicit features
