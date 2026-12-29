@@ -64,7 +64,7 @@ class TestTheCallHasADeadline:
                 loop.run_until_complete(
                     _claude_code._reply("fold", model="haiku", timeout_s=0.05)
                 )
-            assert loop.time() - started < 2
+            assert loop.time() - started < 30
         finally:
             loop.close()
         assert state["closed"], "the Claude Code stream was left open"

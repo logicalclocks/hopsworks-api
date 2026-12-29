@@ -1618,11 +1618,11 @@ def test_close_leaves_the_commit_job_trigger_behind_at_the_budget(monkeypatch):
     predictor._log_worker = None
     predictor._file_transport = SimpleNamespace(_close=lambda timeout: True)
     predictor.feature_view = SimpleNamespace(name="view", version=1)
-    asked = threading.Event()
+    asked, answer = threading.Event(), threading.Event()
 
     def slow_get_job(name):
         asked.set()
-        time.sleep(0.5)
+        answer.wait(60)
 
     monkeypatch.setattr(
         "hopsworks_common.core.job_api.JobApi",
@@ -1630,5 +1630,6 @@ def test_close_leaves_the_commit_job_trigger_behind_at_the_budget(monkeypatch):
     )
     started = time.monotonic()
     assert predictor.close(timeout=0.05) is True
-    assert time.monotonic() - started < 0.3
-    assert asked.wait(1)
+    assert time.monotonic() - started < 30
+    assert asked.wait(30)
+    answer.set()

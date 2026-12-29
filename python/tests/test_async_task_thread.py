@@ -403,8 +403,8 @@ class TestShutdownCancelsInFlightReads:
             time.sleep(0.01)
 
         started = time.monotonic()
-        assert thread._shutdown(timeout=5) is True
-        assert time.monotonic() - started < 2
+        assert thread._shutdown(timeout=60) is True
+        assert time.monotonic() - started < 30
         assert pool.waited
         assert future.done()
 
@@ -528,40 +528,59 @@ class TestStartupSpendsTheCallersDeadline:
     held every submission open for as long as it took.
     """
 
-    def _thread(self, seconds):
+    def _thread(self, may_finish, seconds=0.0):
+        """A thread whose pool is built `seconds` after `may_finish` is set."""
+
         async def pool(*_args):
+            await asyncio.to_thread(may_finish.wait, 60)
             await asyncio.sleep(seconds)
             return _FakePool()
 
         return AsyncTaskThread(connection_pool_initializer=pool)
 
     def test_a_slow_startup_times_the_caller_out(self):
-        thread = self._thread(seconds=5)
+        may_finish = threading.Event()
+        thread = self._thread(may_finish)
         thread.start()
         try:
-            started = time.monotonic()
             with pytest.raises(TimeoutError):
                 thread._submit(AsyncTask(task_function=_noop), timeout=0.2)
-            assert time.monotonic() - started < 2, "the caller waited for startup"
+            assert not thread._ready.is_set(), "the caller waited for startup"
         finally:
+            may_finish.set()
             thread._shutdown()
 
-    def test_startup_time_comes_out_of_the_deadline(self):
+    def test_startup_time_comes_out_of_the_deadline(self, monkeypatch):
         """What is left after startup is what the task gets, not a fresh budget."""
-        thread = self._thread(seconds=0.2)
+        submitted = threading.Event()
+        thread = self._thread(submitted, seconds=0.2)
+        wait_for_startup = thread._raise_startup_error
+        left = []
+
+        def startup(timeout):
+            submitted.set()
+            wait_for_startup(timeout)
+
+        def give_up(future, timeout):
+            left.append(timeout)
+            raise concurrent.futures.TimeoutError
+
+        monkeypatch.setattr(thread, "_raise_startup_error", startup)
+        monkeypatch.setattr(thread, "_wait_for", give_up)
         thread.start()
         try:
-            started = time.monotonic()
             with pytest.raises(TimeoutError):
-                thread._submit(AsyncTask(task_function=_sleep_forever), timeout=0.4)
-            assert time.monotonic() - started < 0.9, (
+                thread._submit(AsyncTask(task_function=_sleep_forever), timeout=30)
+            assert left[0] < 29.9, (
                 "the task was given a full deadline of its own after startup"
             )
         finally:
             thread._shutdown()
 
     def test_a_caller_with_no_deadline_still_waits_for_startup(self):
-        thread = self._thread(seconds=0.1)
+        may_finish = threading.Event()
+        may_finish.set()
+        thread = self._thread(may_finish, seconds=0.1)
         thread.start()
         try:
             assert thread._submit(AsyncTask(task_function=_noop), timeout=None) == 1

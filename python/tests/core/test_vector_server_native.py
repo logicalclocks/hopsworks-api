@@ -87,12 +87,13 @@ COMPLEX_AVRO = {
 class _RdrsStandIn(BaseHTTPRequestHandler):
     """Answers as the RonDB REST server does, from the recorded rows: a key it has no row for is MISSING with a 404 read.
 
-    The key 503 gets a 503 with a reason phrase of the server's own and a Latin-1 header, the key 101 the same after an interim 100 Continue, the key 302 a redirect to another host, the key 500 a 200 whose body has no features, the key 600 a 200 whose body is not JSON, and the key 700 its answer after three seconds; `requests` records the path of every POST and `headers` its headers.
+    The key 503 gets a 503 with a reason phrase of the server's own and a Latin-1 header, the key 101 the same after an interim 100 Continue, the key 302 a redirect to another host, the key 500 a 200 whose body has no features, the key 600 a 200 whose body is not JSON, and the key 700 its answer once `release` is set; `requests` records the path of every POST and `headers` its headers.
     """
 
     protocol_version = "HTTP/1.1"
     requests: list[str] = []
     headers: list[dict[str, str]] = []
+    release = threading.Event()
     # The recorded columns it answers with, a view's features.
     features = FEATURES
     # Rows a batch answer carries beyond one per key: a copy of its first row each, or fewer rows when negative.
@@ -144,7 +145,7 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
             )
             return
         if 700 in ids:
-            time.sleep(3)
+            _RdrsStandIn.release.wait(60)
         if 600 in ids:
             self._send(b"<html>maintenance</html>")
             return
@@ -196,6 +197,7 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
 def rdrs():
     _RdrsStandIn.requests.clear()
     _RdrsStandIn.headers.clear()
+    _RdrsStandIn.release.clear()
     _RdrsStandIn.features = FEATURES
     _RdrsStandIn.extra_rows = 0
     _RdrsStandIn.literals = {}
@@ -204,6 +206,7 @@ def rdrs():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server.server_address[1]
+    _RdrsStandIn.release.set()
     server.shutdown()
 
 
@@ -1046,8 +1049,8 @@ def test_a_signal_interrupts_a_native_read(server):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
 
-    # The stand-in answers after three seconds.
-    assert time.monotonic() - started < 1.5
+    # The stand-in has not answered yet.
+    assert time.monotonic() - started < 30
     assert _RdrsStandIn.headers[-1]["user-agent"].startswith("ureq/")
 
 

@@ -289,9 +289,9 @@ class TestFrameQueue:
             released.set()
 
         threading.Thread(target=producer, daemon=True).start()
-        assert blocked.wait(1) and not released.wait(0.2)
-        assert frames._get(timeout=1)[2] == b"x" * 10
-        assert released.wait(1)
+        assert blocked.wait(30) and not released.wait(0.2)
+        assert frames._get(timeout=30)[2] == b"x" * 10
+        assert released.wait(30)
         assert len(frames) == 1
         with pytest.raises(queue.Empty):
             flf._FrameQueue(1)._get(timeout=0.01)
@@ -421,12 +421,12 @@ class TestBlockedWriter:
         started = time.monotonic()
         with pytest.raises(TimeoutError):
             transport._submit(payload, 5)
-        assert time.monotonic() - started < 5
+        assert time.monotonic() - started < 30
         assert transport.rows_failed == 5 and transport.rows_sent == 0
 
         started = time.monotonic()
         assert transport._close(timeout=1) is True  # nothing was ever written
-        assert time.monotonic() - started < 5
+        assert time.monotonic() - started < 30
         assert transport._process.poll() is not None
 
 

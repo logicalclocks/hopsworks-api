@@ -948,7 +948,7 @@ class TestTasks:
             task = task_of(
                 await send(client, user_message("x"), return_immediately=True)
             )
-            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(started.wait(), 30)
             cancelled = await client.cancel_task(CancelTaskRequest(id=task.id))
             assert state_name(cancelled) == "TASK_STATE_CANCELED"
             assert seen["cancelled"] is True
@@ -1351,7 +1351,7 @@ class TestReviewRoundTwo:
                     return_immediately=True,
                 )
             )
-            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(started.wait(), 30)
             second = task_of(
                 await send(
                     client,
@@ -1641,7 +1641,7 @@ class TestReviewRoundThree:
             assert state_name(resumed) in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING")
             with pytest.raises(TaskNotCancelableError):
                 await client.cancel_task(CancelTaskRequest(id=task.id))
-            await asyncio.wait_for(finished.wait(), 2)
+            await asyncio.wait_for(finished.wait(), 30)
             got = task
             for _ in range(100):
                 got = await client.get_task(GetTaskRequest(id=task.id))
