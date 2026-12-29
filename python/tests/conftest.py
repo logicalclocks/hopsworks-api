@@ -70,6 +70,21 @@ if os.environ.get("PYTEST_XDIST_WORKER"):
     )
 
 
+# PySpark sets these in the test that starts Spark, which every later test of the process shares.
+_SET_BY_SPARK = {"SPARK_AUTH_SOCKET_TIMEOUT", "SPARK_BUFFER_SIZE"}
+
+
+@pytest.fixture(autouse=True)
+def _environment_is_restored():
+    """Undo what a test, or the code it runs, leaves changed in the environment and the working directory."""
+    environ, directory = os.environ.copy(), os.getcwd()
+    yield
+    for name in os.environ.keys() - environ.keys() - _SET_BY_SPARK:
+        del os.environ[name]
+    os.environ.update(environ)
+    os.chdir(directory)
+
+
 @pytest.fixture(autouse=True)
 def _spark_workers_run_this_interpreter(monkeypatch):
     # PySpark reads PYSPARK_PYTHON when a test builds the SparkContext that every later test of the xdist worker shares.

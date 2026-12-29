@@ -1954,6 +1954,28 @@ print(json.dumps(out))
             with pytest.raises(AgentError, match="cancelled"):
                 a2a_module._fetch(f"{base}/slow", stop=stop)
 
+    def test_a_stream_sends_its_last_event_after_the_drain(self, monkeypatch):
+        """The streams are told to close once the turns have ended, which can be before a turn's last event went out."""
+        from sse_starlette.sse import AppStatus
+
+        app = AgentApp()
+        holder = {}
+
+        @app.chat
+        async def chat(request, ctx):
+            monkeypatch.setattr(AppStatus, "should_exit", True)
+            await asyncio.sleep(1)  # sse-starlette looks at it every 0.5 s
+            return "done"
+
+        async def scenario():
+            client, _ = await connect(app, streaming=True)
+            holder["events"] = await send(client, user_message("q"))
+
+        run(scenario())
+        last = holder["events"][-1]
+        assert last.HasField("status_update"), holder["events"]
+        assert TaskState.Name(last.status_update.status.state) == "TASK_STATE_COMPLETED"
+
     @pytest.mark.skipif(
         sys.platform == "win32",
         reason="SIGTERM terminates the process on Windows; no handler and no drain run",

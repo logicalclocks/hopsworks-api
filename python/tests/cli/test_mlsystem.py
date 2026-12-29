@@ -2627,6 +2627,11 @@ def test_parent_teardown_preserves_a_registered_child(
         rows[1]["pathToCode"] = rows[1]["pathToCode"].replace(
             "https://example.invalid/", "ssh://git@example.invalid/"
         )
+        # Without ssh the host stands for itself, as `ssh -G` would answer. On a Windows runner that call sometimes failed.
+        find = teardown.shutil.which
+        monkeypatch.setattr(
+            teardown.shutil, "which", lambda name: None if name == "ssh" else find(name)
+        )
     monkeypatch.setattr(ml_system_api, "_list", lambda: rows)
     deleted = []
     monkeypatch.setattr(ml_system_api, "_remove", deleted.append)

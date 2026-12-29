@@ -224,6 +224,26 @@ class TestRealPoolExecution:
         leaked = _remaining_segments(written)
         assert leaked == [], f"Leaked shm segments: {leaked}"
 
+    def test_worker_exception_waits_for_the_pool_to_stop(self):
+        """The next call forks its workers: a lock that the old pool's thread still held would stay locked in them."""
+        dag = transformation_execution_dag.TransformationExecutionDAG(
+            [_make_tf(_add_one), _make_tf(_raise_in_worker)]
+        )
+        cls = transformation_function_engine.TransformationFunctionEngine
+        cls._warmup_online_workers(n_processes=2)
+        pool_thread = (
+            cls._TransformationFunctionEngine__process_pool._executor_manager_thread
+        )
+
+        with pytest.raises(Exception, match="UDF intentional failure"):
+            cls._apply_transformation_functions(
+                execution_graph=dag,
+                data=pd.DataFrame({"col1": list(range(10))}),
+                n_processes=2,
+            )
+
+        assert not pool_thread.is_alive()
+
     def test_apply_shm_enospc_fallback(self, monkeypatch):
         """ENOSPC during shm allocation falls back to pickle IPC and still runs."""
 
