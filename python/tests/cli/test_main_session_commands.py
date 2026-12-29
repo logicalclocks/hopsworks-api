@@ -245,6 +245,11 @@ def test_project_use_reports_a_failed_switch(authed_config, monkeypatch):
 def test_project_info_lists_the_active_project(mock_project, monkeypatch):
     lookup = mock.Mock(return_value=2176)
     monkeypatch.setattr(project_cmd, "_feature_store_id", lookup)
+    monkeypatch.setattr(
+        project_cmd,
+        "_storage_quota_rows",
+        mock.Mock(return_value=[["Project files", "1 of 10 GiB used"]]),
+    )
     result = CliRunner().invoke(cli, ["--json", "project", "info"])
     assert result.exit_code == 0, result.output
     rows = {row["FIELD"]: row["VALUE"] for row in json.loads(result.stdout)}
@@ -254,6 +259,7 @@ def test_project_info_lists_the_active_project(mock_project, monkeypatch):
         "Project ID": "119",
         "Feature store ID": "2176",
         "Mode": "external",
+        "Project files": "1 of 10 GiB used",
     }
     lookup.assert_called_once_with(mock_project)
 
