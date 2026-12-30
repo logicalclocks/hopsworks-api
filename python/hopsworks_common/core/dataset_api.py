@@ -1434,7 +1434,7 @@ class DatasetApi:
 
         Creating a rule needs the Data owner role.
         A rule covers a dataset that the project owns, but not the `Users` dataset, where members keep private files.
-        A dataset can have up to 100 rules, unless the administrator of the cluster has set another limit.
+        A project can have up to 100 rules, unless the administrator of the cluster has set another limit.
 
         Uploads keep their parts in a directory named after the file with `.temp` behind it, so no rule covers the creation, change or deletion of a directory with such a name, or of a file in one whose name is a number.
 
@@ -1466,7 +1466,7 @@ class DatasetApi:
             The rule.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule exists already, the directory does not exist or cannot be covered, its dataset has as many rules as it can have, or the cluster does not publish file events.
+            hopsworks.client.exceptions.RestAPIError: If the rule exists already, the directory does not exist or cannot be covered, the project has as many rules as it can have, or the cluster does not publish file events.
         """
         return self._write_event_rule(
             "POST", name=name, path=path, events=events, suffix=suffix
@@ -1495,7 +1495,7 @@ class DatasetApi:
             The rule as it is now.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, the directory does not exist or cannot be covered, or it is in another dataset than before that has as many rules as it can have.
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or the directory does not exist or cannot be covered.
         """
         return self._write_event_rule(
             "PUT", name, name=name, path=path, events=events, suffix=suffix
