@@ -262,6 +262,48 @@ class TestSupersetApi:
         assert result == {}
         resp.json.assert_not_called()
 
+    def _error_response(self, status_code, reason, body):
+        resp = requests.Response()
+        resp.status_code = status_code
+        resp.reason = reason
+        resp._content = body
+        return resp
+
+    def test_a_refusal_names_superset_s_reason_for_each_field(self, authed_api):
+        authed_api._http = Mock()
+        authed_api._http.request.return_value = self._error_response(
+            422,
+            "UNPROCESSABLE ENTITY",
+            b'{"message": {"table": ["Table [db.s.nosuch] could not be found"]}}',
+        )
+
+        with pytest.raises(requests.HTTPError) as error:
+            authed_api.create_dataset(database_id=1, table_name="nosuch")
+
+        assert str(error.value) == (
+            "Superset refused the request with HTTP 422: "
+            "table: Table [db.s.nosuch] could not be found"
+        )
+        assert error.value.response.status_code == 422
+
+    def test_a_refusal_with_a_plain_message_keeps_it(self, authed_api):
+        authed_api._http = Mock()
+        authed_api._http.request.return_value = self._error_response(
+            404, "NOT FOUND", b'{"message": "Not found"}'
+        )
+
+        with pytest.raises(requests.HTTPError, match="HTTP 404: Not found"):
+            authed_api.get_dataset(7)
+
+    def test_a_refusal_without_a_json_body_falls_back_to_the_reason(self, authed_api):
+        authed_api._http = Mock()
+        authed_api._http.request.return_value = self._error_response(
+            502, "Bad Gateway", b"<html>bad gateway</html>"
+        )
+
+        with pytest.raises(requests.HTTPError, match="HTTP 502: Bad Gateway"):
+            authed_api.list_datasets()
+
     # ------------------------------------------------------------------ #
     #  URL validation guards                                              #
     # ------------------------------------------------------------------ #

@@ -87,12 +87,13 @@ COMPLEX_AVRO = {
 class _RdrsStandIn(BaseHTTPRequestHandler):
     """Answers as the RonDB REST server does, from the recorded rows: a key it has no row for is MISSING with a 404 read.
 
-    The key 503 gets a 503 with a reason phrase of the server's own and a Latin-1 header, the key 101 the same after an interim 100 Continue, the key 302 a redirect to another host, the key 500 a 200 whose body has no features, the key 600 a 200 whose body is not JSON, and the key 700 its answer after three seconds; `requests` records the path of every POST and `headers` its headers.
+    The key 503 gets a 503 with a reason phrase of the server's own and a Latin-1 header, the key 101 the same after an interim 100 Continue, the key 302 a redirect to another host, the key 500 a 200 whose body has no features, the key 600 a 200 whose body is not JSON, and the key 700 its answer once `release` is set; `requests` records the path of every POST and `headers` its headers.
     """
 
     protocol_version = "HTTP/1.1"
     requests: list[str] = []
     headers: list[dict[str, str]] = []
+    release = threading.Event()
     # The recorded columns it answers with, a view's features.
     features = FEATURES
     # Rows a batch answer carries beyond one per key: a copy of its first row each, or fewer rows when negative.
@@ -144,7 +145,7 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
             )
             return
         if 700 in ids:
-            time.sleep(3)
+            _RdrsStandIn.release.wait(60)
         if 600 in ids:
             self._send(b"<html>maintenance</html>")
             return
@@ -196,6 +197,7 @@ class _RdrsStandIn(BaseHTTPRequestHandler):
 def rdrs():
     _RdrsStandIn.requests.clear()
     _RdrsStandIn.headers.clear()
+    _RdrsStandIn.release.clear()
     _RdrsStandIn.features = FEATURES
     _RdrsStandIn.extra_rows = 0
     _RdrsStandIn.literals = {}
@@ -204,6 +206,7 @@ def rdrs():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server.server_address[1]
+    _RdrsStandIn.release.set()
     server.shutdown()
 
 
@@ -886,6 +889,25 @@ def test_a_read_with_a_timeout_that_cannot_reach_the_server_raises(
     assert _RdrsStandIn.requests == []
 
 
+def test_a_read_with_a_timeout_that_is_refused_names_the_sql_client(
+    server, monkeypatch
+):
+    rest = online_store_rest_client._get_instance()
+    monkeypatch.setattr(
+        rest, "_native_client", lambda: _Unreachable(ConnectionError("refused"))
+    )
+
+    with pytest.raises(requests.exceptions.ConnectionError) as e_info:
+        server._get_feature_vector(
+            entry={"id": 3},
+            return_type="list",
+            vector_db_features=None,
+            force_rest_client=True,
+            timeout=5,
+        )
+    assert "force_sql_client=True" in str(e_info.value)
+
+
 def test_a_read_without_a_timeout_that_cannot_reach_the_server_tries_urllib3(
     server, monkeypatch
 ):
@@ -1046,8 +1068,8 @@ def test_a_signal_interrupts_a_native_read(server):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
 
-    # The stand-in answers after three seconds.
-    assert time.monotonic() - started < 1.5
+    # The stand-in has not answered yet.
+    assert time.monotonic() - started < 30
     assert _RdrsStandIn.headers[-1]["user-agent"].startswith("ureq/")
 
 

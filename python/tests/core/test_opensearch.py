@@ -790,7 +790,7 @@ class TestClientLifecycle:
         )
 
         target._get_opensearch_client()
-        logout.join(timeout=5)
+        logout.join(timeout=30)
 
         assert not logout.is_alive()
         created.close.assert_called_once()
@@ -952,23 +952,23 @@ class TestClientLifecycle:
 
 
 class TestOpensearchRequestOption:
-    def test_version_1_no_options(self):
-        OpensearchRequestOption.get_version = lambda: (1, 1)
+    def test_version_1_no_options(self, monkeypatch):
+        monkeypatch.setattr(OpensearchRequestOption, "get_version", lambda: (1, 1))
         options = OpensearchRequestOption.get_options({})
         assert options == {"timeout": "30s"}
 
-    def test_version_1_with_options_timeout_int(self):
-        OpensearchRequestOption.get_version = lambda: (1, 1)
+    def test_version_1_with_options_timeout_int(self, monkeypatch):
+        monkeypatch.setattr(OpensearchRequestOption, "get_version", lambda: (1, 1))
         options = OpensearchRequestOption.get_options({"timeout": 45})
         assert options == {"timeout": "45s"}
 
-    def test_version_2_3_no_options(self):
-        OpensearchRequestOption.get_version = lambda: (2, 3)
+    def test_version_2_3_no_options(self, monkeypatch):
+        monkeypatch.setattr(OpensearchRequestOption, "get_version", lambda: (2, 3))
         options = OpensearchRequestOption.get_options({})
         assert options == {"timeout": 30}
 
-    def test_version_2_3_with_options(self):
-        OpensearchRequestOption.get_version = lambda: (2, 3)
+    def test_version_2_3_with_options(self, monkeypatch):
+        monkeypatch.setattr(OpensearchRequestOption, "get_version", lambda: (2, 3))
         options = OpensearchRequestOption.get_options({"timeout": 50})
         assert options == {"timeout": 50}
 

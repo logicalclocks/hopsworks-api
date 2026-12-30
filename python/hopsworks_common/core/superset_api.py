@@ -40,6 +40,33 @@ SUPERSET_PORT = 8088
 SUPERSET_BASE_PATH = "/hopsworks-api/superset"
 
 
+def _raise_for_status(response: requests.Response) -> None:
+    """Raise `requests.HTTPError` for a failed Superset request, with the reason Superset gave.
+
+    Superset puts the reason in the body, as `{"message": "..."}` or, for invalid fields, `{"message": {"field": ["..."]}}`.
+    """
+    if response.ok:
+        return
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    reason = body.get("message") if isinstance(body, dict) else None
+    if isinstance(reason, dict):
+        field_reasons = []
+        for field, messages in reason.items():
+            if isinstance(messages, list):
+                messages = " ".join(str(message) for message in messages)
+            field_reasons.append(f"{field}: {messages}")
+        reason = "; ".join(field_reasons)
+    if not reason:
+        reason = response.reason
+    raise requests.HTTPError(
+        f"Superset refused the request with HTTP {response.status_code}: {reason}",
+        response=response,
+    )
+
+
 @public("hopsworks.core.superset_api.SupersetApi")
 class SupersetApi:
     """API for managing Superset datasets, charts, and dashboards.
@@ -148,7 +175,7 @@ class SupersetApi:
             "Cookie": f"session={self._session_token}",
         }
         resp = self._http.get(url, headers=headers, timeout=60)
-        resp.raise_for_status()
+        _raise_for_status(resp)
         # Update session cookie if the server rotated it during CSRF token generation
         if "session" in resp.cookies:
             self._session_token = resp.cookies["session"]
@@ -192,7 +219,7 @@ class SupersetApi:
                 method, url, json=json_data, headers=headers, params=params, timeout=60
             )
 
-        resp.raise_for_status()
+        _raise_for_status(resp)
         if resp.status_code == 204:
             return {}
         return resp.json()

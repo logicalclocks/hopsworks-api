@@ -26,6 +26,7 @@ import os
 
 import pandas as pd
 import pytest
+from hopsworks_common import connection
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hsfs import engine, transformation_function
 from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
@@ -66,8 +67,11 @@ def consume_overwritten(col1):
 def spark_engine():
     eng = spark_engine_mod.Engine()
     eng._spark_session.conf.set("spark.sql.shuffle.partitions", "1")
-    engine._set_instance(engine=eng, engine_type="spark")
-    yield eng
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(connection, "_hsfs_engine_type", "spark")
+        patch.setattr(engine, "_engine", eng)
+        patch.setattr(engine, "_engine_type", "spark")
+        yield eng
 
 
 class TestSparkDagRegression:

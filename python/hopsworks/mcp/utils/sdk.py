@@ -22,9 +22,13 @@ import contextlib
 import threading
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from hopsworks_common import client
+
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+
+    from hopsworks_common.connection import Connection
 
 
 T = TypeVar("T")
@@ -33,6 +37,21 @@ T = TypeVar("T")
 # fetches the global client on each request and a switch would send the rest of the work to the
 # new cluster with the old project's ids.
 connection_lock = threading.Lock()
+
+
+def get_connection() -> Connection:
+    """Return the connection of the current login.
+
+    Returns:
+        The connection that the MCP tools share.
+
+    Raises:
+        ConnectionError: If there has been no login yet.
+    """
+    conn = client._get_connection()
+    if conn is None:
+        raise ConnectionError("Not connected to Hopsworks.")
+    return conn
 
 
 async def run_sdk(fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:

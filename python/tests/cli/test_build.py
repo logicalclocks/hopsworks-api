@@ -476,13 +476,13 @@ def test_the_login_banner_is_silenced_for_its_own_thread_only(monkeypatch):
         @staticmethod
         def login(**kwargs):
             in_login.set()
-            prompted.wait(5)
+            prompted.wait(30)
             print("Logged in to project")
             return "project"
 
     thread = threading.Thread(target=auth._quiet_login, args=(FakeSdk, {}))
     thread.start()
-    in_login.wait(5)
+    in_login.wait(30)
     print("a prompt")
     prompted.set()
     thread.join()

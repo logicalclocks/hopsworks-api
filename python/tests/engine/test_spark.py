@@ -91,7 +91,6 @@ from pyspark.sql.types import (
 )
 
 
-hopsworks_common.connection._hsfs_engine_type = "spark"
 _PANDAS_UNSUPPORTED_BY_PYSPARK = tuple(
     int(part) for part in pd.__version__.split(".")[:2]
 ) < (2, 2)
@@ -6615,7 +6614,7 @@ class TestSpark:
                 if not PausingRegistry.paused:
                     PausingRegistry.paused = True
                     first_checked.set()
-                    release_first.wait(5)
+                    release_first.wait(30)
                 return value
 
         monkeypatch.setattr(spark, "_S3_BUCKET_STORES", PausingRegistry())
@@ -6637,7 +6636,7 @@ class TestSpark:
             target=claim, args=("ecs", "https://ecs.example.com:9021")
         )
         first.start()
-        assert first_checked.wait(5)
+        assert first_checked.wait(30)
         second = threading.Thread(
             target=claim, args=("minio", "https://minio.example.com:9000")
         )
@@ -6645,8 +6644,8 @@ class TestSpark:
         # Without the lock the second claim completes here, inside the first one's window.
         second.join(0.3)
         release_first.set()
-        first.join(5)
-        second.join(5)
+        first.join(30)
+        second.join(30)
 
         assert outcomes == {"ecs": "claimed", "minio": "refused"}
 

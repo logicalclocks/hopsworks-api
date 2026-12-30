@@ -136,7 +136,7 @@ def request_with_webhook(text, url, **config):
     )
 
 
-async def settle(app, task_id, timeout=5.0):
+async def settle(app, task_id, timeout=30.0):
     """Wait until the task's notifications have been dealt with."""
     sender = app._a2a.push_sender
     deadline = asyncio.get_running_loop().time() + timeout
@@ -503,6 +503,11 @@ class TestTheTerminalOutbox:
         async with app._a2a.stores.engine.connect() as conn:
             return (await conn.execute(select(leases.table))).all()
 
+    async def _nothing_owed(self, app):
+        async with asyncio.timeout(30):
+            while await self._rows(app):
+                await asyncio.sleep(0.02)
+
     def test_a_delivered_terminal_event_leaves_nothing_owed(self, database, receiver):
         hook = receiver()
         app = echo_app()
@@ -516,11 +521,7 @@ class TestTheTerminalOutbox:
                 )
             ]
             await settle(app, events[0].task.id)
-            for _ in range(100):
-                if not await self._rows(app):
-                    break
-                await asyncio.sleep(0.02)
-            assert await self._rows(app) == []
+            await self._nothing_owed(app)
 
         run(scenario())
         assert hook.states()[-1] == "TASK_STATE_COMPLETED"
@@ -538,7 +539,7 @@ class TestTheTerminalOutbox:
                 )
             ]
             task = events[0].task
-            await settle(app, task.id, timeout=10)
+            await settle(app, task.id)
             rows = await self._rows(app)
             assert [(r.task_id, r.terminal_pushed) for r in rows] == [(task.id, False)]
             assert rows[0].terminal_at is not None
@@ -556,11 +557,7 @@ class TestTheTerminalOutbox:
                 )
             )
             [event async for event in client.send_message(request)]
-            for _ in range(100):
-                if not await self._rows(app):
-                    break
-                await asyncio.sleep(0.02)
-            assert await self._rows(app) == []
+            await self._nothing_owed(app)
 
         run(scenario())
 

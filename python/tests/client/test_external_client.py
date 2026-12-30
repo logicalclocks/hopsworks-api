@@ -1071,3 +1071,17 @@ class TestCertFolderParameter:
         assert expected == connection.CERT_FOLDER_DEFAULT
         # Verify connection module's alias points to the same constant
         assert CLIENT.CERT_FOLDER_DEFAULT == connection.CERT_FOLDER_DEFAULT
+
+    def test_a_host_with_a_scheme_is_refused(self):
+        with pytest.raises(ValueError, match="without a scheme"):
+            Client(
+                host="https://my.hopsworks.server",
+                port=443,
+                project=None,
+                engine="python",
+                hostname_verification=False,
+                trust_store_path=None,
+                cert_folder="/tmp",
+                api_key_file=None,
+                api_key_value="key",
+            )
