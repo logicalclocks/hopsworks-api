@@ -14,11 +14,9 @@
 #   limitations under the License.
 #
 
-import io
 import json
 from unittest.mock import MagicMock
 
-import pandas as pd
 import pytest
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
 from hopsworks_common.core.dataset_api import Chunk, DatasetApi
@@ -804,38 +802,3 @@ class TestDatasetApiOverwrite:
             getattr(DatasetApi(), action)(self.SOURCE, self.DESTINATION)
 
         assert datasets.files == self.FILES
-
-
-class TestDatasetApiUploadFeatureGroup:
-    def test_the_upload_is_named_after_the_feature_group(self, mocker):
-        # Arrange
-        api = DatasetApi()
-        mocker.patch.object(api, "DEFAULT_FLOW_CHUNK_SIZE", 1000)
-        sent = []
-        mocker.patch.object(
-            api,
-            "_upload_request",
-            side_effect=lambda params, path, name, chunk: sent.append(
-                (dict(params), path, name, chunk)
-            ),
-        )
-        feature_group = MagicMock()
-        feature_group.name = "transactions"
-        feature_group.version = 2
-        dataframe = pd.DataFrame({"id": range(1000)})
-
-        # Act
-        api.upload_feature_group(feature_group, "/Resources/fg", dataframe)
-
-        # Assert
-        assert len(sent) > 1
-        for number, (params, path, name, _) in enumerate(sent, start=1):
-            assert path == "/Resources/fg"
-            assert name == "transactions_2"
-            assert params["flowFilename"] == "transactions_2"
-            assert "transactions_2" in params["flowIdentifier"]
-            assert params["flowChunkNumber"] == number
-            assert params["flowTotalChunks"] == len(sent)
-            json.dumps(params)
-        uploaded = pd.read_parquet(io.BytesIO(b"".join(chunk for *_, chunk in sent)))
-        pd.testing.assert_frame_equal(uploaded, dataframe)

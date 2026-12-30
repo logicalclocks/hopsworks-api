@@ -24,8 +24,6 @@ from hsfs import decorators, feature_group_commit, util
 from hsfs import feature_group as fg_mod
 from hsfs.core import (
     explicit_provenance,
-    ingestion_job,
-    ingestion_job_conf,
     job,
 )
 
@@ -527,38 +525,6 @@ class FeatureGroupApi:
 
         return feature_group_commit.FeatureGroupCommit.from_response_json(
             _client._send_request("GET", path_params, query_params, headers=headers),
-        )
-
-    def _ingestion(
-        self,
-        feature_group_instance: fg_mod.FeatureGroup,
-        ingestion_conf: ingestion_job_conf.IngestionJobConf,
-    ) -> ingestion_job.IngestionJob:
-        """Setup a Hopsworks job for dataframe ingestion.
-
-        Parameters:
-            feature_group_instance: Metadata object of feature group.
-            ingestion_conf: The configuration for the ingestion job application.
-
-        Returns:
-            The ingestion job metadata object.
-        """
-        _client = client._get_instance()
-        path_params = [
-            "project",
-            _client._project_id,
-            "featurestores",
-            feature_group_instance.feature_store_id,
-            "featuregroups",
-            feature_group_instance.id,
-            "ingestion",
-        ]
-
-        headers = {"content-type": "application/json"}
-        return ingestion_job.IngestionJob.from_response_json(
-            _client._send_request(
-                "POST", path_params, headers=headers, data=ingestion_conf.json()
-            ),
         )
 
     def _test_data_source_access(

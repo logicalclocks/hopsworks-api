@@ -657,7 +657,6 @@ def test_insert_paths_are_the_python_engines(monkeypatch, cls, attrs, storage):
     monkeypatch.setattr(
         engine, "_write_dataframe_kafka", lambda *a, **k: writes.add("kafka")
     )
-    monkeypatch.setattr(engine, "_legacy_save_dataframe", lambda *a, **k: None)
     iceberg = mock.Mock()
     iceberg.return_value._save_iceberg_fg.side_effect = lambda *a, **k: writes.add(
         "iceberg"

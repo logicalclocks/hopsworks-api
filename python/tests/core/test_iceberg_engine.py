@@ -1575,9 +1575,6 @@ class TestIcebergMaterialization:
         mock_python_engine_run_materialization_job = mocker.patch(
             "hsfs.engine.python.Engine._run_materialization_job"
         )
-        mock_python_engine_legacy_save_dataframe = mocker.patch(
-            "hsfs.engine.python.Engine._legacy_save_dataframe"
-        )
 
         python_engine = python.Engine()
 
@@ -1607,7 +1604,6 @@ class TestIcebergMaterialization:
 
         # Assert
         assert mock_python_engine_run_materialization_job.call_count == 1
-        assert mock_python_engine_legacy_save_dataframe.call_count == 0
 
     def test_python_engine_iceberg_fg_streams_for_external_hopsfs(self, mocker):
         # Arrange
@@ -1638,9 +1634,6 @@ class TestIcebergMaterialization:
 
         mock_write_dataframe_kafka = mocker.patch(
             "hsfs.engine.python.Engine._write_dataframe_kafka"
-        )
-        mock_legacy_save_dataframe = mocker.patch(
-            "hsfs.engine.python.Engine._legacy_save_dataframe"
         )
         mock_iceberg_engine = mocker.patch("hsfs.core.iceberg_engine.IcebergEngine")
         mocker.patch("hsfs.engine._get_type", return_value="python")
@@ -1673,7 +1666,6 @@ class TestIcebergMaterialization:
 
         # Assert
         assert mock_write_dataframe_kafka.call_count == 0
-        assert mock_legacy_save_dataframe.call_count == 0
         assert mock_iceberg_engine.return_value._save_iceberg_fg.call_count == 1
 
 

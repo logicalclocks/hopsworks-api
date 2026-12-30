@@ -1252,6 +1252,49 @@ class TestFeatureGroupEngine:
             str(e_info.value) == "Online storage is not enabled for this feature group."
         )
 
+    @pytest.mark.parametrize(
+        ("time_travel_format", "online_enabled", "storage"),
+        [("NONE", False, None), ("HUDI", False, None), ("NONE", True, "offline")],
+    )
+    def test_insert_from_python_refuses_a_group_only_spark_can_write(
+        self, mocker, time_travel_format, online_enabled, storage
+    ):
+        # Arrange
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mocker.patch(
+            "hsfs.core.feature_group_engine.FeatureGroupEngine._verify_schema_compatibility"
+        )
+        mocker.patch("hsfs.core.great_expectation_engine.GreatExpectationEngine")
+        mock_fg_api = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+        fg_engine = feature_group_engine.FeatureGroupEngine(feature_store_id=99)
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            id=10,
+            stream=False,
+            time_travel_format=time_travel_format,
+            online_enabled=online_enabled,
+        )
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+
+        # Act
+        with pytest.raises(exceptions.FeatureStoreException) as e_info:
+            fg_engine._insert(
+                feature_group=fg,
+                feature_dataframe=None,
+                overwrite=True,
+                operation=None,
+                storage=storage,
+                write_options=None,
+                validation_options={"schema_validation": False},
+            )
+
+        # Assert
+        assert "can only be inserted into from Spark" in str(e_info.value)
+        assert mock_fg_api.return_value._delete_content.call_count == 0
+        assert mock_engine_get_instance.return_value._save_dataframe.call_count == 0
+
     def test_insert_transformation_functions(self, mocker):
         # Arrange
         feature_store_id = 99

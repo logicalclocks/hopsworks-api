@@ -360,6 +360,18 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 "Online storage is not enabled for this feature group."
             )
 
+        if (
+            engine._get_type() == "python"
+            and not feature_group.stream
+            and feature_group.time_travel_format not in ["DELTA", "ICEBERG"]
+            and (storage == "offline" or not feature_group.online_enabled)
+        ):
+            raise exceptions.FeatureStoreException(
+                f"Feature group '{feature_group.name}' version {feature_group.version} can only be inserted into from Spark: "
+                f"it is not a stream feature group and its time travel format is {feature_group.time_travel_format}. "
+                "Run the insert in a PySpark job or notebook."
+            )
+
         if overwrite:
             self._feature_group_api._delete_content(feature_group)
 
