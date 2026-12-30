@@ -37,6 +37,9 @@ if TYPE_CHECKING:
     import pandas as pd
     from hsfs.feature_group import FeatureGroup
 
+# The mounted filesystems this process sees. Only Linux has it, as only Linux has a HopsFS mount.
+MOUNTS_FILE = "/proc/self/mountinfo"
+
 
 @also_available_as("hopsworks.core.dataset_api.Chunk", "hsml.core.dataset_api.Chunk")
 class Chunk:
@@ -194,9 +197,25 @@ class DatasetApi:
         The file's own id is not compared: for some seconds after a file is replaced, the mount still shows the old one.
         """
         directory, name = os.path.split(local_path)
-        remote_name = posixpath.basename(attributes.get("path", ""))
-        remote_directory_id = attributes.get("parentId")
-        return name == remote_name and os.stat(directory).st_ino == remote_directory_id
+        return (
+            name == posixpath.basename(attributes["path"])
+            and os.stat(directory).st_ino == attributes["parentId"]
+            and DatasetApi._is_on_hopsfs_mount(directory)
+        )
+
+    @staticmethod
+    def _is_on_hopsfs_mount(directory: str) -> bool:
+        """Whether a local directory is on a HopsFS mount, which Linux lists by the device number of its files."""
+        if not os.path.exists(MOUNTS_FILE):
+            return False
+        device = os.stat(directory).st_dev
+        device_number = f"{os.major(device)}:{os.minor(device)}"
+        with open(MOUNTS_FILE, encoding="utf-8", errors="replace") as mounts:
+            for mount in mounts:
+                mounted_at, _, mounted_from = mount.partition(" - ")
+                if mounted_at.split()[2] == device_number:
+                    return mounted_from.startswith("fuse.hopsfs ")
+        return False
 
     @public
     @usage._method_logger

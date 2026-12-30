@@ -15,6 +15,7 @@
 #
 
 import json
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -616,6 +617,39 @@ class TestDatasetApiDownload:
         (tmp_path / "a.csv").write_bytes(b"old")
         return tmp_path
 
+    @pytest.fixture
+    def mounted_as(self, mocker, destination):
+        """Lists the filesystem of the destination in the mounts file as one of the given type, or not at all."""
+        if not hasattr(os, "major"):
+            pytest.skip("Windows has no HopsFS mount and no device numbers")
+
+        def mount(filesystem_type):
+            mounts = ["22 1 0:0 / / rw - overlay overlay rw"]
+            if filesystem_type:
+                device = destination.stat().st_dev
+                device_number = f"{os.major(device)}:{os.minor(device)}"
+                mounts.append(
+                    f"54 22 {device_number} / /hopsfs rw - {filesystem_type} source rw"
+                )
+            mounts_file = destination.parent / "mountinfo"
+            mounts_file.write_text("\n".join(mounts))
+            mocker.patch(
+                "hopsworks_common.core.dataset_api.MOUNTS_FILE", str(mounts_file)
+            )
+
+        return mount
+
+    @staticmethod
+    def _file_metadata(name="a.csv", directory_id=1):
+        return {
+            "attributes": {
+                "dir": False,
+                "size": 3,
+                "path": f"/Projects/demo/Models/{name}",
+                "parentId": directory_id,
+            }
+        }
+
     @staticmethod
     def _files(directory):
         return {
@@ -665,9 +699,7 @@ class TestDatasetApiDownload:
     def test_a_file_does_not_replace_a_local_directory(
         self, mocker, client, destination, path
     ):
-        mocker.patch.object(
-            DatasetApi, "_get", return_value={"attributes": {"dir": False, "size": 3}}
-        )
+        mocker.patch.object(DatasetApi, "_get", return_value=self._file_metadata())
         before = self._files(destination)
 
         with pytest.raises(IsADirectoryError):
@@ -691,9 +723,7 @@ class TestDatasetApiDownload:
     def test_the_local_file_is_removed_before_the_download_starts(
         self, mocker, client, destination
     ):
-        mocker.patch.object(
-            DatasetApi, "_get", return_value={"attributes": {"dir": False, "size": 3}}
-        )
+        mocker.patch.object(DatasetApi, "_get", return_value=self._file_metadata())
         local_file = destination / "a.csv"
         existed = []
         response = client._send_request.return_value
@@ -709,15 +739,11 @@ class TestDatasetApiDownload:
         assert existed == [False]
 
     def test_a_file_on_a_hopsfs_mount_is_not_downloaded_onto_itself(
-        self, mocker, client, destination
+        self, mocker, client, destination, mounted_as
     ):
-        attributes = {
-            "dir": False,
-            "size": 3,
-            "path": "/Projects/demo/Models/a.csv",
-            "parentId": destination.stat().st_ino,
-        }
-        mocker.patch.object(DatasetApi, "_get", return_value={"attributes": attributes})
+        mounted_as("fuse.hopsfs")
+        metadata = self._file_metadata(directory_id=destination.stat().st_ino)
+        mocker.patch.object(DatasetApi, "_get", return_value=metadata)
         before = self._files(destination)
 
         downloaded = DatasetApi().download(
@@ -732,16 +758,12 @@ class TestDatasetApiDownload:
         "name, in_same_directory", [("a.csv", False), ("b.csv", True)]
     )
     def test_another_file_on_a_hopsfs_mount_is_replaced(
-        self, mocker, client, destination, name, in_same_directory
+        self, mocker, client, destination, mounted_as, name, in_same_directory
     ):
+        mounted_as("fuse.hopsfs")
         directory = destination if in_same_directory else destination / "Resources"
-        attributes = {
-            "dir": False,
-            "size": 3,
-            "path": f"/Projects/demo/Models/{name}",
-            "parentId": directory.stat().st_ino,
-        }
-        mocker.patch.object(DatasetApi, "_get", return_value={"attributes": attributes})
+        metadata = self._file_metadata(name, directory.stat().st_ino)
+        mocker.patch.object(DatasetApi, "_get", return_value=metadata)
         before = self._files(destination)
 
         DatasetApi().download(
@@ -750,12 +772,51 @@ class TestDatasetApiDownload:
 
         assert self._files(destination) == {**before, "a.csv": b"new"}
 
+    @pytest.mark.parametrize("filesystem_type", ["ext4", "fuse.hopsfs-other", None])
+    def test_an_inode_number_that_matches_off_a_hopsfs_mount_is_a_coincidence(
+        self, mocker, client, destination, mounted_as, filesystem_type
+    ):
+        mounted_as(filesystem_type)
+        metadata = self._file_metadata(directory_id=destination.stat().st_ino)
+        mocker.patch.object(DatasetApi, "_get", return_value=metadata)
+        before = self._files(destination)
+
+        DatasetApi().download("Models/a.csv", str(destination), overwrite=True)
+
+        assert self._files(destination) == {**before, "a.csv": b"new"}
+
+    def test_a_system_without_a_list_of_mounts_has_no_hopsfs_mount(
+        self, mocker, client, destination
+    ):
+        mocker.patch(
+            "hopsworks_common.core.dataset_api.MOUNTS_FILE", str(destination / "none")
+        )
+        metadata = self._file_metadata(directory_id=destination.stat().st_ino)
+        mocker.patch.object(DatasetApi, "_get", return_value=metadata)
+        before = self._files(destination)
+
+        DatasetApi().download("Models/a.csv", str(destination), overwrite=True)
+
+        assert self._files(destination) == {**before, "a.csv": b"new"}
+
+    @pytest.mark.parametrize("missing", ["path", "parentId"])
+    def test_metadata_without_what_identifies_the_file_keeps_the_local_file(
+        self, mocker, client, destination, missing
+    ):
+        metadata = self._file_metadata()
+        del metadata["attributes"][missing]
+        mocker.patch.object(DatasetApi, "_get", return_value=metadata)
+        before = self._files(destination)
+
+        with pytest.raises(KeyError, match=missing):
+            DatasetApi().download("Models/a.csv", str(destination), overwrite=True)
+
+        assert self._files(destination) == before
+
     def test_an_existing_file_is_replaced_only_with_overwrite(
         self, mocker, client, destination
     ):
-        mocker.patch.object(
-            DatasetApi, "_get", return_value={"attributes": {"dir": False, "size": 3}}
-        )
+        mocker.patch.object(DatasetApi, "_get", return_value=self._file_metadata())
         before = self._files(destination)
 
         with pytest.raises(OSError, match="set overwrite=True"):
