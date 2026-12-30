@@ -708,6 +708,48 @@ class TestDatasetApiDownload:
 
         assert existed == [False]
 
+    def test_a_file_on_a_hopsfs_mount_is_not_downloaded_onto_itself(
+        self, mocker, client, destination
+    ):
+        attributes = {
+            "dir": False,
+            "size": 3,
+            "path": "/Projects/demo/Models/a.csv",
+            "parentId": destination.stat().st_ino,
+        }
+        mocker.patch.object(DatasetApi, "_get", return_value={"attributes": attributes})
+        before = self._files(destination)
+
+        downloaded = DatasetApi().download(
+            "Models/a.csv", str(destination), overwrite=True
+        )
+
+        assert downloaded == str(destination / "a.csv")
+        assert self._files(destination) == before
+        client._send_request.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name, in_same_directory", [("a.csv", False), ("b.csv", True)]
+    )
+    def test_another_file_on_a_hopsfs_mount_is_replaced(
+        self, mocker, client, destination, name, in_same_directory
+    ):
+        directory = destination if in_same_directory else destination / "Resources"
+        attributes = {
+            "dir": False,
+            "size": 3,
+            "path": f"/Projects/demo/Models/{name}",
+            "parentId": directory.stat().st_ino,
+        }
+        mocker.patch.object(DatasetApi, "_get", return_value={"attributes": attributes})
+        before = self._files(destination)
+
+        DatasetApi().download(
+            f"Models/{name}", str(destination / "a.csv"), overwrite=True
+        )
+
+        assert self._files(destination) == {**before, "a.csv": b"new"}
+
     def test_an_existing_file_is_replaced_only_with_overwrite(
         self, mocker, client, destination
     ):

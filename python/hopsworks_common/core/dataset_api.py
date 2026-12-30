@@ -97,7 +97,9 @@ class DatasetApi:
         Parameters:
             path: Path in Hopsworks filesystem to the file.
             local_path: Path where to download the file in the local filesystem.
-            overwrite: Overwrite local file if exists.
+            overwrite:
+                Overwrite local file if exists.
+                On a HopsFS mount, a file downloaded onto itself is left as it is.
             chunk_size: Upload chunk size in bytes, defaults to 1 MB.
 
         Returns:
@@ -144,8 +146,9 @@ class DatasetApi:
                 f"{local_path} is a directory, and a downloaded file cannot replace it"
             )
         if overwrite:
-            # Before the request: on a HopsFS mount this can be the remote file itself, and removing it while it is read cuts the download short without an error.
             if os.path.isfile(local_path):
+                if self._is_remote_file(local_path, metadata["attributes"]):
+                    return local_path
                 os.remove(local_path)
         elif os.path.exists(local_path):
             raise OSError(
@@ -182,6 +185,18 @@ class DatasetApi:
                 self._log.info("Download finished")
 
         return local_path
+
+    @staticmethod
+    def _is_remote_file(local_path: str, attributes: dict) -> bool:
+        """Whether a local file is the remote file itself, seen through a HopsFS mount.
+
+        The mount shows the HopsFS id of a directory as its inode number.
+        The file's own id is not compared: for some seconds after a file is replaced, the mount still shows the old one.
+        """
+        directory, name = os.path.split(local_path)
+        remote_name = posixpath.basename(attributes.get("path", ""))
+        remote_directory_id = attributes.get("parentId")
+        return name == remote_name and os.stat(directory).st_ino == remote_directory_id
 
     @public
     @usage._method_logger
