@@ -275,6 +275,7 @@ The app records the `documents` pipeline too when it creates the documents job f
 7. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, and a Data owner may register providers of the project's own, so no key is in the project and none is read from a member's account.
    The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`.
    A picked LLM is named on the gateway as `default` for `{source: DEFAULT}`, the project's default model, and by its `id` for `PROJECT` and `EXTERNAL`; an older answer's text is the name.
+   When the default is a DeepSeek model that `granted` below names, write that name instead of `default` for an LLM role: the app turns a DeepSeek model's thinking off by its name, and with it on a page of a document takes minutes.
    The form and `hops factory run` offer no `SHARED` model for these fields, but an older answer may still hold one.
    A `SHARED` pick sets `reqs` `unmet`: the app and the jobs call the project's own gateway, which does not serve another project's deployment, so ask for a model of this project.
    Check the names here first:
@@ -287,7 +288,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    state = serving._serving_api._get_llm_gateway()  # get_llm_gateway() leaves out externalModels
    granted = sorted(m["name"] for m in state.get("externalModels") or [])
    print("available:", state["available"], "enabled:", state["enabled"], "blocked by:", state.get("reservedDeployment"))
-   print("granted:", granted, "default routable:", state.get("defaultRoutable"))
+   print("granted:", granted, "default:", state.get("defaultModel"), "routable:", state.get("defaultRoutable"))
    # Only the roles set to gateway; llm.vision_model only when requirements.documents_scan is true, or an older item scans, and requirements.vision_model is set.
    for role, model in {"llm": "<model>", "llm_fast": "<model>", "embedding": "<model>", "llm.vision_model": "<model>"}.items():
        if model == "default":

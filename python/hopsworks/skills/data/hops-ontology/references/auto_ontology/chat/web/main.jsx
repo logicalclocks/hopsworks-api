@@ -130,7 +130,8 @@ function useKeptSession() {
 
 // The session in the agent's state, which every run sends: put back
 // whenever the state changes, since CopilotKit empties it when the chat
-// opens another conversation. A reply saying the app keeps no token for the
+// opens another conversation, and again as a run starts, since it does not
+// always say so. A reply saying the app keeps no token for the
 // member asks for a session again at once, rather than at the next renewal.
 function Session({ session, renew }) {
   const { config, threadId } = useChat();
@@ -146,7 +147,11 @@ function Session({ session, renew }) {
       if (typeof reply?.content === "string" && reply.content.startsWith(NO_TOKEN)) renew();
     };
     put();
-    const { unsubscribe } = agent.subscribe({ onStateChanged: put, onRunFinalized: refused });
+    const { unsubscribe } = agent.subscribe({
+      onStateChanged: put,
+      onRunInitialized: ({ state }) => (session ? { state: { ...state, [SESSION_STATE]: session } } : undefined),
+      onRunFinalized: refused,
+    });
     return unsubscribe;
   }, [agent, session, threadId, renew]);
   return null;
