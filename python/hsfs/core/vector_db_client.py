@@ -211,9 +211,9 @@ class VectorDbClient:
             not exact and (max_distance is not None or min_score is not None),
         )
         col_name = embedding_feature.embedding_index.col_prefix + embedding_feature.name
-        filter_clauses = [
-            {"exists": {"field": col_name}},
-        ] + self._get_query_filter(filter, embedding_feature.embedding_index.col_prefix)
+        filter_clauses = self._get_query_filter(
+            filter, embedding_feature.embedding_index.col_prefix
+        )
         if not index_name:
             index_name = embedding_feature.embedding_index.index_name
 
@@ -543,7 +543,11 @@ class VectorDbClient:
             **body,
             "query": {
                 "script_score": {
-                    "query": {"bool": {"filter": filter_clauses}},
+                    "query": {
+                        "bool": {
+                            "filter": [{"exists": {"field": col_name}}, *filter_clauses]
+                        }
+                    },
                     "script": script,
                 }
             },
@@ -667,6 +671,11 @@ class VectorDbClient:
         filter_clauses: list[dict[str, Any]],
         filter_inside: bool,
     ) -> dict[str, Any]:
+        if filter_inside and not filter_clauses and "k" in knn:
+            # Only rows that have a vector are searched. Asking for them in a filter makes OpenSearch score every row of its smaller segments instead of walking their graphs.
+            # A radial search keeps the filter: without it the rows exactly on the bound are missed.
+            return {"knn": {col_name: knn}}
+        filter_clauses = [{"exists": {"field": col_name}}, *filter_clauses]
         if filter_inside:
             return {
                 "knn": {col_name: {**knn, "filter": {"bool": {"must": filter_clauses}}}}
