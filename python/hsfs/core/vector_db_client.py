@@ -927,6 +927,14 @@ class VectorDbClient:
             )
         return frozenset(granted)
 
+    @staticmethod
+    def _as_text(value) -> str:
+        """The text a string feature is compared with.
+
+        JSON would send `true` where the index holds `True`, and `str` of a string enum is its name, where JSON sends its value.
+        """
+        return value if isinstance(value, str) else str(value)
+
     def _convert_string_filter(self, feature_name, condition, value, by_phrase=True):
         """The query for an equality, a membership or a `like` on a string feature; None for another condition.
 
@@ -945,8 +953,7 @@ class VectorDbClient:
                 raise FeatureStoreException(
                     f"A similarity search filter cannot compare the string feature '{feature_name}' with None."
                 )
-            # One spelling for both comparisons: JSON would send `true` where the words hold `True`.
-            return item if isinstance(item, str) else str(item)
+            return self._as_text(item)
 
         def either(on_whole_value, on_words):
             return {
@@ -1060,10 +1067,8 @@ class VectorDbClient:
     ) -> list[list[dict]]:
         """Read one exact-key result set per entry, in one round trip.
 
-        The searches are the same `match` queries `_read(keys=...)` builds one
-        at a time, sent together and answered in order, so the results line up
-        with `key_sets` by position and nothing about the matching changes. An
-        entry that matched nothing keeps its place as an empty list.
+        The searches are the queries `_read(keys=...)` builds one at a time, sent together and answered in order, so the results line up with `key_sets` by position.
+        An entry that matched nothing keeps its place as an empty list.
         """
         if not key_sets:
             return []
@@ -1082,16 +1087,7 @@ class VectorDbClient:
             body.append({"index": index_name})
             body.append(
                 {
-                    "query": {
-                        "bool": {
-                            "must": [
-                                {"match": {key: value}}
-                                for key, value in self._rewrite_result_key(
-                                    keys, self._fg_col_vdb_col_map[fg_id]
-                                ).items()
-                            ]
-                        }
-                    },
+                    "query": self._key_query(fg_id, schema, keys),
                     "_source": source,
                 }
             )
@@ -1105,9 +1101,38 @@ class VectorDbClient:
                     ),
                 )
                 for item in response.get("hits", {}).get("hits", [])
+                if self._holds_keys(fg_id, schema, keys, item["_source"])
             ]
-            for response in responses
+            for keys, response in zip(key_sets, responses, strict=True)
         ]
+
+    def _key_query(self, fg_id, schema, keys: dict) -> dict:
+        """The query for the rows with these key values: a string is compared whole, like in a filter."""
+        types = {feature.name: feature.type for feature in schema}
+        must = []
+        for name, value in keys.items():
+            field = self._fg_col_vdb_col_map[fg_id].get(name)
+            if field is None:
+                raise FeatureStoreException(
+                    f"Feature '{name}' from embedding feature group is not found in the query"
+                )
+            if (types.get(name) or "").lower() == "string":
+                must.append(self._convert_string_filter(field, Filter.EQ, value))
+            else:
+                must.append({"match": {field: value}})
+        return {"bool": {"must": must}}
+
+    def _holds_keys(self, fg_id, schema, keys: dict, source: dict) -> bool:
+        """Whether a document has the string keys asked for.
+
+        A document without the `keyword` subfield is found by the words of its key, so a longer key that holds them is found too.
+        """
+        types = {feature.name: (feature.type or "").lower() for feature in schema}
+        return all(
+            source.get(self._fg_col_vdb_col_map[fg_id][name]) == self._as_text(value)
+            for name, value in keys.items()
+            if types.get(name) == "string"
+        )
 
     def _read(
         self,
@@ -1130,18 +1155,7 @@ class VectorDbClient:
         )
         if keys:
             # Do not add filter query to keys match query
-            query = {
-                "query": {
-                    "bool": {
-                        "must": [
-                            {"match": {key: value}}
-                            for key, value in self._rewrite_result_key(
-                                keys, self._fg_col_vdb_col_map[fg_id]
-                            ).items()
-                        ]
-                    }
-                },
-            }
+            query = {"query": self._key_query(fg_id, schema, keys)}
         else:
             if not pk:
                 raise FeatureStoreException("No pk provided.")
@@ -1193,6 +1207,7 @@ class VectorDbClient:
                 ),
             )
             for item in results["hits"]["hits"]
+            if not keys or self._holds_keys(fg_id, schema, keys, item["_source"])
         ]
 
     @staticmethod

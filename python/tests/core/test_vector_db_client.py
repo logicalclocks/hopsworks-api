@@ -20,6 +20,7 @@ import math
 import time
 import weakref
 from datetime import datetime
+from enum import Enum
 from unittest import mock
 from unittest.mock import MagicMock
 
@@ -30,6 +31,7 @@ from hopsworks_common.core.opensearch import (
 )
 from hopsworks_common.util import _convert_event_time_to_timestamp
 from hsfs.client.exceptions import FeatureStoreException, VectorDatabaseException
+from hsfs.constructor.filter import Filter
 from hsfs.core import vector_db_client
 from hsfs.embedding import EmbeddingIndex
 from hsfs.feature import Feature
@@ -1799,6 +1801,8 @@ class TestBatchedEmbeddingReads:
     sequential reads before the online store was touched at all.
     """
 
+    schema = [Feature("col", type="string")]
+
     def _client(self, mocker, hits_per_entry):
         client = vector_db_client.VectorDbClient.__new__(
             vector_db_client.VectorDbClient
@@ -1827,39 +1831,87 @@ class TestBatchedEmbeddingReads:
     def test_one_request_carries_every_entry(self, mocker):
         client, opensearch, searches = self._client(
             mocker,
-            [[{"_source": {"vdb_col": 1}}], [{"_source": {"vdb_col": 2}}]],
+            [[{"_source": {"vdb_col": "a"}}], [{"_source": {"vdb_col": "b"}}]],
         )
 
         results = client._read_many(
-            1, ["col"], [{"col": "a"}, {"col": "b"}], index_name="idx"
+            1, self.schema, [{"col": "a"}, {"col": "b"}], index_name="idx"
         )
 
-        assert results == [[{"col": 1}], [{"col": 2}]]
+        assert results == [[{"col": "a"}], [{"col": "b"}]]
         assert opensearch._multi_search.call_count == 1
-        # a header and a body per entry, and the query is the same match query
+        # a header and a body per entry
         assert len(searches["body"]) == 4
         assert searches["body"][0] == {"index": "idx"}
         assert searches["body"][1]["query"] == {
-            "bool": {"must": [{"match": {"vdb_col": "a"}}]}
+            "bool": {
+                "must": [
+                    client._convert_string_filter("vdb_col", Filter.EQ, "a"),
+                ]
+            }
         }
 
-    def test_an_entry_that_matched_nothing_keeps_its_place(self, mocker):
-        client, _, _ = self._client(mocker, [[], [{"_source": {"vdb_col": 2}}]])
-
-        results = client._read_many(
-            1, ["col"], [{"col": "a"}, {"col": "b"}], index_name="idx"
+    def test_a_longer_key_with_the_same_words_is_not_the_row_asked_for(self, mocker):
+        # What an index without the `keyword` subfield answers for the key `customer`.
+        client, _, _ = self._client(
+            mocker,
+            [
+                [
+                    {"_source": {"vdb_col": "customer west"}},
+                    {"_source": {"vdb_col": "customer"}},
+                ],
+                [{"_source": {"vdb_col": "Customer"}}],
+            ],
         )
 
-        assert results == [[], [{"col": 2}]]
+        results = client._read_many(
+            1,
+            self.schema,
+            [{"col": "customer"}, {"col": "customer"}],
+            index_name="idx",
+        )
+
+        assert results == [[{"col": "customer"}], []]
+
+    def test_a_number_given_for_a_string_key_is_compared_as_text(self, mocker):
+        client, _, _ = self._client(
+            mocker,
+            [[{"_source": {"vdb_col": "123-west"}}, {"_source": {"vdb_col": "123"}}]],
+        )
+
+        results = client._read_many(1, self.schema, [{"col": 123}], index_name="idx")
+
+        assert results == [[{"col": "123"}]]
+
+    def test_a_string_enum_is_compared_by_its_value(self, mocker):
+        class Region(str, Enum):
+            WEST = "west"
+
+        client, _, _ = self._client(mocker, [[{"_source": {"vdb_col": "west"}}]])
+
+        results = client._read_many(
+            1, self.schema, [{"col": Region.WEST}], index_name="idx"
+        )
+
+        assert results == [[{"col": "west"}]]
+
+    def test_an_entry_that_matched_nothing_keeps_its_place(self, mocker):
+        client, _, _ = self._client(mocker, [[], [{"_source": {"vdb_col": "b"}}]])
+
+        results = client._read_many(
+            1, self.schema, [{"col": "a"}, {"col": "b"}], index_name="idx"
+        )
+
+        assert results == [[], [{"col": "b"}]]
 
     def test_no_entries_is_no_request(self, mocker):
         client, opensearch, _ = self._client(mocker, [])
 
-        assert client._read_many(1, ["col"], [], index_name="idx") == []
+        assert client._read_many(1, self.schema, [], index_name="idx") == []
         opensearch._multi_search.assert_not_called()
 
     def test_a_feature_group_without_an_embedding_is_refused(self, mocker):
         client, _, _ = self._client(mocker, [])
 
         with pytest.raises(FeatureStoreException, match="does not have embedding"):
-            client._read_many(99, ["col"], [{"col": "a"}], index_name="idx")
+            client._read_many(99, self.schema, [{"col": "a"}], index_name="idx")

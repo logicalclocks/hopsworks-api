@@ -627,6 +627,41 @@ class TestFeatureView:
 
         assert init_serving.call_args.kwargs["init_rest_client"] is True
 
+    @pytest.mark.parametrize(
+        ("method", "keys", "passed_as"),
+        [
+            ("get_feature_vector_async", {"primary_key": 1}, "entry"),
+            ("get_feature_vectors_async", [{"primary_key": 1}], "entries"),
+        ],
+    )
+    def test_the_async_calls_take_the_serving_keys_as_the_blocking_ones(
+        self, mocker, method, keys, passed_as
+    ):
+        import asyncio
+
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        fv = feature_view.FeatureView(
+            name="fv_name",
+            query=fg1.select_features(),
+            featurestore_id=99,
+            featurestore_name="test_fs",
+        )
+        fv._vector_server._serving_initialized = True
+        fv._vector_db_client = None
+        asked = []
+
+        async def answered(**kwargs):
+            asked.append(kwargs)
+            return [1]
+
+        mocker.patch.object(fv._vector_server, f"_{method}", side_effect=answered)
+
+        asyncio.run(getattr(fv, method)(serving_keys=keys))
+
+        assert asked[0][passed_as] == keys
+        assert "serving_keys" not in asked[0]
+
     def test_from_response_json_basic_info_deprecated(self, mocker, backend_fixtures):
         # Arrange
         mocker.patch("hsfs.engine._get_type")

@@ -271,19 +271,22 @@ def main() -> None:
     project = hopsworks.login()
     datasets = project.get_dataset_api()
     encoder, model = load_model(project, args.model, args.model_version)
-    names = sorted(
-        Path(p).name for p in datasets.list(args.docs) if Path(p).suffix.lower() in SUFFIXES
-    )
+    listed = []
+    while page := datasets.list(args.docs, offset=len(listed), limit=1000):
+        listed.extend(page)
+    names = sorted({Path(p).name for p in listed if Path(p).suffix.lower() in SUFFIXES})
     _logger.info("%d documents in %s", len(names), args.docs)
 
     chunks = []
+    skipped = []
     with tempfile.TemporaryDirectory() as tmp:
         for name in names:
-            local = datasets.download(f"{args.docs}/{name}", tmp, overwrite=True)
             try:
+                local = datasets.download(f"{args.docs}/{name}", tmp, overwrite=True)
                 found = chunk_document(Path(local))
             except Exception as exc:  # noqa: BLE001 - one unreadable file must not stop the rest
                 _logger.warning("skipped %s: %s", name, exc)
+                skipped.append(name)
                 continue
             _logger.info("%s: %d chunks", name, len(found))
             chunks.extend(found)
@@ -305,12 +308,13 @@ def main() -> None:
     # Rows of documents removed from the directory, or chunks a document lost.
     current = {c.chunk_id for c in chunks}
     try:
-        stored = fg.read(dataframe_type="pandas")[["chunk_id"]]
+        stored = fg.read(dataframe_type="pandas")[["chunk_id", "doc_name"]]
     except Exception:  # noqa: BLE001 - a new feature group has no offline rows yet
-        stored = pd.DataFrame({"chunk_id": []})
-    stale = stored[~stored["chunk_id"].isin(current)]
+        stored = pd.DataFrame({"chunk_id": [], "doc_name": []})
+    # A document that could not be read this time keeps its rows.
+    stale = stored[~stored["chunk_id"].isin(current) & ~stored["doc_name"].isin(skipped)]
     if len(stale):
-        fg.remove_rows(stale)
+        fg.remove_rows(stale[["chunk_id"]])
     _logger.info(
         "wrote %d chunks, removed %d stale, into %s v%s",
         len(chunks),
