@@ -688,17 +688,25 @@ class TestDatasetApiDownload:
 
         assert self._files(destination) == before
 
-    def test_a_refused_download_keeps_the_local_file(self, mocker, client, destination):
+    def test_the_local_file_is_removed_before_the_download_starts(
+        self, mocker, client, destination
+    ):
         mocker.patch.object(
             DatasetApi, "_get", return_value={"attributes": {"dir": False, "size": 3}}
         )
-        client._send_request.side_effect = _make_rest_api_error(110050, 403)
-        before = self._files(destination)
+        local_file = destination / "a.csv"
+        existed = []
+        response = client._send_request.return_value
 
-        with pytest.raises(RestAPIError):
-            DatasetApi().download("Models/a.csv", str(destination), overwrite=True)
+        def send_request(*args, **kwargs):
+            existed.append(local_file.exists())
+            return response
 
-        assert self._files(destination) == before
+        client._send_request.side_effect = send_request
+
+        DatasetApi().download("Models/a.csv", str(destination), overwrite=True)
+
+        assert existed == [False]
 
     def test_an_existing_file_is_replaced_only_with_overwrite(
         self, mocker, client, destination

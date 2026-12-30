@@ -143,19 +143,22 @@ class DatasetApi:
             raise IsADirectoryError(
                 f"{local_path} is a directory, and a downloaded file cannot replace it"
             )
-        if not overwrite and os.path.exists(local_path):
+        if overwrite:
+            # Before the request: on a HopsFS mount this can be the remote file itself, and removing it while it is read cuts the download short without an error.
+            if os.path.isfile(local_path):
+                os.remove(local_path)
+        elif os.path.exists(local_path):
             raise OSError(
                 f"{local_path} already exists, set overwrite=True to overwrite it"
             )
 
         file_size = int(metadata["attributes"]["size"])
-        response = _client._send_request(
-            "GET", path_params, query_params=query_params, stream=True
-        )
-        # Only now that the server has answered, so a failed request keeps the local file.
-        if os.path.isfile(local_path):
-            os.remove(local_path)
-        with response, open(local_path, "wb") as f:
+        with (
+            _client._send_request(
+                "GET", path_params, query_params=query_params, stream=True
+            ) as response,
+            open(local_path, "wb") as f,
+        ):
             pbar = None
             try:
                 pbar = tqdm(
