@@ -213,9 +213,10 @@ class ExecutionEngine:
             )
 
         if updated_execution.state in constants.JOBS.ERROR_STATES:
-            raise JobExecutionException(
-                f"Python App failed to start. State: {updated_execution.state}"
-            )
+            message = f"Python App failed to start. State: {updated_execution.state}"
+            if updated_execution._reason:
+                message += f". {updated_execution._reason}"
+            raise JobExecutionException(message)
 
         return updated_execution
 

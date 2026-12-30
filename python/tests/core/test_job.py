@@ -738,6 +738,48 @@ class TestJob:
 
         assert "Python App failed to start" in str(e_info.value)
 
+    @pytest.mark.parametrize(
+        ("reason", "message"),
+        [
+            (
+                "Crashed: The app exited with code 1.",
+                "Python App failed to start. State: FAILED. Crashed: The app exited"
+                " with code 1.",
+            ),
+            (None, "Python App failed to start. State: FAILED"),
+        ],
+    )
+    def test_run_python_app_that_fails_to_start_says_why(self, mocker, reason, message):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mocker.patch("hopsworks_common.engine.execution_engine.time.sleep")
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        app_job = mocker.Mock(job_type="PYTHON_APP")
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            id=1, state="INITIALIZING", job=app_job
+        )
+        mock_execution_api.return_value._get.return_value = execution.Execution(
+            id=1, state="FAILED", reason=reason, job=app_job
+        )
+        j = job.Job(
+            id="test_id",
+            name="myapp",
+            creation_time=None,
+            config={},
+            job_type="PYTHON_APP",
+            creator=None,
+        )
+
+        # Act
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            j.run()
+
+        # Assert
+        assert str(e_info.value) == message
+
 
 class TestExecution:
     def test_app_url_with_monitoring(self, mocker):
