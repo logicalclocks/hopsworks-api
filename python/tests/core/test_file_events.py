@@ -344,6 +344,38 @@ class TestWatch:
         assert len(consumer.stored) == 32
         assert clock.called
 
+    def test_counts_the_timeout_from_when_kafka_lets_it_read(self, mocker):
+        clock = [1000.0]
+        mocker.patch.object(
+            file_event_engine.time, "time", side_effect=lambda: clock[0]
+        )
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=lambda: clock[0]
+        )
+        events, consumer, _ = _watch(mocker, [_event(1, 1)], timeout=10)
+        poll = consumer.poll
+        joining = iter(range(3))
+
+        def slow_poll(timeout):
+            clock[0] += 9
+            return poll(timeout) if next(joining, None) is None else None
+
+        consumer.poll = slow_poll
+
+        assert [e.id for e in events] == ["1-1"]
+
+    def test_tells_when_kafka_never_lets_it_read(self, mocker):
+        clock = itertools.count(1000, 50)
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
+        )
+        events, consumer, _ = _watch(mocker, [], timeout=10)
+        consumer.poll = lambda timeout: None
+
+        with pytest.raises(TimeoutError, match="demo_file_events"):
+            list(events)
+        assert consumer.closed
+
     def test_skips_events_it_cannot_read(self, mocker):
         broken = [
             _event(1, 1, rules=None),
@@ -522,11 +554,19 @@ class TestRules:
         assert config == {"group.id": expected, "bootstrap.servers": "b:9092"}
         engine.return_value._events.assert_called_once_with(3)
 
-    @pytest.mark.parametrize("external", [True, False])
+        client._project_name = "other"
+        with pytest.raises(RuntimeError, match="demo"):
+            get_rule()
+
+    @pytest.mark.parametrize(
+        ("external", "folder", "downloads"),
+        [(True, None, True), (True, "/tmp/certs", False), (False, None, False)],
+    )
     def test_watch_outside_the_cluster_gets_the_certificates_first(
-        self, mocker, client, external
+        self, mocker, client, external, folder, downloads
     ):
         client._is_external.return_value = external
+        client._cert_folder = folder
         mocker.patch(
             "hopsworks_common.core.kafka_api.KafkaApi.get_default_config",
             side_effect=lambda: {"downloaded": client._download_certs.called},
@@ -535,7 +575,7 @@ class TestRules:
 
         DatasetApi().watch("pdfs")
 
-        assert engine.call_args[0][2]["downloaded"] is external
+        assert engine.call_args[0][2]["downloaded"] is downloads
 
 
 class TestWalk:
@@ -711,6 +751,12 @@ class TestCallbackEvents:
         expected = [f"1-{i}" for i in range(4)]
         expected[missing] = "overflow"
         assert got == expected
+
+    def test_start_the_sequences_again_at_each_gap(self, run):
+        # RonDB lost the last changes in both gaps, and then gave the file sequences that it had before.
+        records = [_event(1, 5), None, _event(1, 3), None, _event(1, 2)]
+
+        assert run([[0, 0, 5]], [records]) == ["1-5", "overflow", "1-3", "1-2"]
 
     def test_ignore_what_is_missing_between_the_ranges(self, run):
         records = [_event(1, i) for i in range(5)]

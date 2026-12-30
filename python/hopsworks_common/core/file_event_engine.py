@@ -44,6 +44,9 @@ if TYPE_CHECKING:
 # Files whose last sequence number a consumer remembers, to skip events that are published twice.
 _REMEMBERED_FILES = 100_000
 
+# So long without an answer from Kafka to a program that does not want to wait for ever is a failure.
+_SILENCE_S = 120
+
 
 class _FileEventReader:
     """What the ways to read the events of a rule have in common."""
@@ -169,6 +172,8 @@ class _FileEventEngine(_FileEventReader):
         self._gap = False
         # By partition, the offset that the next record has unless Kafka deleted it.
         self._next: dict[int, int] = {}
+        # Since when no event of the rule has come: None until Kafka lets this consumer read, which can take seconds.
+        self._waiting_since: float | None = None
 
     def _refresh(self) -> None:
         try:
@@ -182,7 +187,7 @@ class _FileEventEngine(_FileEventReader):
         consumer = confluent_kafka.Consumer(self._config)
         try:
             consumer.subscribe([self._rule.topic], on_assign=self._on_assign)
-            waiting_since = time.time()
+            asked = time.monotonic()
             while True:
                 message = consumer.poll(1.0 if timeout is None else min(1.0, timeout))
                 if message is not None and message.error():
@@ -198,9 +203,16 @@ class _FileEventEngine(_FileEventReader):
                 if self._gap:
                     self._gap = False
                     yield self._overflow()
-                    waiting_since = time.time()
+                    self._waiting_since = time.time()
                 if message is None:
-                    if timeout is not None and time.time() - waiting_since >= timeout:
+                    if timeout is None:
+                        continue
+                    if self._waiting_since is None:
+                        if time.monotonic() - asked > max(timeout, _SILENCE_S):
+                            raise TimeoutError(
+                                f"Kafka did not let this program read {self._rule.topic}."
+                            )
+                    elif time.time() - self._waiting_since >= timeout:
                         return
                     continue
                 found = False
@@ -211,10 +223,10 @@ class _FileEventEngine(_FileEventReader):
                 with contextlib.suppress(confluent_kafka.KafkaException):
                     consumer.store_offsets(message)
                 if found:
-                    waiting_since = time.time()
+                    self._waiting_since = time.time()
                 elif (
                     timeout is not None
-                    and message.timestamp()[1] / 1000 - waiting_since > timeout
+                    and message.timestamp()[1] / 1000 - self._waiting_since > timeout
                 ):
                     # The topic has gone on for that long without an event of the rule.
                     return
@@ -230,6 +242,8 @@ class _FileEventEngine(_FileEventReader):
             read = max(partition.offset, 0)
             self._gap |= first > read
             self._next[partition.partition] = max(first, read)
+        if self._waiting_since is None:
+            self._waiting_since = time.time()
 
 
 class _CallbackEventReader(_FileEventReader):
@@ -240,8 +254,6 @@ class _CallbackEventReader(_FileEventReader):
     ENV = "HOPS_FILE_EVENTS"
     # Up to so many records between two ranges are read, which takes less than asking Kafka for the second one.
     SKIPPED = 1000
-    # Kafka has all that is asked for, so this long without an answer is a failure.
-    SILENCE_S = 120
 
     @classmethod
     def _batch(cls) -> dict[str, Any]:
@@ -273,11 +285,12 @@ class _CallbackEventReader(_FileEventReader):
                     while position is not None and position < end:
                         message = self._next_message(consumer, topic)
                         offset = end if message is None else message.offset()
-                        if offset > max(position, first) and not told:
+                        if offset > max(position, first):
                             # Kafka has deleted them.
-                            told = True
                             self._forget(partition)
-                            yield self._overflow()
+                            if not told:
+                                told = True
+                                yield self._overflow()
                         if offset >= end:
                             position = None
                             continue
@@ -298,7 +311,7 @@ class _CallbackEventReader(_FileEventReader):
                 if message.error().code() == confluent_kafka.KafkaError._PARTITION_EOF:
                     return None
                 raise confluent_kafka.KafkaException(message.error())
-            if time.monotonic() - asked > self.SILENCE_S:
+            if time.monotonic() - asked > _SILENCE_S:
                 raise TimeoutError(
-                    f"Kafka did not return the events in {topic} for {self.SILENCE_S} seconds."
+                    f"Kafka did not return the events in {topic} for {_SILENCE_S} seconds."
                 )

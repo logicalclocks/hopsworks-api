@@ -1587,7 +1587,7 @@ class DatasetApi:
                 All programs of the project that watch the rule are in one group when it is `None`.
                 A new group starts with the oldest events in the topic.
             timeout:
-                Seconds without an event after which the loop ends; it runs on when this is `None`.
+                Seconds without an event after which the loop ends, counted from when Kafka lets the program read; it runs on when this is `None`.
                 The events that are in the topic already are read first, however long that takes.
 
         Returns:
@@ -1596,25 +1596,36 @@ class DatasetApi:
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
             ModuleNotFoundError: If `confluent-kafka` is not installed.
+            RuntimeError: If the program logs in to another project while it reads the events.
+            TimeoutError: If there is a `timeout` and Kafka does not answer.
         """
         project = client._get_instance()._project_name
+
+        def get_rule() -> file_event.FileEventRule:
+            if client._get_instance()._project_name != project:
+                raise RuntimeError(
+                    f"The program has logged in to another project since it began to read the events of {project}."
+                )
+            return self.get_event_rule(rule)
+
         config = self._get_kafka_config()
         # Projects share the names of groups in Kafka. No rule has a dot in its name.
         config["group.id"] = f"{project}__fsevents__{rule}" + (
             f".{group}" if group else ""
         )
         return file_event_engine._FileEventEngine(
-            self.get_event_rule(rule),
+            get_rule(),
             project,
             config,
             self._walk,
-            lambda: self.get_event_rule(rule),
+            get_rule,
         )._events(timeout)
 
     @staticmethod
     def _get_kafka_config() -> dict[str, Any]:
         _client = client._get_instance()
-        if _client._is_external():
+        # Python clients have them since the login, and other watches may be reading them.
+        if _client._is_external() and _client._cert_folder is None:
             _client._download_certs()
         return kafka_api.KafkaApi().get_default_config()
 
