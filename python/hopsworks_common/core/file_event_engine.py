@@ -1,0 +1,189 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+
+from __future__ import annotations
+
+import contextlib
+import time
+from collections import OrderedDict
+from typing import TYPE_CHECKING, Any
+
+from hopsworks_common import file_event
+from hopsworks_common.core.constants import HAS_CONFLUENT_KAFKA
+from hopsworks_common.decorators import _uses_confluent_kafka
+from hopsworks_common.file_event import FileEvent
+
+
+if HAS_CONFLUENT_KAFKA:
+    import confluent_kafka
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from hopsworks_common.core.inode import Inode
+    from hopsworks_common.file_event import FileEventRule
+
+
+# Files whose last sequence number a consumer remembers, to skip events that are published twice.
+_REMEMBERED_FILES = 100_000
+
+
+class _FileEventReader:
+    """What the ways to read the events of a rule have in common."""
+
+    @_uses_confluent_kafka
+    def __init__(
+        self,
+        rule: FileEventRule,
+        project: str,
+        config: dict[str, Any],
+        walk: Callable[[str], Iterator[Inode]],
+    ) -> None:
+        self._rule = rule
+        self._path = f"/Projects/{project}/{rule.path}"
+        self._config = {**config, "auto.offset.reset": "earliest"}
+        self._walk = walk
+        self._sequences: OrderedDict[int, int] = OrderedDict()
+        self._last_overflow: str | None = None
+
+    def _overflow(self) -> FileEvent:
+        self._sequences.clear()
+        return FileEvent(file_event.OVERFLOW, self._path, is_dir=True)
+
+    def _read(self, message) -> Iterator[FileEvent]:
+        """The events for the caller in a record: none for a record of another rule or one that came before."""
+        event = FileEvent._from_message(message.value(), self._path)
+        if (
+            event is not None
+            and self._rule.name in event._rules
+            and self._is_new(event)
+        ):
+            yield from self._expand(event)
+
+    def _is_new(self, event: FileEvent) -> bool:
+        if event.type == file_event.OVERFLOW:
+            # Each partition has a copy of it.
+            if event.id == self._last_overflow:
+                return False
+            self._last_overflow = event.id
+            self._sequences.clear()
+            return True
+        if event.sequence <= self._sequences.get(event.inode, -1):
+            return False
+        self._sequences[event.inode] = event.sequence
+        self._sequences.move_to_end(event.inode)
+        if len(self._sequences) > _REMEMBERED_FILES:
+            self._sequences.popitem(last=False)
+        return True
+
+    def _expand(self, event: FileEvent) -> Iterator[FileEvent]:
+        """The event, or for a directory that moved to where the rule sees it, one for each file it brought."""
+        if not (event.is_dir and event.type == file_event.MOVED_TO):
+            yield event
+            return
+        # The rule's directory can be below the one that moved.
+        holds_rule = self._path.startswith(event.path + "/")
+        if not holds_rule and self._rule.suffix is None:
+            yield event
+        for inode in self._walk(self._path if holds_rule else event.path):
+            if inode.under_construction or (
+                self._rule.suffix is not None
+                and (inode.dir or not inode.path.endswith(self._rule.suffix))
+            ):
+                continue
+            old_path = event.old_path
+            if old_path is not None:
+                old_path += inode.path[len(event.path) :]
+            yield FileEvent(
+                file_event.MOVED_TO,
+                inode.path,
+                is_dir=inode.dir,
+                size=inode._size,
+                time=event.time,
+                user=event.user,
+                old_path=old_path,
+                project=event.project,
+                dataset=event.dataset,
+            )
+
+
+class _FileEventEngine(_FileEventReader):
+    """Reads the events of a rule as they come, in a consumer group."""
+
+    def __init__(self, rule, project, config, walk) -> None:
+        super().__init__(rule, project, config, walk)
+        self._config.update(
+            {
+                # An event counts as read when the caller asks for the next one, and not when it was fetched.
+                "enable.auto.offset.store": False,
+                "enable.auto.commit": True,
+                "auto.commit.interval.ms": 1000,
+                # The longest there is: the caller takes as long as it needs for an event.
+                "max.poll.interval.ms": 86_400_000,
+            }
+        )
+        self._gap = False
+        # By partition, the offset that the next record has unless Kafka deleted it.
+        self._next: dict[int, int] = {}
+
+    def _events(self, timeout: float | None) -> Iterator[FileEvent]:
+        consumer = confluent_kafka.Consumer(self._config)
+        try:
+            consumer.subscribe([self._rule.topic], on_assign=self._on_assign)
+            waiting_since = time.time()
+            while True:
+                message = consumer.poll(1.0 if timeout is None else min(1.0, timeout))
+                if message is not None and message.error():
+                    if not message.error().retriable():
+                        raise confluent_kafka.KafkaException(message.error())
+                    message = None
+                if message is not None:
+                    expected = self._next.get(message.partition(), message.offset())
+                    self._gap |= message.offset() > expected
+                    self._next[message.partition()] = message.offset() + 1
+                if self._gap:
+                    self._gap = False
+                    yield self._overflow()
+                    waiting_since = time.time()
+                if message is None:
+                    if timeout is not None and time.time() - waiting_since >= timeout:
+                        return
+                    continue
+                found = False
+                for event in self._read(message):
+                    found = True
+                    yield event
+                # Another consumer of the group has the partition when the caller took too long, and reads the event again.
+                with contextlib.suppress(confluent_kafka.KafkaException):
+                    consumer.store_offsets(message)
+                if found:
+                    waiting_since = time.time()
+                elif (
+                    timeout is not None
+                    and message.timestamp()[1] / 1000 - waiting_since > timeout
+                ):
+                    # The topic has gone on for that long without an event of the rule.
+                    return
+        finally:
+            consumer.close()
+
+    def _on_assign(self, consumer, partitions) -> None:
+        """Notes when Kafka has deleted events that this group has not read."""
+        for partition in consumer.committed(partitions, timeout=30):
+            self._next.pop(partition.partition, None)
+            first, _ = consumer.get_watermark_offsets(partition, timeout=30)
+            if first > max(partition.offset, 0):
+                self._gap = True

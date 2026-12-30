@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import math
 import os
@@ -28,13 +29,22 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, Any, Literal
 
 from hopsworks_apigen import also_available_as, deprecated, public
-from hopsworks_common import client, tag, usage, util
+from hopsworks_common import client, file_event, tag, usage, util
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
-from hopsworks_common.core import dataset, inode, users_api, variable_api
+from hopsworks_common.core import (
+    dataset,
+    file_event_engine,
+    inode,
+    kafka_api,
+    users_api,
+    variable_api,
+)
 from tqdm.auto import tqdm
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     import pandas as pd
     from hsfs.feature_group import FeatureGroup
 
@@ -1371,3 +1381,254 @@ class DatasetApi:
             name: Name of the tag schema whose tag is removed.
         """
         self.delete_tag(path, name)
+
+    # endregion
+
+    # region File Events
+
+    def _send_event_request(self, method: str, *path: str, **kwargs):
+        _client = client._get_instance()
+        path_params = ["project", _client._project_id, "fsevents", *path]
+        return _client._send_request(method, path_params, **kwargs)
+
+    def _write_event_rule(
+        self,
+        method: str,
+        *selector: str,
+        name: str,
+        path: str,
+        events: Sequence[str] | None,
+        suffix: str | None,
+    ) -> file_event.FileEventRule:
+        return file_event.FileEventRule.from_response_json(
+            self._send_event_request(
+                method,
+                "rules",
+                *selector,
+                headers={"content-type": "application/json"},
+                data=json.dumps(
+                    {
+                        "name": name,
+                        "path": path,
+                        "events": None if events is None else list(events),
+                        "suffix": suffix,
+                    }
+                ),
+            )
+        )
+
+    @public
+    @usage._method_logger
+    def create_event_rule(
+        self,
+        name: str,
+        path: str,
+        events: Sequence[str] | None = None,
+        suffix: str | None = None,
+    ) -> file_event.FileEventRule:
+        """Publish the changes of files below a directory to Kafka.
+
+        The rule covers every change made after this call returns.
+        Read the events with [`DatasetApi.watch`][hopsworks.core.dataset_api.DatasetApi.watch], or with any Kafka consumer from the rule's `topic`, which all members of the project can read.
+
+        Creating a rule needs the Data owner role.
+        A rule covers a dataset that the project owns, but not the `Users` dataset, where members keep private files.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            dataset_api.create_event_rule(
+                "new-invoices",
+                "Resources/invoices",
+                events=["created", "moved_to"],
+                suffix=".pdf",
+            )
+
+            for event in dataset_api.watch("new-invoices"):
+                print(event.type, event.path)
+            ```
+
+        Parameters:
+            name: Name of the rule, unique in the project: letters, digits, `_` and `-`, at most 63.
+            path: The directory to cover, with everything below it, relative to the project.
+            events: The types of [events][hopsworks.file_event.FileEvent] to publish: `created`, `modified`, `deleted`, `moved_from`, `moved_to`, `attributes` and `tagged`; all of them when it is `None`.
+            suffix: What the name of a file has to end with, for example `.pdf`; directories are then left out.
+
+        Returns:
+            The rule.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the rule exists already, the directory does not exist or cannot be covered, or the cluster does not publish file events.
+        """
+        return self._write_event_rule(
+            "POST", name=name, path=path, events=events, suffix=suffix
+        )
+
+    @public
+    @usage._method_logger
+    def update_event_rule(
+        self,
+        name: str,
+        path: str,
+        events: Sequence[str] | None = None,
+        suffix: str | None = None,
+    ) -> file_event.FileEventRule:
+        """Replace what a rule for file events covers.
+
+        The rule keeps nothing of what it covered before, so give every setting it should have.
+
+        Parameters:
+            name: Name of the rule.
+            path: The directory to cover, with everything below it, relative to the project.
+            events: The types of events to publish; all of them when it is `None`.
+            suffix: What the name of a file has to end with, or `None` for any name.
+
+        Returns:
+            The rule as it is now.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or the directory does not exist or cannot be covered.
+        """
+        return self._write_event_rule(
+            "PUT", name, name=name, path=path, events=events, suffix=suffix
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_rules(self) -> Sequence[file_event.FileEventRule]:
+        """Get the project's rules for file events.
+
+        Returns:
+            The rules, by name.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+        """
+        return file_event.FileEventRule.from_response_json(
+            self._send_event_request("GET", "rules")
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_rule(self, name: str) -> file_event.FileEventRule:
+        """Get one of the project's rules for file events.
+
+        Parameters:
+            name: Name of the rule.
+
+        Returns:
+            The rule.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
+        """
+        return file_event.FileEventRule.from_response_json(
+            self._send_event_request("GET", "rules", name)
+        )
+
+    @public
+    @usage._method_logger
+    def delete_event_rule(self, name: str) -> None:
+        """Stop publishing the changes a rule covers.
+
+        Events that are in the topic stay there.
+
+        Parameters:
+            name: Name of the rule.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
+        """
+        self._send_event_request("DELETE", "rules", name)
+
+    @public
+    @usage._method_logger
+    def watch(
+        self, rule: str, group: str | None = None, timeout: float | None = None
+    ) -> Iterator[file_event.FileEvent]:
+        """Read the events of a rule as they happen.
+
+        Works in jobs, notebooks and deployments, and outside the cluster where Kafka can be reached.
+
+        An event counts as read when the loop asks for the next one.
+        A program that stops in the middle of an event gets it again when it runs the next time, so handling an event twice must do no harm.
+        The events of one file come in order.
+
+        An event of type `overflow` says that events are missing, for example because Kafka deleted them before they were read.
+        List the directory in its `path` then.
+
+        When a directory is moved to where the rule sees it, each file it holds comes as a `moved_to` of its own.
+        These events have no `id`, `inode` and `sequence`, and count as read together, when the loop has had the last of them.
+
+        Example:
+            ```python
+            for event in dataset_api.watch("new-invoices", timeout=60):
+                if event.type == "overflow":
+                    index_all(event.path)
+                else:
+                    index(event.path)
+            ```
+
+        Parameters:
+            rule: Name of the rule.
+            group:
+                Programs with the same group share the events between them, and a group continues where it stopped.
+                All programs of the project that watch the rule are in one group when it is `None`.
+                A new group starts with the oldest events in the topic.
+            timeout: Seconds without an event after which the loop ends; it runs on when this is `None`.
+
+        Returns:
+            The events, one at a time.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
+            ModuleNotFoundError: If `confluent-kafka` is not installed.
+        """
+        project = client._get_instance()._project_name
+        config = kafka_api.KafkaApi().get_default_config()
+        # Projects share the names of groups in Kafka. No rule has a dot in its name.
+        config["group.id"] = f"{project}__fsevents__{rule}" + (
+            f".{group}" if group else ""
+        )
+        return file_event_engine._FileEventEngine(
+            self.get_event_rule(rule), project, config, self._walk
+        )._events(timeout)
+
+    def _walk(self, path: str) -> Iterator[inode.Inode]:
+        """What is below a directory, or nothing when it does not exist anymore."""
+        # All of a directory before the first entry: a caller that moves the files it is given would shift the pages.
+        try:
+            entries = self._list_all(path)
+        except RestAPIError as e:
+            if e.response.status_code in (
+                RestAPIError.STATUS_CODE_BAD_REQUEST,
+                RestAPIError.STATUS_CODE_NOT_FOUND,
+            ):
+                return
+            raise
+        for entry in entries:
+            yield entry
+            if entry.dir:
+                yield from self._walk(entry.path)
+
+    def _list_all(self, path: str) -> list[inode.Inode]:
+        limit = 1000
+        entries: dict[str, inode.Inode] = {}
+        while True:
+            known = len(entries)
+            offset = 0
+            while offset % limit == 0:
+                page = self._list_entries(path, offset=offset, limit=limit)
+                if not page:
+                    break
+                entries.update((entry.path, entry) for entry in page)
+                offset += len(page)
+            # A file that is deleted while the pages are read shifts another one to a page that was read before.
+            if offset < limit or len(entries) == known:
+                return list(entries.values())
+
+    # endregion

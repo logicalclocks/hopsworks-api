@@ -1,0 +1,172 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+import humps
+from hopsworks_apigen import public
+
+
+CREATED = "created"
+MODIFIED = "modified"
+DELETED = "deleted"
+MOVED_FROM = "moved_from"
+MOVED_TO = "moved_to"
+ATTRIBUTES = "attributes"
+TAGGED = "tagged"
+OVERFLOW = "overflow"
+
+
+@public("hopsworks.file_event.FileEventRule")
+@dataclass(frozen=True)
+class FileEventRule:
+    """Which changes of files a project publishes to its Kafka topic for file events."""
+
+    name: str
+    """Name of the rule, unique in the project."""
+
+    path: str
+    """The directory the rule covers with everything below it, relative to the project."""
+
+    topic: str
+    """The Kafka topic the events are published to."""
+
+    events: list[str]
+    """The types of events the rule covers."""
+
+    suffix: str | None = None
+    """What the name of a file has to end with, or `None` for any name."""
+
+    creator: str | None = None
+    """Username of the member who created the rule, or `None` when that account is gone."""
+
+    @classmethod
+    def from_response_json(
+        cls, json_dict: dict[str, Any]
+    ) -> FileEventRule | list[FileEventRule]:
+        decamelized = humps.decamelize(json_dict)
+        if "count" in decamelized:
+            return [cls._from_item(item) for item in decamelized.get("items") or []]
+        return cls._from_item(decamelized)
+
+    @classmethod
+    def _from_item(cls, item: dict[str, Any]) -> FileEventRule:
+        return cls(
+            name=item["name"],
+            path=item["path"].strip("/"),
+            topic=item["topic"],
+            events=list(item["events"]),
+            suffix=item.get("suffix"),
+            creator=item.get("creator"),
+        )
+
+
+@public("hopsworks.file_event.FileEvent")
+@dataclass(frozen=True)
+class FileEvent:
+    """A change of a file or directory in a dataset."""
+
+    type: str
+    """What happened.
+
+    - `created`: a new file was closed, or a directory was made.
+    - `modified`: an append, truncate or concat was completed.
+    - `deleted`: the file or directory is gone, also when its directory was deleted or another file replaced it.
+    - `moved_from` and `moved_to`: the old and the new path of a rename. Only one comes when the rule does not cover the other.
+    - `attributes`: the owner, group or permissions changed.
+    - `tagged`: tags or other extended attributes changed.
+    - `overflow`: events are missing. List the directory in `path` to see what is there now.
+    """
+
+    path: str
+    """Full path at the time of the change, for example `/Projects/demo/Resources/a.pdf`. The file can have moved since."""
+
+    is_dir: bool = False
+    """Whether it is a directory. A `moved_from` of a directory stands for everything that was below it."""
+
+    size: int | None = None
+    """Size of the file in bytes after the change."""
+
+    time: datetime | None = None
+    """When the change happened."""
+
+    user: str | None = None
+    """The HopsFS user who made the change, or `None` when unknown."""
+
+    old_path: str | None = None
+    """In a `moved_to`, where the file was before, when that is in the same dataset."""
+
+    new_path: str | None = None
+    """In a `moved_from`, where the file went, when that is in the same dataset."""
+
+    id: str | None = None
+    """Identifies the event: one that is published twice has the same `id` both times."""
+
+    inode: int | None = None
+    """Identifies the file for as long as it exists, across renames. A new file with the same path has another one."""
+
+    sequence: int | None = None
+    """Grows with each change of the same `inode`, with gaps."""
+
+    project: str | None = None
+    """The project that owns the dataset."""
+
+    dataset: str | None = None
+    """The dataset the file is in."""
+
+    _rules: tuple[str, ...] = field(default=(), repr=False)
+
+    @classmethod
+    def _from_message(cls, value: bytes | None, rule_path: str) -> FileEvent | None:
+        """The event in a record, or None for a record of anything else.
+
+        A topic that had the name before Hopsworks kept it for file events can hold others.
+        """
+        try:
+            return cls._from_record(json.loads(value or b""), rule_path)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _from_record(cls, item: dict[str, Any], rule_path: str) -> FileEvent:
+        if item["type"] != OVERFLOW and not all(
+            isinstance(item[key], int) for key in ("inode", "sequence")
+        ):
+            raise TypeError("not a change of a file")
+        time = item.get("time")
+        return cls(
+            type=item["type"],
+            # An overflow is about a dataset, and a reader has to list what its own rule covers.
+            path=item.get("path", rule_path),
+            is_dir=item.get("is_dir", item["type"] == OVERFLOW),
+            size=item.get("size"),
+            # Python before 3.11 does not read the Z.
+            time=datetime.fromisoformat(time.replace("Z", "+00:00")) if time else None,
+            user=item.get("user"),
+            old_path=item.get("old_path"),
+            new_path=item.get("new_path"),
+            id=item.get("id"),
+            inode=item.get("inode"),
+            sequence=item.get("sequence"),
+            project=item.get("project"),
+            dataset=item.get("dataset"),
+            _rules=tuple(item["rules"]),
+        )
