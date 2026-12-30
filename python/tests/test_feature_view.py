@@ -852,7 +852,7 @@ class TestFeatureView:
         )
 
         # Assert
-        assert fv._label_column_names == {"label"}
+        assert fv._label_column_names == ["label"]
 
     def test_get_feature_delegates_to_query(self, mocker):
         # FeatureView.get_feature is a thin wrapper over Query.get_feature.
@@ -1229,6 +1229,51 @@ class TestFeatureView:
         call_args_list = mock_engine.call_args_list
         assert call_args_list[0][0][2] is False  # (name, version, force)
         assert call_args_list[1][0][2] is True
+
+    def test_clean_deletes_the_feature_view_version(self, mocker):
+        mock_delete = mocker.patch(
+            "hsfs.core.feature_view_api.FeatureViewApi._delete_by_name_version",
+            autospec=True,
+        )
+
+        feature_view.FeatureView.clean(
+            feature_store_id=99,
+            feature_view_name="fv_name",
+            feature_view_version=1,
+        )
+
+        mock_delete.assert_called_once_with(mocker.ANY, "fv_name", 1, False)
+        assert mock_delete.call_args.args[0]._feature_store_id == 99
+
+    def test_clean_passes_force(self, mocker):
+        mock_delete = mocker.patch(
+            "hsfs.core.feature_view_api.FeatureViewApi._delete_by_name_version",
+            autospec=True,
+        )
+
+        feature_view.FeatureView.clean(
+            feature_store_id=99,
+            feature_view_name="fv_name",
+            feature_view_version=1,
+            force=True,
+        )
+
+        mock_delete.assert_called_once_with(mocker.ANY, "fv_name", 1, True)
+
+    def test_clean_rejects_a_non_integer_feature_store_id(self, mocker):
+        mock_delete = mocker.patch(
+            "hsfs.core.feature_view_api.FeatureViewApi._delete_by_name_version",
+            autospec=True,
+        )
+
+        with pytest.raises(ValueError, match="`feature_store_id` should be an integer"):
+            feature_view.FeatureView.clean(
+                feature_store_id="99",
+                feature_view_name="fv_name",
+                feature_view_version=1,
+            )
+
+        mock_delete.assert_not_called()
 
     def test_training_data_passes_normalized_tags(self, mocker):
         # Arrange
@@ -2172,7 +2217,7 @@ class TestFeatureViewTrainingDatasetVersionResolution:
         untransformed = fv._get_untransformed_feature_names(5)
 
         # Assert: the untransformed names come from the feature view's own features, but which of them is a label is read from the version asked for.
-        assert labels == {"label"}
+        assert labels == ["label"]
         assert untransformed == ["fg1_feature", "fg2_feature"]
 
     def test_switching_versions_refreshes_the_derived_names(self, mocker):

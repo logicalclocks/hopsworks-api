@@ -35,6 +35,7 @@ BUILTINS = (
     "analytics-pipeline",
     "analytics-ingestion",
     "analytics-semantic",
+    "analytics-dashboard",
     "ontology",
     "custom-factory",
 )

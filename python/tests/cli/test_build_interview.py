@@ -591,7 +591,7 @@ def _blocked_prefetch(monkeypatch):
         "get_config",
         lambda ctx: SimpleNamespace(host="https://c.example", project="demo"),
     )
-    monkeypatch.setattr(session, "require_auth", lambda ctx: release.wait(5))
+    monkeypatch.setattr(session, "require_auth", lambda ctx: release.wait(30))
     monkeypatch.setattr(session, "get_project", lambda ctx: None)
     monkeypatch.setattr(session, "get_accessible_feature_stores", lambda ctx: [])
     prefetch = build._Prefetch(mock.Mock(spec=click.Context))

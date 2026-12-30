@@ -1762,3 +1762,24 @@ def test_dropped_scaling_fields_names_what_an_older_backend_left_out():
     )
     assert _dropped_scaling_fields(None, {}) == []
     assert _dropped_scaling_fields(sent, None) == []
+
+
+class TestValidateInferenceInputs:
+    def _engine(self):
+        return serving_engine.ServingEngine.__new__(serving_engine.ServingEngine)
+
+    def test_rows_for_a_grpc_deployment_say_what_it_needs(self):
+        with pytest.raises(ModelServingException) as e_info:
+            self._engine()._validate_inference_inputs("GRPC", [[1, 2, 3]])
+
+        assert "gRPC protocol" in str(e_info.value)
+        assert "[name, shape, datatype, data]" in str(e_info.value)
+
+    def test_rows_for_a_rest_deployment_are_accepted(self):
+        self._engine()._validate_inference_inputs("REST", [[1, 2, 3]])
+
+    def test_a_scalar_for_a_rest_deployment_is_refused(self):
+        with pytest.raises(
+            ModelServingException, match="Supported types are dictionary and list"
+        ):
+            self._engine()._validate_inference_inputs("REST", 5)

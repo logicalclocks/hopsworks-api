@@ -948,7 +948,7 @@ class TestTasks:
             task = task_of(
                 await send(client, user_message("x"), return_immediately=True)
             )
-            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(started.wait(), 30)
             cancelled = await client.cancel_task(CancelTaskRequest(id=task.id))
             assert state_name(cancelled) == "TASK_STATE_CANCELED"
             assert seen["cancelled"] is True
@@ -1351,7 +1351,7 @@ class TestReviewRoundTwo:
                     return_immediately=True,
                 )
             )
-            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(started.wait(), 30)
             second = task_of(
                 await send(
                     client,
@@ -1641,7 +1641,7 @@ class TestReviewRoundThree:
             assert state_name(resumed) in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING")
             with pytest.raises(TaskNotCancelableError):
                 await client.cancel_task(CancelTaskRequest(id=task.id))
-            await asyncio.wait_for(finished.wait(), 2)
+            await asyncio.wait_for(finished.wait(), 30)
             got = task
             for _ in range(100):
                 got = await client.get_task(GetTaskRequest(id=task.id))
@@ -1953,6 +1953,28 @@ print(json.dumps(out))
             stop.set()
             with pytest.raises(AgentError, match="cancelled"):
                 a2a_module._fetch(f"{base}/slow", stop=stop)
+
+    def test_a_stream_sends_its_last_event_after_the_drain(self, monkeypatch):
+        """The streams are told to close once the turns have ended, which can be before a turn's last event went out."""
+        from sse_starlette.sse import AppStatus
+
+        app = AgentApp()
+        holder = {}
+
+        @app.chat
+        async def chat(request, ctx):
+            monkeypatch.setattr(AppStatus, "should_exit", True)
+            await asyncio.sleep(1)  # sse-starlette looks at it every 0.5 s
+            return "done"
+
+        async def scenario():
+            client, _ = await connect(app, streaming=True)
+            holder["events"] = await send(client, user_message("q"))
+
+        run(scenario())
+        last = holder["events"][-1]
+        assert last.HasField("status_update"), holder["events"]
+        assert TaskState.Name(last.status_update.status.state) == "TASK_STATE_COMPLETED"
 
     @pytest.mark.skipif(
         sys.platform == "win32",

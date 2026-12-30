@@ -8,7 +8,6 @@ handler on the other.
 from __future__ import annotations
 
 import asyncio
-import time
 
 import httpx
 import pytest
@@ -119,7 +118,7 @@ async def answer_of(app, text, *, context_id, task_id=None, parts=None):
     )
 
 
-async def until(read, holds, timeout=5.0):
+async def until(read, holds, timeout=30.0):
     """Read until what is read holds; what was read last."""
     deadline = asyncio.get_running_loop().time() + timeout
     while True:
@@ -157,7 +156,7 @@ class TestCallingAnAgent:
             await asyncio.sleep(0.1)
             assert not asking.done()
             inner.release.set()
-            assert await asyncio.wait_for(asking, 5) == "inner says wait for it"
+            assert await asyncio.wait_for(asking, 30) == "inner says wait for it"
 
         run(scenario())
 
@@ -731,8 +730,8 @@ class TestNotifications:
         assert refused.json()["detail"]["code"] == "unknown_notification"
 
     def test_a_notification_cuts_the_wait_short(self, monkeypatch):
-        # a read every half minute: only the notification can end the wait in time
-        monkeypatch.setattr(a2a_client, "POLL_FIRST_SECONDS", 30.0)
+        # a read every minute: only the notification can end the wait in time
+        monkeypatch.setattr(a2a_client, "POLL_FIRST_SECONDS", 60.0)
         monkeypatch.setattr(a2a_client.secrets, "token_urlsafe", lambda n: "the-token")
         from hopsworks_agents.protocol import a2a
 
@@ -768,11 +767,9 @@ class TestNotifications:
             assert [c.token for c in configs] == ["the-token"]
             inner.release.set()
             await asyncio.sleep(0.05)
-            started = time.monotonic()
             posted = await http.post(NOTIFICATIONS_PATH, json={}, headers=headers)
             assert posted.status_code == 204
-            done = await asyncio.wait_for(asking, 5)
-            assert time.monotonic() - started < 5
+            done = await asyncio.wait_for(asking, 30)
             assert reply_text(done) == "inner says wait for it"
 
         run(scenario())

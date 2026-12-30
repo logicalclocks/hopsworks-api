@@ -84,7 +84,7 @@ def test_custom_commands_send_paths_and_variables_and_wait_for_the_submitted_id(
     )
 
     env._environment_engine._await_environment_command.assert_called_once_with(
-        "custom_env", 42
+        "custom_env", 42, raise_on_failure=False
     )
     submit, *polls = connection._send_request.call_args_list
     assert submit.args == (
@@ -122,7 +122,7 @@ def test_custom_commands_can_submit_without_waiting(custom_env):
     )
 
     env._environment_engine._await_environment_command.assert_called_once_with(
-        "custom_env", 7
+        "custom_env", 7, raise_on_failure=False
     )
     connection._send_request.assert_called_once()
     assert json.loads(connection._send_request.call_args.kwargs["data"]) == {
@@ -142,7 +142,7 @@ def test_custom_commands_default_wait_uses_the_engine_timeout(custom_env):
     env.run_custom_commands("Resources/setup.sh")
 
     env._environment_engine._await_environment_command.assert_called_once_with(
-        "custom_env", None
+        "custom_env", None, raise_on_failure=False
     )
     assert connection._send_request.call_count == 2
 

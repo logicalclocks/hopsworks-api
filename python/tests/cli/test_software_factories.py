@@ -33,11 +33,6 @@ from hopsworks.cli.main import cli
 
 yaml = pytest.importorskip("yaml")
 
-needs_cluster_python = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="the system code runs on the cluster's Python 3.13 and imports datetime.UTC",
-)
-
 SKILLS = Path(scaffold.__file__).resolve().parents[1] / "skills"
 TEMPLATES = Path(scaffold.__file__).resolve().parent / "templates"
 REQS = SKILLS / "ml" / "hops-reqs" / "references"
@@ -854,7 +849,6 @@ def test_new_system_names_the_package_after_the_slug(tmp_path):
         new_system.create(target)
 
 
-@needs_cluster_python
 def test_a_generated_system_passes_its_own_unit_tests(tmp_path):
     target = _new_system(tmp_path)
     done = subprocess.run(
@@ -909,7 +903,6 @@ def _git(target: Path, *args: str) -> None:
     )
 
 
-@needs_cluster_python
 def test_a_bundle_is_checked_against_its_manifest(tmp_path, monkeypatch):
     target = _new_system(tmp_path)
     _git(target, "init", "-q")
@@ -965,7 +958,6 @@ def test_a_bundle_refuses_uncommitted_changes(tmp_path):
 # region The synthetic data generator
 
 
-@needs_cluster_python
 def test_the_generator_is_seeded_and_tells_its_story():
     pytest.importorskip("polars")
     generator = _load(GENERATOR, "generator_under_test")
@@ -988,7 +980,6 @@ def test_the_generator_is_seeded_and_tells_its_story():
     assert churner_share < 0.2
 
 
-@needs_cluster_python
 def test_a_live_tick_writes_its_rate_inside_the_tick():
     pytest.importorskip("polars")
     generator = _load(GENERATOR, "generator_under_test")
@@ -1001,7 +992,6 @@ def test_a_live_tick_writes_its_rate_inside_the_tick():
     assert tick.equals(generator.tick(entities, now, 10, 5, 7))
 
 
-@needs_cluster_python
 def test_an_offline_source_gets_an_offline_delta_group():
     pytest.importorskip("polars")
     generator = _load(GENERATOR, "generator_under_test")
@@ -1192,19 +1182,20 @@ def test_the_ranker_learns_from_earlier_purchases_and_labels_the_latest():
     assert all(type(v) is float for v in metrics.values())
 
 
-@needs_cluster_python
 def test_the_deployment_serves_requests_at_once():
     import asyncio
     import threading
-    import time
 
     predictor = _load(RECS / "predictor.py", "recs_predictor_under_test")
     serving = predictor.Predict.__new__(predictor.Predict)
     serving._local = threading.local()
     serving.pool = predictor.ThreadPoolExecutor(4)
 
+    all_waiting = threading.Barrier(4)
+
     def recommend(customer_id, k, recent):
-        time.sleep(0.2)  # waiting on the online store
+        # Waiting on the online store: no request gets past it before all four are here.
+        all_waiting.wait(timeout=30)
         return {"customer_id": customer_id, "generator": id(serving.rng)}
 
     serving.recommend = recommend
@@ -1213,14 +1204,11 @@ def test_the_deployment_serves_requests_at_once():
         requests = [{"instances": [{"customer_id": str(i)}]} for i in range(4)]
         return await asyncio.gather(*(serving.predict(r) for r in requests))
 
-    started = time.monotonic()
     replies = asyncio.run(four())
-    assert time.monotonic() - started < 0.6
     assert [r["predictions"][0]["customer_id"] for r in replies] == ["0", "1", "2", "3"]
     assert len({r["predictions"][0]["generator"] for r in replies}) == 4
 
 
-@needs_cluster_python
 def test_the_deployment_ranks_by_taste_what_the_customer_has_not_bought():
     pd = pytest.importorskip("pandas")
     predictor = _load(RECS / "predictor.py", "recs_predictor_under_test")
@@ -1279,7 +1267,6 @@ def test_session_embeddings_are_centered_and_unit_length():
     assert session[0] @ session[2] < -0.9
 
 
-@needs_cluster_python
 def test_the_session_steers_retrieval_and_ranking_and_leaves_room_to_explore():
     pytest.importorskip("pandas")
     predictor = _load(RECS / "predictor.py", "recs_predictor_under_test")
@@ -1325,7 +1312,6 @@ def test_the_session_steers_retrieval_and_ranking_and_leaves_room_to_explore():
     assert len(predictor.select(items()[:3], {}, None, 5, rng)) == 3
 
 
-@needs_cluster_python
 def test_the_storefront_records_clicks_purchases_and_ignores(monkeypatch):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
@@ -1580,8 +1566,8 @@ class FakeSemanticLayer:
         class Project:
             id = 7
 
-            def sql(self, metrics, group_by=None):
-                layer.calls.append((metrics, group_by))
+            def sql(self, sql=None, *, saved_query=None):
+                layer.calls.append((sql, saved_query))
                 return layer.compiled
 
             def explore_url(self, metric):
@@ -1599,15 +1585,23 @@ class FakeSemanticLayer:
         return Project()
 
 
-def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run():
+@pytest.mark.parametrize(
+    ("source", "asked"),
+    [
+        (
+            {"sql": "SELECT AGG(revenue) AS revenue FROM orders"},
+            ("SELECT AGG(revenue) AS revenue FROM orders", None),
+        ),
+        ({"saved_query": "revenue_by_month"}, (None, "revenue_by_month")),
+    ],
+    ids=["statement", "saved_query"],
+)
+def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run(
+    source, asked
+):
     program, api, semantic = _dashboard_program(), FakeSuperset(), FakeSemanticLayer()
     program.METRIC_DATASETS = [
-        {
-            "name": "revenue_by_month",
-            "semantic_project": "sales",
-            "metrics": ["revenue"],
-            "group_by": ["metric_time__month"],
-        }
+        {"name": "revenue_by_month", "semantic_project": "sales", **source}
     ]
     program.CHARTS = [{**program.CHARTS[0], "dataset": "revenue_by_month"}]
 
@@ -1619,7 +1613,7 @@ def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run
     )
     assert api.datasets[metric_dataset]["sql"] == "SELECT revenue FROM build_1"
     assert next(iter(api.charts.values()))["datasource_id"] == metric_dataset
-    assert semantic.calls == [(["revenue"], ["metric_time__month"])]
+    assert semantic.calls == [asked]
 
     semantic.compiled = "SELECT revenue FROM build_2"
     program.build(api, "p", semantic)
@@ -1632,7 +1626,11 @@ def test_a_metric_dataset_takes_the_sql_the_semantic_layer_compiles_on_every_run
 
 def test_two_dashboards_with_the_same_metric_dataset_name_keep_their_own():
     first, api, semantic = _dashboard_program(), FakeSuperset(), FakeSemanticLayer()
-    entry = {"name": "revenue_by_month", "semantic_project": "sales", "metrics": ["r"]}
+    entry = {
+        "name": "revenue_by_month",
+        "semantic_project": "sales",
+        "sql": "SELECT AGG(revenue) AS revenue FROM orders",
+    }
     first.METRIC_DATASETS = [entry]
     first.CHARTS = [{**first.CHARTS[0], "dataset": "revenue_by_month"}]
     second = _dashboard_program()
@@ -1662,7 +1660,7 @@ def test_titles_that_differ_only_in_punctuation_name_different_datasets():
 def test_a_metric_dataset_on_an_unknown_semantic_project_fails_the_run():
     program, api = _dashboard_program(), FakeSuperset()
     program.METRIC_DATASETS = [
-        {"name": "x", "semantic_project": "missing", "metrics": ["m"]}
+        {"name": "x", "semantic_project": "missing", "saved_query": "m"}
     ]
     with pytest.raises(RuntimeError, match="No semantic project named missing"):
         program.build(api, "p", FakeSemanticLayer())
@@ -1671,7 +1669,7 @@ def test_a_metric_dataset_on_an_unknown_semantic_project_fails_the_run():
 SALES_METRICS = {
     "name": "sales_metrics",
     "semantic_project": "sales",
-    "metric": "revenue",
+    "metric": "orders.revenue",
 }
 
 
@@ -1681,7 +1679,7 @@ def _revenue_chart():
         "dataset": "sales_metrics",
         "viz_type": "echarts_timeseries_line",
         "params": {
-            "x_axis": "metric_time__day",
+            "x_axis": "ordered_at",
             "time_grain_sqla": "P1M",
             "metrics": ["revenue"],
         },
@@ -1708,7 +1706,7 @@ def test_a_chart_of_metrics_reads_the_dataset_hopsworks_names_in_its_explore_lin
     assert charts["Revenue"]["datasource_id"] == 51
     assert charts["Revenue"]["datasource_type"] == "table"
     assert json.loads(charts["Revenue"]["params"])["metrics"] == ["revenue"]
-    assert semantic.explored == ["revenue"]
+    assert semantic.explored == ["orders.revenue"]
 
     program.delete(api, "p")
     assert {50, 51} <= set(api.datasets), "Hopsworks' datasets are not the program's"
@@ -2009,7 +2007,6 @@ def test_the_rules_label_every_situation_with_a_move_the_hops_can_make(monkeypat
         rules.query({"lane": "up"})
 
 
-@needs_cluster_python
 def test_the_game_asks_kumo_and_keeps_one_board(monkeypatch, tmp_path):
     pytest.importorskip("fastapi")
     from starlette.testclient import TestClient
@@ -2147,7 +2144,6 @@ def test_kumo_is_registered_under_the_systems_name(monkeypatch):
 # endregion
 
 
-@needs_cluster_python
 def test_the_template_metrics_handle_ties_and_probabilities():
     evaluate = _load(TEMPLATE / "src" / "slug_pkg" / "evaluate.py", "template_metrics")
     # Tied scores give one threshold, whatever the row order.

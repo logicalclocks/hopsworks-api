@@ -312,6 +312,31 @@ class TestTypeSystems:
         assert result == expected_type
 
     @pytest.mark.skipif(not HAS_PYARROW, reason="PyArrow is not installed")
+    def test_convert_offline_type_to_pyarrow_type_keeps_field_names(self):
+        offline_type = "Array<Struct<CustomerID:BIGINT,Tags:Map<String,Struct<A:int>>>>"
+
+        kept = type_systems._convert_offline_type_to_pyarrow_type(
+            offline_type, keep_field_names=True
+        )
+        lowered = type_systems._convert_offline_type_to_pyarrow_type(offline_type)
+
+        def of(customer_id, tags, a):
+            return pa.list_(
+                pa.struct(
+                    [
+                        pa.field(customer_id, pa.int64()),
+                        pa.field(
+                            tags,
+                            pa.map_(pa.string(), pa.struct([pa.field(a, pa.int32())])),
+                        ),
+                    ]
+                )
+            )
+
+        assert kept == of("CustomerID", "Tags", "A")
+        assert lowered == of("customerid", "tags", "a")
+
+    @pytest.mark.skipif(not HAS_PYARROW, reason="PyArrow is not installed")
     def test_convert_offline_type_to_pyarrow_type_invalid(self):
         # Act & Assert
         with pytest.raises(FeatureStoreException) as exc:
@@ -333,10 +358,12 @@ class TestTypeSystems:
         import importlib
         import sys
 
-        # Re-import with HAS_PYARROW=False; the cached modules come back on teardown,
-        # or every later import of type_systems gets this pyarrow-less copy.
-        monkeypatch.delitem(sys.modules, "hopsworks_common.core.type_systems")
-        monkeypatch.delitem(sys.modules, "hsfs.core.type_systems", raising=False)
+        # Re-import with HAS_PYARROW=False. The import also replaces the attribute of the package; both come
+        # back on teardown, or every later import of type_systems gets this pyarrow-less copy.
+        for package in ("hopsworks_common.core", "hsfs.core"):
+            name = f"{package}.type_systems"
+            monkeypatch.setattr(name, type_systems, raising=False)
+            monkeypatch.delitem(sys.modules, name, raising=False)
 
         monkeypatch.setattr(
             "hopsworks_common.core.constants.HAS_PYARROW", False, raising=False

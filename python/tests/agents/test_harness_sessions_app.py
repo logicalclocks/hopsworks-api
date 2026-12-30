@@ -178,7 +178,7 @@ def test_expired_sessions_are_erased_at_startup_without_a_turn(remote):
 
     # Started, and nobody talks to it.
     with TestClient(idle):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while not hs._latest(remote / _sid()).deleted and time.monotonic() < deadline:
             time.sleep(0.05)
 

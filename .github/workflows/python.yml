@@ -8,6 +8,8 @@ env:
   # Spark resolves --packages from Maven Central, which rate-limits the runners (HTTP 429, reported by Ivy as "not found").
   # Spark's central resolver reads its URL from this variable, here Google's mirror of Maven Central.
   DEFAULT_ARTIFACT_REPOSITORY: https://maven-central.storage-download.googleapis.com/maven2/
+  # A test that runs this long has hung: print where every thread is, since the log of a cancelled job does not name the test.
+  PYTEST_ADDOPTS: -o faulthandler_timeout=300
 
 jobs:
   lint_stylecheck:
@@ -142,7 +144,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Set up JDK 17
@@ -553,18 +555,14 @@ jobs:
       - name: Display Python version
         run: python --version
 
-      # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
-      # from failing every Spark test in the job.
-      - name: Cache Spark ivy packages
-        uses: actions/cache@v6
-        with:
-          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
-          key: ivy-spark-avro-4.1.1
-
-      - name: Set PYSPARK_SUBMIT_ARGS for Avro support
-        shell: cmd
+      # Not with --packages, as in the other jobs: Spark then copies the jars from itself over the network when it
+      # starts, and on Windows that copy sometimes never ended.
+      - name: Add spark-avro to Spark's jars
+        shell: bash
         run: |
-          echo PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell >> %GITHUB_ENV%
+          jars=$(python -c 'import os, pyspark; print(os.path.join(pyspark.__path__[0], "jars"))')
+          curl -fsSL --retry 5 --retry-all-errors --output-dir "$jars" -O \
+            "${DEFAULT_ARTIFACT_REPOSITORY}org/apache/spark/spark-avro_2.13/4.1.1/spark-avro_2.13-4.1.1.jar"
 
       - name: Run Pytest suite
         run: pytest -n logical --dist worksteal python/tests
@@ -606,18 +604,14 @@ jobs:
       - name: Display pip freeze
         run: uv pip freeze
 
-      # See the ubuntu jobs: cached ivy artifacts keep a Maven Central blip
-      # from failing every Spark test in the job.
-      - name: Cache Spark ivy packages
-        uses: actions/cache@v6
-        with:
-          path: ~/.ivy2.5.2 # Spark 4's Ivy home; spark-ivy-cache.yml saves this entry on main
-          key: ivy-spark-avro-4.1.1
-
-      - name: Set PYSPARK_SUBMIT_ARGS for Avro support
-        shell: cmd
+      # Not with --packages, as in the other jobs: Spark then copies the jars from itself over the network when it
+      # starts, and on Windows that copy sometimes never ended.
+      - name: Add spark-avro to Spark's jars
+        shell: bash
         run: |
-          echo PYSPARK_SUBMIT_ARGS=--packages org.apache.spark:spark-avro_2.13:4.1.1 pyspark-shell >> %GITHUB_ENV%
+          jars=$(python -c 'import os, pyspark; print(os.path.join(pyspark.__path__[0], "jars"))')
+          curl -fsSL --retry 5 --retry-all-errors --output-dir "$jars" -O \
+            "${DEFAULT_ARTIFACT_REPOSITORY}org/apache/spark/spark-avro_2.13/4.1.1/spark-avro_2.13-4.1.1.jar"
 
       - name: Run Pytest suite
         run: pytest -n logical --dist worksteal python/tests

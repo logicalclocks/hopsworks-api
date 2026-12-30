@@ -15,6 +15,7 @@
 #
 
 import pytest
+from hopsworks_common.client.exceptions import RestAPIError
 from hsfs import feature, feature_group
 from hsfs.constructor import hudi_feature_group_alias
 from hsfs.core import data_source, hudi_engine
@@ -730,3 +731,62 @@ class TestHudiEngine:
         assert result.rows_updated == 3
         assert result.rows_deleted == 4
         assert result.commit_time == 5
+
+    def _engine_with_exists_error(self, mocker, *status_codes):
+        """An engine whose check for the table fails with each status in turn, and then finds no table."""
+        mocker.patch("hsfs.core.hudi_engine.HudiEngine._setup_hudi_write_opts")
+        mocker.patch("hsfs.core.hudi_engine.HudiEngine._get_last_commit_metadata")
+        mocker.patch("time.sleep")
+        errors = []
+        for status_code in (*status_codes, 404):
+            response = mocker.Mock(status_code=status_code)
+            response.json.return_value = {"errorCode": 320004}
+            errors.append(RestAPIError("https://my.hopsworks.server", response))
+        mocker.patch("hsfs.core.dataset_api.DatasetApi._get", side_effect=errors)
+        return hudi_engine.HudiEngine(
+            feature_store_id=99,
+            feature_store_name=None,
+            feature_group=feature_group.FeatureGroup(
+                name="test", version=1, featurestore_id=99, id=10, location="test"
+            ),
+            spark_context=mocker.MagicMock(),
+            spark_session=None,
+        )
+
+    def _write(self, h_engine, dataset):
+        h_engine._write_hudi_dataset(
+            dataset=dataset, save_mode="append", operation="upsert", write_options={}
+        )
+
+    def test_write_skips_the_migration_when_the_key_may_not_read_the_table(
+        self, mocker
+    ):
+        h_engine = self._engine_with_exists_error(mocker, 403)
+        dataset = mocker.MagicMock()
+
+        self._write(h_engine, dataset)
+
+        dataset.write.format.return_value.options.return_value.mode.return_value.save.assert_called_once()
+        migrate = h_engine._spark_context._jvm.com.logicalclocks.hsfs.spark.engine.hudi.TableMigrateUtils
+        migrate.assert_not_called()
+
+    @pytest.mark.parametrize("status_code", [502, 503, 504])
+    def test_write_retries_the_table_check_when_the_server_is_unavailable(
+        self, mocker, status_code
+    ):
+        h_engine = self._engine_with_exists_error(mocker, status_code)
+        dataset = mocker.MagicMock()
+
+        self._write(h_engine, dataset)
+
+        dataset.write.format.return_value.options.return_value.mode.return_value.save.assert_called_once()
+
+    @pytest.mark.parametrize("status_codes", [[500], [503] * 5])
+    def test_write_stops_when_the_table_check_fails(self, mocker, status_codes):
+        h_engine = self._engine_with_exists_error(mocker, *status_codes)
+        dataset = mocker.MagicMock()
+
+        with pytest.raises(RestAPIError):
+            self._write(h_engine, dataset)
+
+        dataset.write.format.assert_not_called()

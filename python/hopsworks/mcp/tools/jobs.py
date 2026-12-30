@@ -22,8 +22,8 @@ from fastmcp import (
     Context,  # noqa: TC002
 )
 from hopsworks.mcp.models.job import Jobs, to_base_model_job
+from hopsworks.mcp.utils.sdk import get_connection
 from hopsworks.mcp.utils.tags import TAGS
-from hopsworks_common import client
 
 
 if TYPE_CHECKING:
@@ -82,7 +82,7 @@ class JobTools:
             await ctx.info(f"Retrieving jobs for project '{project_name}'...")
 
         # Get the specified project and its jobs
-        conn = client._get_connection()
+        conn = get_connection()
         project = conn._get_project(project_name)
         jobs = project.get_job_api().get_jobs()
 

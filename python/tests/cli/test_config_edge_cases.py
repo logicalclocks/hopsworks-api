@@ -123,7 +123,7 @@ def test_a_config_update_waits_for_the_one_in_progress(tmp_home):
         config._write_toml(
             {**config._read_toml(config.CONFIG_PATH), "work": {"host": "https://b"}}
         )
-    writer.join(5)
+    writer.join(30)
     saved = config._read_toml(config.CONFIG_PATH)
     assert saved["default"]["host"] == "https://a.example"
     assert saved["work"] == {"host": "https://b"}

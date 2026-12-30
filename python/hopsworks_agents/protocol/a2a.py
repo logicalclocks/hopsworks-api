@@ -284,6 +284,8 @@ FENCED_OUT_LIMIT = 10_000
 RETRY_STATE_KEY = "hopsworks_retry"
 #: How long shutdown waits for queued push notifications to go out.
 PUSH_DRAIN_SECONDS = 5.0
+#: How long an open stream gets at the end of the drain to send its last events.
+STREAM_CLOSE_SECONDS = 5.0
 
 
 class _NoDatabase(Exception):  # noqa: N818 -- a reason A2A is off, not a failure
@@ -658,14 +660,20 @@ class A2AServer:
         rest_routes = [
             route
             for route in create_rest_routes(
-                self.handler, path_prefix=REST_PREFIX, enable_v0_3_compat=True
+                self.handler,
+                path_prefix=REST_PREFIX,
+                enable_v0_3_compat=True,
+                shutdown_grace_period=STREAM_CLOSE_SECONDS,
             )
             if not isinstance(route, Mount)
         ]
         add_a2a_routes_to_fastapi(
             app,
             jsonrpc_routes=create_jsonrpc_routes(
-                self.handler, rpc_url=RPC_PATH, enable_v0_3_compat=True
+                self.handler,
+                rpc_url=RPC_PATH,
+                enable_v0_3_compat=True,
+                shutdown_grace_period=STREAM_CLOSE_SECONDS,
             ),
             rest_routes=rest_routes,
         )

@@ -238,6 +238,9 @@ class KafkaApi:
         subjects = set()
 
         for topic in topics:
+            # A topic without a schema has no subject.
+            if topic._schema_name is None:
+                continue
             subjects.add(topic.schema.subject)
 
         return list(subjects)

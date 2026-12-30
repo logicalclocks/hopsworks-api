@@ -602,7 +602,10 @@ class Project:
 
             project = hopsworks.login()
             sales = project.get_semantic_layer_api().get_project("sales")
-            df = sales.query(metrics=["revenue"], group_by=["metric_time__month"])
+            df = sales.query(
+                "SELECT DATE_TRUNC('month', ordered_at) AS month, AGG(revenue) AS revenue "
+                "FROM orders GROUP BY 1"
+            )
             ```
 
         Returns:
@@ -716,6 +719,15 @@ class Project:
 
     def json(self):
         return json.dumps(self, cls=util.Encoder)
+
+    def to_dict(self):
+        return {
+            "projectId": self._id,
+            "projectName": self._name,
+            "owner": self._owner,
+            "description": self._description,
+            "created": self._created,
+        }
 
     def __str__(self):
         return self.json()

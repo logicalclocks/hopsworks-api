@@ -199,7 +199,7 @@ class _PushSender(BasePushNotificationSender):
             while True:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=IDLE_S)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     return
                 terminal = _is_terminal(event)
                 try:
