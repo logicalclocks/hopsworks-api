@@ -192,6 +192,92 @@ class TestJob:
         assert result is not None
         assert result.success is True
 
+    def test_run_await_termination_does_not_wait_for_logs_that_were_not_saved(
+        self, mocker, backend_fixtures, caplog
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        mock_dataset_api = mocker.patch("hopsworks_common.core.dataset_api.DatasetApi")
+        mock_dataset_api.return_value.exists.return_value = False
+        mock_sleep = mocker.patch("hopsworks_common.engine.execution_engine.time.sleep")
+        reason = (
+            "Logs not saved: The project's storage quota is full. Free up space in"
+            " the project or ask an administrator to raise the quota."
+        )
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            job=mocker.Mock()
+        )
+        mock_execution_api.return_value._get.return_value = (
+            execution.Execution.from_response_json(
+                {
+                    "id": 1,
+                    "state": "FINISHED",
+                    "finalStatus": "SUCCEEDED",
+                    "reason": reason,
+                },
+                mocker.Mock(),
+            )
+        )
+
+        json = backend_fixtures["job"]["get"]["response"]
+
+        # Act
+        result = job.Job.from_response_json(json).run(await_termination=True)
+
+        # Assert
+        assert result.success is True
+        mock_sleep.assert_not_called()
+        assert reason in caplog.text
+
+    def test_run_await_termination_failure_without_saved_logs_does_not_point_at_them(
+        self, mocker, backend_fixtures, caplog
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        mocker.patch("hopsworks_common.core.dataset_api.DatasetApi")
+        python_job_mock = mocker.Mock()
+        python_job_mock.job_type = "PYTHON"
+        reason = (
+            "Crashed: The job exited with code 1. Logs not saved: The project's storage"
+            " quota is full. Free up space in the project or ask an administrator to"
+            " raise the quota."
+        )
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            job=python_job_mock
+        )
+        mock_execution_api.return_value._get.return_value = (
+            execution.Execution.from_response_json(
+                {"id": 1, "state": "FAILED", "finalStatus": "FAILED", "reason": reason},
+                python_job_mock,
+            )
+        )
+
+        j = job.Job(
+            id="test_id",
+            name="test_name",
+            creation_time=None,
+            config={},
+            job_type="PYTHON",
+            creator=None,
+        )
+
+        # Act
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            j.run(await_termination=True)
+
+        # Assert
+        assert str(e_info.value) == f"Execution 1 of job test_name failed. {reason}"
+        assert "See the logs" not in caplog.text
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
     @pytest.mark.parametrize(
         ("final_status", "raised"),
         [("SUCCEEDED", None), ("FAILED", exceptions.JobExecutionException)],
@@ -447,6 +533,54 @@ class TestJob:
             "or download them with the execution's download_logs()."
         )
 
+    def test_run_await_termination_python_failure_says_why(
+        self, mocker, backend_fixtures
+    ):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch(
+            "hopsworks_common.execution.Execution.get_url",
+            return_value="https://hopsworks/p/1/jobs/named/test_name/executions",
+        )
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        python_job_mock = mocker.Mock()
+        python_job_mock.job_type = "PYTHON"
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            job=python_job_mock
+        )
+        mock_execution_api.return_value._get.return_value = execution.Execution.from_response_json(
+            {
+                "id": 1,
+                "state": "FAILED",
+                "finalStatus": "UNDEFINED",
+                "reason": "Crashed: The job was killed for running out of memory. Increase its memory.",
+            },
+            python_job_mock,
+        )
+
+        j = job.Job(
+            id="test_id",
+            name="test_name",
+            creation_time=None,
+            config={},
+            job_type="PYTHON",
+            creator=None,
+        )
+
+        # Act
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            j.run(await_termination=True)
+
+        # Assert
+        assert str(e_info.value) == (
+            "Execution 1 of job test_name failed. Its logs say why: open them at "
+            "https://hopsworks/p/1/jobs/named/test_name/executions, "
+            "or download them with the execution's download_logs()."
+            " Crashed: The job was killed for running out of memory. Increase its memory."
+        )
+
     def test_run_await_termination_python_raises_on_killed(
         self, mocker, backend_fixtures
     ):
@@ -603,6 +737,48 @@ class TestJob:
             j.run()
 
         assert "Python App failed to start" in str(e_info.value)
+
+    @pytest.mark.parametrize(
+        ("reason", "message"),
+        [
+            (
+                "Crashed: The app exited with code 1.",
+                "Python App failed to start. State: FAILED. Crashed: The app exited"
+                " with code 1.",
+            ),
+            (None, "Python App failed to start. State: FAILED"),
+        ],
+    )
+    def test_run_python_app_that_fails_to_start_says_why(self, mocker, reason, message):
+        # Arrange
+        mocker.patch("hopsworks_common.client._get_instance")
+        mocker.patch("hopsworks_common.execution.Execution.get_url")
+        mocker.patch("hopsworks_common.engine.execution_engine.time.sleep")
+        mock_execution_api = mocker.patch(
+            "hopsworks_common.core.execution_api.ExecutionApi",
+        )
+        app_job = mocker.Mock(job_type="PYTHON_APP")
+        mock_execution_api.return_value._start.return_value = execution.Execution(
+            id=1, state="INITIALIZING", job=app_job
+        )
+        mock_execution_api.return_value._get.return_value = execution.Execution(
+            id=1, state="FAILED", reason=reason, job=app_job
+        )
+        j = job.Job(
+            id="test_id",
+            name="myapp",
+            creation_time=None,
+            config={},
+            job_type="PYTHON_APP",
+            creator=None,
+        )
+
+        # Act
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            j.run()
+
+        # Assert
+        assert str(e_info.value) == message
 
 
 class TestExecution:

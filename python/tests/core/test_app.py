@@ -441,8 +441,29 @@ class TestApp:
         with pytest.raises(exceptions.JobExecutionException) as e_info:
             app._wait_for_serving()
 
-        assert "App failed to start" in str(e_info.value)
-        assert failed_state in str(e_info.value)
+        assert str(e_info.value) == f"App failed to start. State: {failed_state}"
+
+    def test_run_says_why_the_app_failed_to_start(self, mocker):
+        mocker.patch("hopsworks_common.client._get_instance")
+        mock_api = mocker.patch("hopsworks_common.core.app_api.AppApi")
+        mock_api.return_value.get_app.return_value = App.from_response_json(
+            {
+                "name": "my_app",
+                "state": "FAILED",
+                "serving": False,
+                "reason": "Crashed: The app exited with code 1.",
+            }
+        )
+
+        app = App(name="my_app", state="STOPPED")
+        app._app_api = mock_api.return_value
+
+        with pytest.raises(exceptions.JobExecutionException) as e_info:
+            app.run(await_serving=True)
+
+        assert str(e_info.value) == (
+            "App failed to start. State: FAILED. Crashed: The app exited with code 1."
+        )
 
     def test_str_repr(self, mocker):
         mocker.patch("hopsworks_common.client._get_instance")

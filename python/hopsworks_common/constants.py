@@ -51,6 +51,8 @@ class JOBS:
         "APP_MASTER_START_FAILED",
         "INITIALIZATION_FAILED",
     ]
+    # In an execution's reason when the backend could not save its logs.
+    LOGS_NOT_SAVED = "Logs not saved: "
 
 
 class GIT:

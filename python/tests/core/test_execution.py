@@ -426,6 +426,21 @@ class TestExecutionAttemptLogs:
         with pytest.raises(JobExecutionException, match="No log files were kept"):
             engine._download_logs(ex, str(tmp_path), attempt=1)
 
+    def test_earlier_attempt_with_no_files_says_why_when_it_was_recorded(
+        self, tmp_path
+    ):
+        ex = self._execution()
+        ex._job.name = "j"
+        ex._attempts[0]["reason"] = "Logs not saved: The project has reached its quota."
+        engine = self._engine(fresh=ex, existing=set())
+
+        with pytest.raises(JobExecutionException) as refused:
+            engine._download_logs(ex, str(tmp_path), attempt=1)
+
+        assert str(refused.value).endswith(
+            "stderr.log). Logs not saved: The project has reached its quota."
+        )
+
     def test_earlier_attempt_with_one_stream_returns_none_for_the_other(self, tmp_path):
         ex = self._execution()
         ex._job.name = "j"
@@ -443,3 +458,24 @@ class TestExecutionAttemptLogs:
         engine = self._engine(fresh=ex, existing=set())
 
         assert engine._download_logs(ex, str(tmp_path), attempt=3) == (None, None)
+
+    def test_logs_that_were_not_saved_say_why(self, tmp_path):
+        # read before the execution ended, so it does not have the reason yet
+        stale = self._execution()
+        stale._job.name = "j"
+        reason = (
+            "Crashed: The job exited with code 1. Logs not saved: The project has reached its"
+            " quota on the number of files. Delete files it no longer needs or ask an"
+            " administrator to raise the quota."
+        )
+        fresh = Execution.from_response_json(
+            dict(self.RERUN_RESPONSE, reason=reason), job=stale._job
+        )
+        engine = self._engine(fresh=fresh, existing=set())
+
+        with pytest.raises(JobExecutionException) as no_logs:
+            engine._download_logs(stale, str(tmp_path))
+
+        assert str(no_logs.value) == reason
+        # no empty logs-job-* directory is left behind
+        assert list(tmp_path.iterdir()) == []
