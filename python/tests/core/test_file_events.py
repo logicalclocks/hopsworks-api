@@ -14,6 +14,7 @@
 #   limitations under the License.
 #
 
+import itertools
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -99,7 +100,8 @@ class _Consumer:
 
     def __init__(self, messages, committed=-1001, first=0):
         self._messages = list(messages)
-        for offset, message in enumerate(self._messages, start=max(first, committed)):
+        records = [m for m in self._messages if m._error is None]
+        for offset, message in enumerate(records, start=max(first, committed, 0)):
             if message._offset is None:
                 message._offset = offset
         self._committed = committed
@@ -110,7 +112,7 @@ class _Consumer:
 
     def subscribe(self, topics, on_assign):
         self.topics = topics
-        self._on_assign = on_assign
+        self.on_assign = self._on_assign = on_assign
 
     def poll(self, timeout):
         if self._on_assign:
@@ -132,7 +134,7 @@ class _Consumer:
         self.closed = True
 
 
-def _watch(mocker, messages, suffix=".pdf", tree=(), timeout=0, **consumer):
+def _watch(mocker, messages, suffix=".pdf", tree=(), timeout=0, now=None, **consumer):
     fake = _Consumer(
         [m if isinstance(m, _Message) else _Message(m) for m in messages], **consumer
     )
@@ -147,8 +149,16 @@ def _watch(mocker, messages, suffix=".pdf", tree=(), timeout=0, **consumer):
         ]
 
     walk.paths = []
-    engine = _FileEventEngine(rule, "demo", {"group.id": "g"}, walk)
+    engine = _FileEventEngine(
+        rule, "demo", {"group.id": "g"}, walk, now or (lambda: rule)
+    )
     return engine._events(timeout=timeout), fake, walk
+
+
+def _rest_error(mocker, status):
+    response = mocker.Mock(status_code=status, reason="", content=b"{}")
+    response.json.return_value = {"errorCode": 110008}
+    return RestAPIError("url", response)
 
 
 class TestWatch:
@@ -226,6 +236,70 @@ class TestWatch:
         assert [e.id for e in got] == ["1-5", "o1", "1-5"]
         assert (got[1].path, got[1].is_dir) == ("/Projects/demo/Resources/in", True)
 
+    def test_each_copy_of_an_overflow_forgets_the_sequences_of_its_partition(
+        self, mocker
+    ):
+        def of(partition, *values):
+            return [_Message(v, partition=partition, offset=i) for i, v in values]
+
+        events, _, _ = _watch(
+            mocker,
+            [
+                *of(0, (0, _event(1, 5)), (1, _overflow("o1"))),
+                *of(1, (0, _event(2, 8)), (1, _overflow("o1")), (2, _event(2, 3))),
+                *of(0, (2, _event(1, 5)), (3, _event(1, 4))),
+            ],
+        )
+
+        assert [e.id for e in events] == ["1-5", "o1", "2-8", "2-3", "1-5"]
+
+    def test_a_file_whose_events_change_the_partition(self, mocker):
+        events, _, _ = _watch(
+            mocker,
+            [
+                _Message(_event(1, 6), partition=1, offset=0),
+                _Message(_event(1, 5), partition=0, offset=0),
+            ],
+        )
+
+        assert [e.id for e in events] == ["1-6", "1-5"]
+
+    def test_a_partition_that_comes_back_is_read_as_a_new_one(self, mocker):
+        events, consumer, _ = _watch(mocker, [_event(1, 5)])
+        next(events)
+        consumer.subscribe([], consumer.on_assign)
+        consumer._messages.append(_Message(_event(1, 5), offset=0))
+
+        assert [e.id for e in events] == ["1-5"]
+
+    def test_an_overflow_has_the_path_that_the_rule_has_now(self, mocker):
+        rules = [
+            FileEventRule.from_response_json({**RULE, "path": path})
+            for path in ("/Resources/two", "/Resources/three")
+        ]
+        events, _, _ = _watch(
+            mocker,
+            [_overflow("o1"), _overflow("o2"), _overflow("o3")],
+            now=mocker.Mock(side_effect=[*rules, _rest_error(mocker, 404)]),
+        )
+
+        assert [e.path for e in events] == [
+            "/Projects/demo/Resources/two",
+            "/Projects/demo/Resources/three",
+            "/Projects/demo/Resources/three",
+        ]
+
+    def test_an_error_while_the_rule_is_read_leaves_the_event_unread(self, mocker):
+        events, consumer, _ = _watch(
+            mocker,
+            [_overflow("o1")],
+            now=mocker.Mock(side_effect=_rest_error(mocker, 500)),
+        )
+
+        with pytest.raises(RestAPIError):
+            next(events)
+        assert consumer.stored == []
+
     @pytest.mark.parametrize(
         ("committed", "first", "missing"),
         [(-1001, 0, False), (-1001, 10, True), (10, 10, False), (9, 10, True)],
@@ -242,6 +316,13 @@ class TestWatch:
         assert [e.type for e in got] == ["overflow"] * missing + ["created"]
         assert got[0].path.startswith("/Projects/demo/Resources/in")
         assert consumer.stored == ["1-1"]
+
+    def test_tells_when_kafka_deletes_events_before_the_first_is_read(self, mocker):
+        events, _, _ = _watch(
+            mocker, [_Message(_event(1, 1), offset=12)], committed=10, first=10
+        )
+
+        assert [e.type for e in events] == ["overflow", "created"]
 
     def test_tells_when_kafka_overtakes_the_consumer(self, mocker):
         events, consumer, _ = _watch(
@@ -357,6 +438,20 @@ class TestMovedDirectory:
         ]
         assert walk.paths == ["/Projects/demo/Resources/before/new"]
 
+    def test_after_the_rule_got_another_directory(self, mocker):
+        moved = {**self._moved(), "path": "/Projects/demo/Resources/other"}
+        now = FileEventRule.from_response_json(
+            {**RULE, "path": "/Resources/other/deep", "suffix": ".txt"}
+        )
+        tree = [
+            ("/Projects/demo/Resources/other/deep/a.txt", False, False),
+            ("/Projects/demo/Resources/other/deep/b.pdf", False, False),
+        ]
+        events, _, walk = _watch(mocker, [moved], tree=tree, now=lambda: now)
+
+        assert [e.path for e in events] == [tree[0][0]]
+        assert walk.paths == ["/Projects/demo/Resources/other/deep"]
+
     def test_that_left_comes_as_it_is(self, mocker):
         left = {**self._moved(), "type": "moved_from"}
         events, _, walk = _watch(mocker, [left], tree=self.TREE)
@@ -421,10 +516,26 @@ class TestRules:
 
         DatasetApi().watch("pdfs", group=group, timeout=3)
 
-        rule, project, config, _ = engine.call_args[0]
+        rule, project, config, _, get_rule = engine.call_args[0]
         assert (rule.name, project) == ("pdfs", "demo")
+        assert get_rule() == rule
         assert config == {"group.id": expected, "bootstrap.servers": "b:9092"}
         engine.return_value._events.assert_called_once_with(3)
+
+    @pytest.mark.parametrize("external", [True, False])
+    def test_watch_outside_the_cluster_gets_the_certificates_first(
+        self, mocker, client, external
+    ):
+        client._is_external.return_value = external
+        mocker.patch(
+            "hopsworks_common.core.kafka_api.KafkaApi.get_default_config",
+            side_effect=lambda: {"downloaded": client._download_certs.called},
+        )
+        engine = mocker.patch.object(file_event_engine, "_FileEventEngine")
+
+        DatasetApi().watch("pdfs")
+
+        assert engine.call_args[0][2]["downloaded"] is external
 
 
 class TestWalk:
@@ -461,13 +572,24 @@ class TestWalk:
         # 1000 was on the second page, and then the last of the first.
         assert {i.path for i in api._walk("/d")} >= {f"/d/{i}" for i in range(1, 1500)}
 
+    def test_a_directory_that_never_stops_changing(self, mocker):
+        numbers = itertools.count()
+        api = DatasetApi()
+        listing = mocker.patch.object(
+            api,
+            "_list_entries",
+            side_effect=lambda path, offset, limit: [
+                Inode({"path": f"/d/{next(numbers)}"})
+                for _ in range(limit if offset == 0 else 1)
+            ],
+        )
+
+        assert len(list(api._walk("/d"))) == 5 * 1001
+        assert listing.call_count == 10
+
     def test_directory_that_is_gone(self, mocker):
         api = DatasetApi()
-        response = mocker.Mock(status_code=404, reason="", content=b"{}")
-        response.json.return_value = {"errorCode": 110008}
-        mocker.patch.object(
-            api, "_list_entries", side_effect=RestAPIError("url", response)
-        )
+        mocker.patch.object(api, "_list_entries", side_effect=_rest_error(mocker, 404))
 
         assert list(api._walk("/d")) == []
 

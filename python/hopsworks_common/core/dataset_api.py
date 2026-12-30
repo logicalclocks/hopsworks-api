@@ -1434,6 +1434,9 @@ class DatasetApi:
 
         Creating a rule needs the Data owner role.
         A rule covers a dataset that the project owns, but not the `Users` dataset, where members keep private files.
+        A dataset can have up to 100 rules, unless the administrator of the cluster has set another limit.
+
+        Uploads keep their parts in a directory named after the file with `.temp` behind it, so no rule covers the creation, change or deletion of a directory with such a name, or of a file in one whose name is a number.
 
         Example:
             ```python
@@ -1463,7 +1466,7 @@ class DatasetApi:
             The rule.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule exists already, the directory does not exist or cannot be covered, or the cluster does not publish file events.
+            hopsworks.client.exceptions.RestAPIError: If the rule exists already, the directory does not exist or cannot be covered, its dataset has as many rules as it can have, or the cluster does not publish file events.
         """
         return self._write_event_rule(
             "POST", name=name, path=path, events=events, suffix=suffix
@@ -1492,7 +1495,7 @@ class DatasetApi:
             The rule as it is now.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or the directory does not exist or cannot be covered.
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, the directory does not exist or cannot be covered, or it is in another dataset than before that has as many rules as it can have.
         """
         return self._write_event_rule(
             "PUT", name, name=name, path=path, events=events, suffix=suffix
@@ -1565,6 +1568,7 @@ class DatasetApi:
         List the directory in its `path` then.
 
         When a directory is moved to where the rule sees it, each file it holds comes as a `moved_to` of its own.
+        Which files those are, and the `path` of an `overflow`, go by what the rule covers when the event is read.
         These events have no `id`, `inode` and `sequence`, and count as read together, when the loop has had the last of them.
 
         Example:
@@ -1582,7 +1586,9 @@ class DatasetApi:
                 Programs with the same group share the events between them, and a group continues where it stopped.
                 All programs of the project that watch the rule are in one group when it is `None`.
                 A new group starts with the oldest events in the topic.
-            timeout: Seconds without an event after which the loop ends; it runs on when this is `None`.
+            timeout:
+                Seconds without an event after which the loop ends; it runs on when this is `None`.
+                The events that are in the topic already are read first, however long that takes.
 
         Returns:
             The events, one at a time.
@@ -1592,14 +1598,25 @@ class DatasetApi:
             ModuleNotFoundError: If `confluent-kafka` is not installed.
         """
         project = client._get_instance()._project_name
-        config = kafka_api.KafkaApi().get_default_config()
+        config = self._get_kafka_config()
         # Projects share the names of groups in Kafka. No rule has a dot in its name.
         config["group.id"] = f"{project}__fsevents__{rule}" + (
             f".{group}" if group else ""
         )
         return file_event_engine._FileEventEngine(
-            self.get_event_rule(rule), project, config, self._walk
+            self.get_event_rule(rule),
+            project,
+            config,
+            self._walk,
+            lambda: self.get_event_rule(rule),
         )._events(timeout)
+
+    @staticmethod
+    def _get_kafka_config() -> dict[str, Any]:
+        _client = client._get_instance()
+        if _client._is_external():
+            _client._download_certs()
+        return kafka_api.KafkaApi().get_default_config()
 
     def _write_event_callback(
         self,
@@ -1673,7 +1690,7 @@ class DatasetApi:
             name: Name of the callback, unique in the project: letters, digits, `_` and `-`, at most 63.
             rule: The rule whose events start the job, or its name.
             job:
-                The job to run, or its name: any type but Python apps and agent evaluations.
+                The job to run, or its name: any type but Python apps, Docker jobs and agent evaluations.
                 Ingestion jobs are started, but do not learn of their events.
             max_events:
                 The most events for one run, up to 10000. With 1, each event has a run of its own.
@@ -1824,7 +1841,7 @@ class DatasetApi:
                 suffix=batch.get("suffix"),
             ),
             client._get_instance()._project_name,
-            kafka_api.KafkaApi().get_default_config(),
+            self._get_kafka_config(),
             self._walk,
         )._events(batch["topic"], batch["ranges"])
 
@@ -1848,7 +1865,8 @@ class DatasetApi:
     def _list_all(self, path: str) -> list[inode.Inode]:
         limit = 1000
         entries: dict[str, inode.Inode] = {}
-        while True:
+        # A directory in which files come and go never lists the same twice. A file that comes now has an event itself.
+        for _ in range(5):
             known = len(entries)
             offset = 0
             while offset % limit == 0:
@@ -1859,6 +1877,7 @@ class DatasetApi:
                 offset += len(page)
             # A file that is deleted while the pages are read shifts another one to a page that was read before.
             if offset < limit or len(entries) == known:
-                return list(entries.values())
+                break
+        return list(entries.values())
 
     # endregion

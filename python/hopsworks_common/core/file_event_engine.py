@@ -21,9 +21,11 @@ import json
 import os
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from hopsworks_common import file_event
+from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core.constants import HAS_CONFLUENT_KAFKA
 from hopsworks_common.decorators import _uses_confluent_kafka
 from hopsworks_common.file_event import FileEvent
@@ -55,38 +57,56 @@ class _FileEventReader:
         walk: Callable[[str], Iterator[Inode]],
     ) -> None:
         self._rule = rule
-        self._path = f"/Projects/{project}/{rule.path}"
+        self._project = project
         self._config = {**config, "auto.offset.reset": "earliest"}
         self._walk = walk
-        self._sequences: OrderedDict[int, int] = OrderedDict()
+        # By partition and inode: only the events of one partition come in order.
+        self._sequences: OrderedDict[tuple[int, int], int] = OrderedDict()
         self._last_overflow: str | None = None
 
+    @property
+    def _path(self) -> str:
+        return f"/Projects/{self._project}/{self._rule.path}"
+
+    def _refresh(self) -> None:
+        """Take over what the rule covers now, where that is what the caller wants."""
+
     def _overflow(self) -> FileEvent:
-        self._sequences.clear()
+        self._refresh()
         return FileEvent(file_event.OVERFLOW, self._path, is_dir=True)
+
+    def _forget(self, partition: int) -> None:
+        for key in [key for key in self._sequences if key[0] == partition]:
+            del self._sequences[key]
 
     def _read(self, message) -> Iterator[FileEvent]:
         """The events for the caller in a record: none for a record of another rule or one that came before."""
         event = FileEvent._from_message(message.value(), self._path)
         if (
-            event is not None
-            and self._rule.name in event._rules
-            and self._is_new(event)
+            event is None
+            or self._rule.name not in event._rules
+            or not self._is_new(event, message.partition())
         ):
+            return
+        if event.type == file_event.OVERFLOW:
+            self._refresh()
+            yield replace(event, path=self._path)
+        else:
             yield from self._expand(event)
 
-    def _is_new(self, event: FileEvent) -> bool:
+    def _is_new(self, event: FileEvent, partition: int) -> bool:
         if event.type == file_event.OVERFLOW:
-            # Each partition has a copy of it.
+            # Each partition has a copy of it, after which the sequences in that partition can start again.
+            self._forget(partition)
             if event.id == self._last_overflow:
                 return False
             self._last_overflow = event.id
-            self._sequences.clear()
             return True
-        if event.sequence <= self._sequences.get(event.inode, -1):
+        key = (partition, event.inode)
+        if event.sequence <= self._sequences.get(key, -1):
             return False
-        self._sequences[event.inode] = event.sequence
-        self._sequences.move_to_end(event.inode)
+        self._sequences[key] = event.sequence
+        self._sequences.move_to_end(key)
         if len(self._sequences) > _REMEMBERED_FILES:
             self._sequences.popitem(last=False)
         return True
@@ -96,6 +116,7 @@ class _FileEventReader:
         if not (event.is_dir and event.type == file_event.MOVED_TO):
             yield event
             return
+        self._refresh()
         # The rule's directory can be below the one that moved.
         holds_rule = self._path.startswith(event.path + "/")
         if not holds_rule and self._rule.suffix is None:
@@ -125,8 +146,16 @@ class _FileEventReader:
 class _FileEventEngine(_FileEventReader):
     """Reads the events of a rule as they come, in a consumer group."""
 
-    def __init__(self, rule, project, config, walk) -> None:
+    def __init__(
+        self,
+        rule: FileEventRule,
+        project: str,
+        config: dict[str, Any],
+        walk: Callable[[str], Iterator[Inode]],
+        get_rule: Callable[[], FileEventRule],
+    ) -> None:
         super().__init__(rule, project, config, walk)
+        self._get_rule = get_rule
         self._config.update(
             {
                 # An event counts as read when the caller asks for the next one, and not when it was fetched.
@@ -141,6 +170,14 @@ class _FileEventEngine(_FileEventReader):
         # By partition, the offset that the next record has unless Kafka deleted it.
         self._next: dict[int, int] = {}
 
+    def _refresh(self) -> None:
+        try:
+            self._rule = self._get_rule()
+        except RestAPIError as e:
+            # Deleted, with events of it still in the topic: they are about what it covered last.
+            if e.response.status_code != RestAPIError.STATUS_CODE_NOT_FOUND:
+                raise
+
     def _events(self, timeout: float | None) -> Iterator[FileEvent]:
         consumer = confluent_kafka.Consumer(self._config)
         try:
@@ -154,7 +191,9 @@ class _FileEventEngine(_FileEventReader):
                     message = None
                 if message is not None:
                     expected = self._next.get(message.partition(), message.offset())
-                    self._gap |= message.offset() > expected
+                    if message.offset() > expected:
+                        self._gap = True
+                        self._forget(message.partition())
                     self._next[message.partition()] = message.offset() + 1
                 if self._gap:
                     self._gap = False
@@ -185,10 +224,12 @@ class _FileEventEngine(_FileEventReader):
     def _on_assign(self, consumer, partitions) -> None:
         """Notes when Kafka has deleted events that this group has not read."""
         for partition in consumer.committed(partitions, timeout=30):
-            self._next.pop(partition.partition, None)
+            # Another consumer can have read on in it.
+            self._forget(partition.partition)
             first, _ = consumer.get_watermark_offsets(partition, timeout=30)
-            if first > max(partition.offset, 0):
-                self._gap = True
+            read = max(partition.offset, 0)
+            self._gap |= first > read
+            self._next[partition.partition] = max(first, read)
 
 
 class _CallbackEventReader(_FileEventReader):
@@ -235,6 +276,7 @@ class _CallbackEventReader(_FileEventReader):
                         if offset > max(position, first) and not told:
                             # Kafka has deleted them.
                             told = True
+                            self._forget(partition)
                             yield self._overflow()
                         if offset >= end:
                             position = None
