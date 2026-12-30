@@ -79,6 +79,62 @@ class FileEventRule:
         )
 
 
+@public("hopsworks.file_event.FileEventCallback")
+@dataclass(frozen=True)
+class FileEventCallback:
+    """A job that Hopsworks runs on the events of a rule."""
+
+    name: str
+    """Name of the callback, unique in the project."""
+
+    rule: str
+    """Name of the rule."""
+
+    job: str
+    """Name of the job."""
+
+    max_events: int
+    """The most events that one run is started for."""
+
+    max_active_runs: int
+    """The number of unfinished executions of the job, whoever started them, at which events wait."""
+
+    creator: str | None = None
+    """Username of the member the job runs as, who created the callback or was the last to update it."""
+
+    execution_id: int | None = None
+    """The last execution that was started, or `None` before the first."""
+
+    failures: int = 0
+    """How often in a row the job could not be started. Hopsworks tries again, at least every 5 minutes."""
+
+    error: str | None = None
+    """Why the job could not be started the last time, or `None` when it was."""
+
+    @classmethod
+    def from_response_json(
+        cls, json_dict: dict[str, Any]
+    ) -> FileEventCallback | list[FileEventCallback]:
+        decamelized = humps.decamelize(json_dict)
+        if "count" in decamelized:
+            return [cls._from_item(item) for item in decamelized.get("items") or []]
+        return cls._from_item(decamelized)
+
+    @classmethod
+    def _from_item(cls, item: dict[str, Any]) -> FileEventCallback:
+        return cls(
+            name=item["name"],
+            rule=item["rule"],
+            job=item["job"],
+            max_events=item["max_events"],
+            max_active_runs=item["max_active_runs"],
+            creator=item.get("creator"),
+            execution_id=item.get("execution_id"),
+            failures=item.get("failures") or 0,
+            error=item.get("error"),
+        )
+
+
 @public("hopsworks.file_event.FileEvent")
 @dataclass(frozen=True)
 class FileEvent:

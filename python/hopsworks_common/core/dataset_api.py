@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     import pandas as pd
+    from hopsworks_common.job import Job
     from hsfs.feature_group import FeatureGroup
 
 
@@ -1541,7 +1542,7 @@ class DatasetApi:
             name: Name of the rule.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or a callback uses it.
         """
         self._send_event_request("DELETE", "rules", name)
 
@@ -1557,6 +1558,8 @@ class DatasetApi:
         An event counts as read when the loop asks for the next one.
         A program that stops in the middle of an event gets it again when it runs the next time, so handling an event twice must do no harm.
         The events of one file come in order.
+
+        To have Hopsworks start a job when there are events, use [`DatasetApi.create_event_callback`][hopsworks.core.dataset_api.DatasetApi.create_event_callback] instead.
 
         An event of type `overflow` says that events are missing, for example because Kafka deleted them before they were read.
         List the directory in its `path` then.
@@ -1597,6 +1600,233 @@ class DatasetApi:
         return file_event_engine._FileEventEngine(
             self.get_event_rule(rule), project, config, self._walk
         )._events(timeout)
+
+    def _write_event_callback(
+        self,
+        method: str,
+        *selector: str,
+        name: str,
+        rule: str | file_event.FileEventRule,
+        job: str | Job,
+        max_events: int,
+        max_active_runs: int,
+    ) -> file_event.FileEventCallback:
+        return file_event.FileEventCallback.from_response_json(
+            self._send_event_request(
+                method,
+                "callbacks",
+                *selector,
+                headers={"content-type": "application/json"},
+                data=json.dumps(
+                    {
+                        "name": name,
+                        "rule": rule if isinstance(rule, str) else rule.name,
+                        "job": job if isinstance(job, str) else job.name,
+                        "maxEvents": max_events,
+                        "maxActiveRuns": max_active_runs,
+                    }
+                ),
+            )
+        )
+
+    @public
+    @usage._method_logger
+    def create_event_callback(
+        self,
+        name: str,
+        rule: str | file_event.FileEventRule,
+        job: str | Job,
+        max_events: int = 1000,
+        max_active_runs: int = 1,
+    ) -> file_event.FileEventCallback:
+        """Run a job when files change.
+
+        Hopsworks starts the job within a few seconds of an event of the rule, and the job reads its events with [`DatasetApi.get_callback_events`][hopsworks.core.dataset_api.DatasetApi.get_callback_events].
+        While the job runs, new events wait, and the next run gets all of them together, up to `max_events`.
+
+        Every event that is published after this call returns is given to a run.
+        A run that fails is not started again by itself: run its execution again, and it has the same events.
+        After an interruption of Hopsworks a second run can get the events of an earlier one, so handling an event twice must do no harm.
+
+        The job runs as the member who creates the callback.
+        A job that writes into the directory of its own rule starts itself again and again, so let it write to another one.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            dataset_api.create_event_rule(
+                "new-invoices",
+                "Resources/invoices",
+                events=["created", "moved_to"],
+                suffix=".pdf",
+            )
+            dataset_api.create_event_callback(
+                "index-invoices", rule="new-invoices", job="index_invoices"
+            )
+            ```
+
+        Parameters:
+            name: Name of the callback, unique in the project: letters, digits, `_` and `-`, at most 63.
+            rule: The rule whose events start the job, or its name.
+            job:
+                The job to run, or its name: any type but Python apps and agent evaluations.
+                Ingestion jobs are started, but do not learn of their events.
+            max_events:
+                The most events for one run, up to 10000. With 1, each event has a run of its own.
+                A directory that is moved is one event here, with all its files.
+            max_active_runs:
+                The number of unfinished executions of the job, whoever started them, at which events wait, up to 100.
+                With more than 1, the events of one file can be in two runs at the same time.
+
+        Returns:
+            The callback.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback exists already, the rule or the job does not exist, or your role does not allow you to run jobs.
+        """
+        return self._write_event_callback(
+            "POST",
+            name=name,
+            rule=rule,
+            job=job,
+            max_events=max_events,
+            max_active_runs=max_active_runs,
+        )
+
+    @public
+    @usage._method_logger
+    def update_event_callback(
+        self,
+        name: str,
+        rule: str | file_event.FileEventRule,
+        job: str | Job,
+        max_events: int = 1000,
+        max_active_runs: int = 1,
+    ) -> file_event.FileEventCallback:
+        """Replace what a callback does.
+
+        It goes on with the events that no run has had yet, and runs the job as the member who updates it.
+        It keeps nothing of its earlier settings, so give every one it should have.
+
+        Parameters:
+            name: Name of the callback.
+            rule: The rule whose events start the job, or its name.
+            job: The job to run, or its name.
+            max_events: The most events for one run.
+            max_active_runs: The number of unfinished executions of the job at which events wait.
+
+        Returns:
+            The callback as it is now.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback, the rule or the job does not exist, or your role does not allow you to run jobs.
+        """
+        return self._write_event_callback(
+            "PUT",
+            name,
+            name=name,
+            rule=rule,
+            job=job,
+            max_events=max_events,
+            max_active_runs=max_active_runs,
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_callbacks(self) -> Sequence[file_event.FileEventCallback]:
+        """Get the project's callbacks for file events.
+
+        Returns:
+            The callbacks, by name.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+        """
+        return file_event.FileEventCallback.from_response_json(
+            self._send_event_request("GET", "callbacks")
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_callback(self, name: str) -> file_event.FileEventCallback:
+        """Get one of the project's callbacks for file events, with the last run and why a run could not be started.
+
+        Parameters:
+            name: Name of the callback.
+
+        Returns:
+            The callback.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback does not exist.
+        """
+        return file_event.FileEventCallback.from_response_json(
+            self._send_event_request("GET", "callbacks", name)
+        )
+
+    @public
+    @usage._method_logger
+    def delete_event_callback(self, name: str) -> None:
+        """Stop running a job on file events.
+
+        The job and its executions stay, and an execution that is running goes on.
+
+        Parameters:
+            name: Name of the callback.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback does not exist.
+        """
+        self._send_event_request("DELETE", "callbacks", name)
+
+    @public
+    @usage._method_logger
+    def get_callback_events(self) -> Iterator[file_event.FileEvent]:
+        """Get the events that this run of a callback's job was started for.
+
+        Call it in the job.
+        It can be called again, and in an execution that is run again, and returns the same events each time, also when the rule or the callback has changed meanwhile.
+
+        As in [`DatasetApi.watch`][hopsworks.core.dataset_api.DatasetApi.watch], an event of type `overflow` says that events are missing, and each file of a directory that was moved comes as a `moved_to` of its own: those that it holds when the job reads the event.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            for event in dataset_api.get_callback_events():
+                if event.type == "overflow":
+                    index_all(event.path)
+                else:
+                    index(event.path)
+            ```
+
+        Returns:
+            The events, one at a time.
+
+        Raises:
+            ValueError: If the program was not started by a callback.
+            ModuleNotFoundError: If `confluent-kafka` is not installed.
+        """
+        batch = file_event_engine._CallbackEventReader._batch()
+        return file_event_engine._CallbackEventReader(
+            file_event.FileEventRule(
+                name=batch["rule"],
+                path=batch["path"],
+                topic=batch["topic"],
+                events=[],
+                suffix=batch.get("suffix"),
+            ),
+            client._get_instance()._project_name,
+            kafka_api.KafkaApi().get_default_config(),
+            self._walk,
+        )._events(batch["topic"], batch["ranges"])
 
     def _walk(self, path: str) -> Iterator[inode.Inode]:
         """What is below a directory, or nothing when it does not exist anymore."""

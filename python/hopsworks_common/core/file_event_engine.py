@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
@@ -187,3 +189,74 @@ class _FileEventEngine(_FileEventReader):
             first, _ = consumer.get_watermark_offsets(partition, timeout=30)
             if first > max(partition.offset, 0):
                 self._gap = True
+
+
+class _CallbackEventReader(_FileEventReader):
+    """Reads the events that Hopsworks started a run of a callback's job for."""
+
+    # The run's environment variable, in JSON: the callback, its rule as it was then, the topic, and the ranges of it,
+    # each with its partition, the offset of its first event and the offset after its last.
+    ENV = "HOPS_FILE_EVENTS"
+    # Up to so many records between two ranges are read, which takes less than asking Kafka for the second one.
+    SKIPPED = 1000
+    # Kafka has all that is asked for, so this long without an answer is a failure.
+    SILENCE_S = 120
+
+    @classmethod
+    def _batch(cls) -> dict[str, Any]:
+        batch = os.environ.get(cls.ENV)
+        if not batch:
+            raise ValueError(
+                "This program was not started by a file event callback: only a run that Hopsworks starts for one has "
+                f"the environment variable {cls.ENV}."
+            )
+        return json.loads(batch)
+
+    def _events(self, topic: str, ranges: list[list[int]]) -> Iterator[FileEvent]:
+        by_partition: dict[int, list[tuple[int, int]]] = {}
+        for partition, first, end in ranges:
+            by_partition.setdefault(partition, []).append((first, end))
+        consumer = confluent_kafka.Consumer(
+            {**self._config, "enable.auto.commit": False, "enable.partition.eof": True}
+        )
+        told = False
+        try:
+            for partition, spans in by_partition.items():
+                position = None
+                for first, end in sorted(spans):
+                    if position is None or first - position > self.SKIPPED:
+                        position = first
+                        consumer.assign(
+                            [confluent_kafka.TopicPartition(topic, partition, first)]
+                        )
+                    while position is not None and position < end:
+                        message = self._next_message(consumer, topic)
+                        offset = end if message is None else message.offset()
+                        if offset > max(position, first) and not told:
+                            # Kafka has deleted them.
+                            told = True
+                            yield self._overflow()
+                        if offset >= end:
+                            position = None
+                            continue
+                        position = offset + 1
+                        if offset >= first:
+                            yield from self._read(message)
+        finally:
+            consumer.close()
+
+    def _next_message(self, consumer, topic: str):
+        """The next record, or None at the end of the partition."""
+        asked = time.monotonic()
+        while True:
+            message = consumer.poll(1.0)
+            if message is not None and not message.error():
+                return message
+            if message is not None and not message.error().retriable():
+                if message.error().code() == confluent_kafka.KafkaError._PARTITION_EOF:
+                    return None
+                raise confluent_kafka.KafkaException(message.error())
+            if time.monotonic() - asked > self.SILENCE_S:
+                raise TimeoutError(
+                    f"Kafka did not return the events in {topic} for {self.SILENCE_S} seconds."
+                )

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import confluent_kafka
 import pytest
+from hopsworks_common import file_event
 from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core import file_event_engine
 from hopsworks_common.core.dataset_api import DatasetApi
@@ -469,3 +470,234 @@ class TestWalk:
         )
 
         assert list(api._walk("/d")) == []
+
+
+class _Broker:
+    """A consumer of partitions with records at the offsets from `first`, for assign. A record can be missing."""
+
+    def __init__(self, partitions, first=0):
+        self._partitions = partitions
+        self._first = first
+        self._assigned = None
+        self.closed = False
+        self.starts = []
+
+    def assign(self, starts):
+        (self._assigned,) = starts
+        self.starts.append((self._assigned.partition, self._assigned.offset))
+
+    def poll(self, timeout):
+        partition = self._assigned.partition
+        offset = max(self._assigned.offset, self._first)
+        records = self._partitions[partition]
+        while (
+            offset - self._first < len(records)
+            and records[offset - self._first] is None
+        ):
+            offset += 1
+        if offset - self._first >= len(records):
+            return _Message(
+                None,
+                SimpleNamespace(
+                    retriable=lambda: False,
+                    code=lambda: confluent_kafka.KafkaError._PARTITION_EOF,
+                ),
+            )
+        self._assigned.offset = offset + 1
+        return _Message(
+            records[offset - self._first],
+            offset=offset,
+            partition=partition,
+        )
+
+    def close(self):
+        self.closed = True
+
+
+class TestCallbackEvents:
+    @pytest.fixture
+    def run(self, mocker, monkeypatch):
+        client = mocker.patch("hopsworks_common.client._get_instance").return_value
+        client._project_id = 119
+        client._project_name = "demo"
+        # The rule can have changed since.
+        client._send_request.side_effect = AssertionError
+        mocker.patch(
+            "hopsworks_common.core.kafka_api.KafkaApi.get_default_config",
+            return_value={"group.id": "my-group-id"},
+        )
+
+        def run(ranges, partitions, **kwargs):
+            batch = {
+                "callback": "index",
+                "rule": "pdfs",
+                "path": "Resources/in",
+                "suffix": ".pdf",
+                "topic": "demo_file_events",
+                "ranges": ranges,
+                "next": [],
+            }
+            monkeypatch.setenv("HOPS_FILE_EVENTS", json.dumps(batch))
+            broker = _Broker(partitions, **kwargs)
+            self.consumer = mocker.patch.object(
+                confluent_kafka, "Consumer", return_value=broker
+            )
+            events = [(e.id or e.type) for e in DatasetApi().get_callback_events()]
+            assert broker.closed
+            self.starts = broker.starts
+            return events
+
+        return run
+
+    def test_are_those_of_the_ranges(self, run):
+        partitions = [
+            [
+                _event(1, i, **({"rules": ["other"]} if i == 4 else {}))
+                for i in range(9)
+            ],
+            [_event(2, 0), _event(2, 1)],
+        ]
+
+        got = run([[0, 1, 2], [0, 3, 6], [1, 1, 2]], partitions)
+
+        assert got == ["1-1", "1-3", "1-5", "2-1"]
+        assert self.starts == [(0, 1), (1, 1)]
+        config = self.consumer.call_args.args[0]
+        assert config["enable.auto.commit"] is False
+
+    def test_are_the_same_when_it_runs_again(self, run):
+        partitions = [[_event(1, 0), _event(1, 0), _event(1, 1)]]
+
+        assert run([[0, 0, 3]], partitions) == ["1-0", "1-1"]
+        assert run([[0, 0, 3]], partitions) == ["1-0", "1-1"]
+
+    def test_tell_what_kafka_does_not_have(self, run):
+        partitions = [[_event(1, 7), _event(1, 8)], [_event(2, 7)]]
+
+        assert run([[0, 2, 7], [0, 7, 8], [1, 3, 5]], partitions, first=7) == [
+            "overflow",
+            "1-7",
+        ]
+
+    @pytest.mark.parametrize("missing", [1, 2, 3])
+    def test_tell_when_kafka_deletes_them_meanwhile(self, run, missing):
+        records = [_event(1, i) for i in range(4)]
+        records[missing] = None
+
+        got = run([[0, 0, 2], [0, 2, 4]], [records])
+
+        expected = [f"1-{i}" for i in range(4)]
+        expected[missing] = "overflow"
+        assert got == expected
+
+    def test_ignore_what_is_missing_between_the_ranges(self, run):
+        records = [_event(1, i) for i in range(5)]
+        records[1] = records[2] = None
+
+        assert run([[0, 0, 1], [0, 3, 4]], [records]) == ["1-0", "1-3"]
+
+    def test_tell_when_the_partition_ends_before_them(self, run):
+        assert run([[0, 0, 9]], [[_event(1, 0)]]) == ["1-0", "overflow"]
+
+    def test_ask_kafka_for_ranges_that_are_far_apart(self, run):
+        records = [_event(1, i) for i in range(3000)]
+
+        got = run([[0, 2999, 3000], [0, 0, 1], [0, 1001, 1002]], [records])
+
+        assert got == ["1-0", "1-1001", "1-2999"]
+        assert self.starts == [(0, 0), (0, 2999)]
+
+    def test_a_directory_brings_the_files_that_match_the_rule(self, run, mocker):
+        mocker.patch.object(
+            DatasetApi,
+            "_walk",
+            return_value=[
+                SimpleNamespace(
+                    path=f"/Projects/demo/Resources/in/new/{name}",
+                    dir=False,
+                    under_construction=False,
+                    _size=5,
+                )
+                for name in ("a.pdf", "b.txt")
+            ],
+        )
+        moved = _event(
+            1, 0, "/Projects/demo/Resources/in/new", type="moved_to", is_dir=True
+        )
+
+        assert run([[0, 0, 1]], [[moved]]) == ["moved_to"]
+
+    def test_silence_is_an_error(self, run, mocker):
+        mocker.patch.object(_Broker, "poll", return_value=None)
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=range(0, 1000, 50)
+        )
+        with pytest.raises(TimeoutError, match="demo_file_events"):
+            run([[0, 0, 1]], [[_event(1, 0)]])
+
+    def test_only_in_a_run_of_a_callback(self, monkeypatch):
+        monkeypatch.delenv("HOPS_FILE_EVENTS", raising=False)
+        with pytest.raises(ValueError, match="not started by a file event callback"):
+            DatasetApi().get_callback_events()
+
+
+class TestCallbacks:
+    CALLBACK = {
+        "name": "index",
+        "rule": "pdfs",
+        "job": "index_files",
+        "maxEvents": 10,
+        "maxActiveRuns": 2,
+        "creator": "alice000",
+        "created": 1735550000000,
+        "executionId": 7,
+        "failures": 3,
+        "error": "no quota",
+    }
+
+    @pytest.fixture
+    def client(self, mocker):
+        client = mocker.patch("hopsworks_common.client._get_instance").return_value
+        client._project_id = 119
+        client._send_request.return_value = self.CALLBACK
+        return client
+
+    def test_create_and_update(self, client):
+        api = DatasetApi()
+        rule = FileEventRule.from_response_json(RULE)
+        job = SimpleNamespace(name="index_files")
+
+        callback = api.create_event_callback("index", rule, job)
+        api.update_event_callback("index", "pdfs", "index_files", 10, 2)
+
+        assert callback == file_event.FileEventCallback(
+            "index", "pdfs", "index_files", 10, 2, "alice000", 7, 3, "no quota"
+        )
+        create, update = client._send_request.call_args_list
+        base = ["project", 119, "fsevents", "callbacks"]
+        assert create.args == ("POST", base)
+        assert json.loads(create.kwargs["data"]) == {
+            "name": "index",
+            "rule": "pdfs",
+            "job": "index_files",
+            "maxEvents": 1000,
+            "maxActiveRuns": 1,
+        }
+        assert update.args == ("PUT", [*base, "index"])
+        assert json.loads(update.kwargs["data"])["maxEvents"] == 10
+
+    def test_get_and_delete(self, client):
+        api = DatasetApi()
+        assert api.get_event_callback("index").failures == 3
+        api.delete_event_callback("index")
+        client._send_request.return_value = {"count": 1, "items": [self.CALLBACK]}
+        assert [c.name for c in api.get_event_callbacks()] == ["index"]
+        client._send_request.return_value = {"count": 0}
+        assert api.get_event_callbacks() == []
+
+        assert [c.args[0] for c in client._send_request.call_args_list] == [
+            "GET",
+            "DELETE",
+            "GET",
+            "GET",
+        ]
