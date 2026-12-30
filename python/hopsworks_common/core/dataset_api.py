@@ -23,6 +23,7 @@ import os
 import posixpath
 import shutil
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, Literal
 
@@ -104,6 +105,7 @@ class DatasetApi:
             The path to the downloaded file.
 
         Raises:
+            hopsworks.client.exceptions.DatasetException: If the path is a directory.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         _client = client._get_instance()
@@ -139,7 +141,14 @@ class DatasetApi:
                 f"{local_path} already exists, set overwrite=True to overwrite it"
             )
 
-        file_size = int(self._get(path)["attributes"]["size"])
+        metadata = self._get(path)
+        # A top-level dataset is a directory, and its metadata has no inode attributes.
+        if "datasetType" in metadata or metadata["attributes"].get("dir"):
+            raise DatasetException(
+                f"{path} is a directory, and only files can be downloaded. "
+                "Zip it first with zip(), then download the zip file."
+            )
+        file_size = int(metadata["attributes"]["size"])
         with (
             _client._send_request(
                 "GET", path_params, query_params=query_params, stream=True
@@ -228,7 +237,7 @@ class DatasetApi:
 
         destination_path = upload_path + "/" + file_name
 
-        if self.exists(destination_path):
+        if self._exists_if_readable(destination_path):
             if overwrite:
                 if "datasetType" in self._get(destination_path):
                     raise DatasetException(
@@ -537,12 +546,33 @@ class DatasetApi:
 
         Returns:
             `True` if exists, otherwise `False`.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend cannot tell whether the path exists, for example because the API key lacks a scope or the user may not read the path.
         """
         try:
             self._get(path)
             return True
-        except RestAPIError:
-            return False
+        except RestAPIError as e:
+            # The backend reports a missing path as 400 or 404; anything else is not an answer.
+            if e.response.status_code in (
+                RestAPIError.STATUS_CODE_BAD_REQUEST,
+                RestAPIError.STATUS_CODE_NOT_FOUND,
+            ):
+                return False
+            raise
+
+    def _exists_if_readable(self, path: str) -> bool:
+        """Whether the path exists, or `False` when the key or user may not read it.
+
+        For a check before a write: a key that may write the path but not read it cannot tell, so the write goes ahead and the backend refuses it if it may not.
+        """
+        try:
+            return self.exists(path)
+        except RestAPIError as e:
+            if e.response.status_code == RestAPIError.STATUS_CODE_FORBIDDEN:
+                return False
+            raise
 
     @public
     def path_exists(self, remote_path: str) -> bool:
@@ -763,31 +793,13 @@ class DatasetApi:
         Parameters:
             source_path: The source path to copy.
             destination_path: The destination path.
-            overwrite: Overwrite destination if exists.
+            overwrite: Overwrite destination if exists. It is removed only once its replacement is stored beside it, so a refused copy leaves it unchanged.
 
         Raises:
-            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
+            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`, or if overwriting it stopped halfway; the message then names the path of the replacement.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self.exists(destination_path):
-            if overwrite:
-                if "datasetType" in self._get(destination_path):
-                    raise DatasetException(
-                        "overwrite=True not supported on a top-level dataset"
-                    )
-                self.remove(destination_path)
-            else:
-                raise DatasetException(
-                    f"{destination_path} already exists, set overwrite=True to overwrite it"
-                )
-
-        _client = client._get_instance()
-        path_params = ["project", _client._project_id, "dataset", source_path]
-        query_params = {
-            "action": "copy",
-            "destination_path": destination_path,
-        }
-        _client._send_request("POST", path_params, query_params=query_params)
+        self._copy_or_move("copy", source_path, destination_path, overwrite)
 
     @public
     @usage._method_logger
@@ -807,30 +819,95 @@ class DatasetApi:
         Parameters:
             source_path: The source path to move.
             destination_path: The destination path.
-            overwrite: Overwrite destination if exists.
+            overwrite: Overwrite destination if exists. It is removed only once its replacement is stored beside it, so a refused move leaves it unchanged.
 
         Raises:
-            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`.
+            hopsworks.client.exceptions.DatasetException: If the destination path already exists and overwrite is not set to `True`, or if overwriting it stopped halfway; the message then names the path of the replacement.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        if self.exists(destination_path):
-            if overwrite:
-                if "datasetType" in self._get(destination_path):
-                    raise DatasetException(
-                        "overwrite=True not supported on a top-level dataset"
-                    )
-                self.remove(destination_path)
-            else:
-                raise DatasetException(
-                    f"{destination_path} already exists, set overwrite=True to overwrite it"
-                )
+        self._copy_or_move("move", source_path, destination_path, overwrite)
 
+    def _copy_or_move(
+        self,
+        action: Literal["copy", "move"],
+        source_path: str,
+        destination_path: str,
+        overwrite: bool,
+    ) -> None:
+        if not self._exists_if_readable(destination_path):
+            self._transfer(action, source_path, destination_path)
+        elif not overwrite:
+            raise DatasetException(
+                f"{destination_path} already exists, set overwrite=True to overwrite it"
+            )
+        elif "datasetType" in self._get(destination_path):
+            raise DatasetException(
+                "overwrite=True not supported on a top-level dataset"
+            )
+        else:
+            self._replace(action, source_path, destination_path)
+
+    def _replace(
+        self, action: Literal["copy", "move"], source_path: str, destination_path: str
+    ) -> None:
+        """Store the source beside the destination before removing the destination, and undo that on a refusal."""
+        folder = posixpath.dirname(destination_path.rstrip("/"))
+        # Not named after the destination: the feature log job would take it for another chunk.
+        replacement_path = f"{folder}/{uuid.uuid4().hex}"
+        try:
+            self._transfer(action, source_path, replacement_path)
+            self.remove(destination_path)
+        except Exception as e:
+            if self._was_refused(e) and self._undo_transfer(
+                action, source_path, replacement_path
+            ):
+                raise
+            raise DatasetException(
+                f"Overwriting {destination_path} stopped halfway, and its replacement may still be at {replacement_path}"
+            ) from e
+
+        try:
+            self._transfer("move", replacement_path, destination_path)
+        except Exception as e:
+            raise DatasetException(
+                f"{destination_path} was removed, but renaming its replacement failed, and it may still be at {replacement_path}"
+            ) from e
+
+    @staticmethod
+    def _was_refused(error: Exception) -> bool:
+        """Whether the server itself answered with the error.
+
+        After a gateway error or no answer at all, the server may still carry out the request.
+        """
+        return (
+            isinstance(error, RestAPIError)
+            and error.response.status_code
+            <= RestAPIError.STATUS_CODE_INTERNAL_SERVER_ERROR
+        )
+
+    def _undo_transfer(
+        self,
+        action: Literal["copy", "move"],
+        source_path: str,
+        replacement_path: str,
+    ) -> bool:
+        """Take the replacement away again, and return whether that succeeded."""
+        try:
+            if self.exists(replacement_path):
+                if action == "move":
+                    self._transfer("move", replacement_path, source_path)
+                else:
+                    self.remove(replacement_path)
+            return True
+        except Exception:
+            return False
+
+    def _transfer(
+        self, action: Literal["copy", "move"], source_path: str, destination_path: str
+    ) -> None:
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "dataset", source_path]
-        query_params = {
-            "action": "move",
-            "destination_path": destination_path,
-        }
+        query_params = {"action": action, "destination_path": destination_path}
         _client._send_request("POST", path_params, query_params=query_params)
 
     @public
@@ -1005,18 +1082,25 @@ class DatasetApi:
 
     @public
     def chmod(self, remote_path: str, permissions: str) -> dict:
-        """Change permissions of a file or a directory in the Hopsworks Filesystem.
+        """Change who in the project may edit the dataset the path belongs to.
 
         Parameters:
-            remote_path: Path to change the permissions of.
-            permissions: Permissions string, for example `"u+x"`.
+            remote_path: Path in the dataset to change the permissions of.
+            permissions: One of `EDITABLE`, `READ_ONLY` or `EDITABLE_BY_OWNERS`.
 
         Returns:
             dict: The updated dataset metadata.
 
         Raises:
+            ValueError: If `permissions` is not one of the allowed values.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
+        allowed = ("EDITABLE", "READ_ONLY", "EDITABLE_BY_OWNERS")
+        # The backend reads the value case-insensitively.
+        if permissions.upper() not in allowed:
+            raise ValueError(
+                f"permissions must be one of {', '.join(allowed)}; got {permissions!r}"
+            )
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "dataset", remote_path]
         headers = {"content-type": "application/json"}

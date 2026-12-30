@@ -105,3 +105,32 @@ class TestSecretsApi:
         with pytest.raises(FileNotFoundError):
             api.create_secret_from_file("MISSING", str(tmp_path / "nope.bin"))
         create_secret.assert_not_called()
+
+
+class TestSecretsApiGet:
+    def test_a_missing_secret_without_a_terminal_names_it(self, mocker):
+        mocker.patch.object(SecretsApi, "get_secret", return_value=None)
+        mocker.patch(
+            "hopsworks_common.core.secret_api.getpass.getpass", side_effect=EOFError
+        )
+        create_secret = mocker.patch.object(SecretsApi, "create_secret")
+
+        with pytest.raises(
+            LookupError, match="Secret 'MY_KEY' does not exist"
+        ) as error:
+            SecretsApi().get("MY_KEY")
+
+        assert isinstance(error.value, EOFError)
+        create_secret.assert_not_called()
+
+    def test_a_missing_secret_is_created_from_the_prompted_value(self, mocker):
+        mocker.patch.object(SecretsApi, "get_secret", return_value=None)
+        mocker.patch(
+            "hopsworks_common.core.secret_api.getpass.getpass", return_value="sk-1"
+        )
+        create_secret = mocker.patch.object(SecretsApi, "create_secret")
+        create_secret.return_value.value = "sk-1"
+
+        assert SecretsApi().get("MY_KEY") == "sk-1"
+
+        create_secret.assert_called_once_with("MY_KEY", "sk-1")

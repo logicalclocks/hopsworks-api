@@ -15,6 +15,8 @@
 #
 """The memory a deployment gives an agent, as the SDK takes it."""
 
+import json
+
 import pytest
 from hsml.deployment_memory_config import DeploymentMemoryConfig
 
@@ -132,6 +134,15 @@ class TestFromJson:
             DeploymentMemoryConfig.from_json(config.to_dict()).to_dict()
             == config.to_dict()
         )
+
+    def test_describe_prints_the_policy_as_json(self, capsys):
+        DeploymentMemoryConfig(search=False).describe()
+
+        assert json.loads(capsys.readouterr().out) == {
+            "enabled": True,
+            "long_term": True,
+            "search": {"enabled": False},
+        }
 
 
 class TestAPolicyPassedTwice:

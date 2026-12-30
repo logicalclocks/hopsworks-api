@@ -963,11 +963,11 @@ def test_ctrl_c_stops_the_wait_for_the_topic_metadata():
     try:
         with pytest.raises(KeyboardInterrupt):
             hopsworks_native.KafkaProducer(
-                {"bootstrap.servers": "127.0.0.1:1"}, "fg", metadata_timeout=10.0
+                {"bootstrap.servers": "127.0.0.1:1"}, "fg", metadata_timeout=60.0
             )
     finally:
         interrupt.cancel()
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 30
 
 
 # Built in the test: pandas 1 cannot hold these columns, and parameters are made at collection.

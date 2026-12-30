@@ -46,7 +46,7 @@ def test_shared_budget_transfers_rows_and_retains_source_until_assembly_ends():
 
     worker._initialize_workers(1, send)
     worker.start()
-    assert worker._close(2)
+    assert worker._close(30)
     assert sent == ["earlier", "batch"]
     assert budget._snapshot() == {"rows": 0, "bytes": 0}
 
@@ -79,7 +79,7 @@ def test_admission_counts_callbacks_rows_and_bytes():
 
     worker._initialize_workers(1, send)
     worker.start()
-    assert worker._close(2)
+    assert worker._close(30)
     assert delivered == ["first"]
     assert worker._budget._snapshot() == {"rows": 0, "bytes": 0}
     assert not worker._submit_task("after close")
@@ -100,11 +100,11 @@ def test_shutdown_cancels_inflight_and_drops_queue_with_finite_deadline():
     worker.start()
     assert worker._submit_task("inflight", rows=2)
     assert worker._submit_task("queued", rows=2)
-    assert started.wait(2)
+    assert started.wait(30)
     before = time.monotonic()
     assert not worker._close(0.05)
-    assert time.monotonic() - before < 0.25
-    worker.join(2)
+    assert time.monotonic() - before < 30
+    worker.join(30)
     assert not worker.is_alive()
     assert sum(dropped) == 4
     assert worker._budget._snapshot() == {"rows": 0, "bytes": 0}

@@ -1835,14 +1835,14 @@ class TestTransformationContextIsRequestLocal:
 
         def serve(name):
             with hopsworks_udf._serving_transformation_context({"caller": name}):
-                both_inside.wait(timeout=5)
+                both_inside.wait(timeout=30)
                 seen[name] = function.transformation_context
 
         threads = [threading.Thread(target=serve, args=(n,)) for n in ("a", "b")]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=5)
+            thread.join(timeout=30)
 
         assert seen == {"a": {"caller": "a"}, "b": {"caller": "b"}}
 
@@ -1998,7 +1998,7 @@ class TestACachedWrapperDoesNotShareOneRequestsContext:
                 wrapper = function._get_udf(online=True, engine_type="python")
                 # Both callers have now taken the wrapper and written whatever
                 # they were going to write; running it afterwards is the window.
-                both_ready.wait(timeout=5)
+                both_ready.wait(timeout=30)
                 seen[name] = wrapper(1)
 
         threads = [
@@ -2007,7 +2007,7 @@ class TestACachedWrapperDoesNotShareOneRequestsContext:
         for t in threads:
             t.start()
         for t in threads:
-            t.join(timeout=5)
+            t.join(timeout=30)
 
         assert seen == {"a": 11, "b": 21}, (
             f"one request was transformed under the other's context: {seen}"

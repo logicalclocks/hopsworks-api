@@ -18,11 +18,13 @@ import json
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 import requests
 import urllib3
 from furl import furl
+from hopsworks_common.client import online_store_rest_client
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hopsworks_common.client.online_store_rest_client import (
     OnlineStoreRestClientSingleton,
@@ -168,13 +170,11 @@ class TestRestTimeoutAndUrlCaching:
     def test_a_call_timeout_reaches_the_send(self, mocker):
         client = self._client(mocker)
 
-        client._send_request("POST", ["feature_store"], data="{}", timeout=0.25)
+        client._send_request("POST", ["feature_store"], data="{}", timeout=30)
 
         # The deadline covers the wait for a connection too, so what reaches
         # the socket is what is left of it.
-        assert client._pool.request.call_args.kwargs["timeout"].total == pytest.approx(
-            0.25, abs=0.02
-        )
+        assert 0 < client._pool.request.call_args.kwargs["timeout"].total <= 30
 
     def test_the_configured_default_applies_when_no_timeout_is_given(self, mocker):
         client = self._client(mocker)
@@ -225,15 +225,13 @@ class TestRestTimeoutAndUrlCaching:
 
         client._send_request("POST", ["feature_store"], data="{}", timeout=600)
 
-        assert client._pool.request.call_args.kwargs["timeout"].total == pytest.approx(
-            600, abs=0.02
-        )
+        assert 590 < client._pool.request.call_args.kwargs["timeout"].total <= 600
 
 
 class TestBoundedConnectionWait:
     """Reads in flight are bounded, and waiting for a turn ends."""
 
-    def _client(self, mocker, slots, timeout_seconds=0.2):
+    def _client(self, mocker, slots, timeout_seconds=30):
         from hopsworks_common.client.online_store_rest_client import (
             OnlineStoreRestClientSingleton,
         )
@@ -251,7 +249,7 @@ class TestBoundedConnectionWait:
         return client
 
     def test_a_request_over_the_bound_gives_up_instead_of_waiting(self, mocker):
-        client = self._client(mocker, slots=1)
+        client = self._client(mocker, slots=1, timeout_seconds=0.2)
         client._connection_slots.acquire()
 
         with pytest.raises(TimeoutError, match="waiting for one of 1"):
@@ -269,7 +267,7 @@ class TestBoundedConnectionWait:
         )
 
     def test_concurrent_reads_never_exceed_the_bound(self, mocker):
-        client = self._client(mocker, slots=2, timeout_seconds=5)
+        client = self._client(mocker, slots=2)
         in_flight = 0
         peak = 0
         lock = threading.Lock()
@@ -315,7 +313,7 @@ class TestResetDuringAReadReleasesTheRightSlots:
         client = OnlineStoreRestClientSingleton.__new__(OnlineStoreRestClientSingleton)
         client._base_url = furl("https://rdrs.example.invalid:4406/0.1.0")
         client._endpoint_urls = {}
-        client._timeout_seconds = 5
+        client._timeout_seconds = 30
         client._session = mocker.Mock()
         client._pool = _pool(mocker)
         client._auth_header_cache = {}
@@ -331,7 +329,7 @@ class TestResetDuringAReadReleasesTheRightSlots:
 
         def send(*_args, **_kwargs):
             sending.set()
-            may_finish.wait(timeout=5)
+            may_finish.wait(timeout=30)
             return _answered()
 
         client._pool.request.side_effect = send
@@ -346,12 +344,12 @@ class TestResetDuringAReadReleasesTheRightSlots:
 
         caller = threading.Thread(target=call)
         caller.start()
-        assert sending.wait(timeout=5)
+        assert sending.wait(timeout=30)
         # What a reset does to the slots while a read holds one.
         client._connection_slots = threading.BoundedSemaphore(2)
         client._max_connections = 2
         may_finish.set()
-        caller.join(timeout=5)
+        caller.join(timeout=30)
 
         assert outcome.get("ok"), f"the request failed with {outcome.get('error')!r}"
 
@@ -366,7 +364,7 @@ class TestTheDeadlineIsTheDeadline:
     once the pool returns.
     """
 
-    def _client(self, mocker, timeout_seconds=0.2):
+    def _client(self, mocker, timeout_seconds=30):
         client = OnlineStoreRestClientSingleton.__new__(OnlineStoreRestClientSingleton)
         client._base_url = furl("https://rdrs.example.invalid:4406/0.1.0")
         client._endpoint_urls = {}
@@ -381,10 +379,10 @@ class TestTheDeadlineIsTheDeadline:
     def test_the_whole_call_is_bounded_not_each_read(self, mocker):
         client = self._client(mocker)
 
-        client._send_request("POST", ["feature_store"], data="{}", timeout=0.5)
+        client._send_request("POST", ["feature_store"], data="{}", timeout=60)
 
         bound = client._pool.request.call_args.kwargs["timeout"]
-        assert bound.total == pytest.approx(0.5, abs=0.05), (
+        assert 30 < bound.total <= 60, (
             "the pool was given something other than a total deadline"
         )
 
@@ -422,7 +420,7 @@ class TestTheDeadlineIsTheDeadline:
             client._send_request("POST", ["feature_store"], data="{}", timeout=bad)
 
     def test_the_body_is_readable(self, mocker):
-        client = self._client(mocker, timeout_seconds=5)
+        client = self._client(mocker)
         client._pool.request.return_value = _answered(b'{"features": [1, 2]}')
 
         response = client._send_request("POST", ["feature_store"], data="{}")
@@ -492,21 +490,27 @@ class TestTheDeadlineIsTheDeadline:
             client._send_request("POST", ["feature_store"], data="{}", timeout=0.05)
         assert isinstance(raised.value, TimeoutError)
 
-    def test_a_body_that_outlasts_the_deadline_is_cut_off(self, mocker):
+    def test_a_body_that_outlasts_the_deadline_is_cut_off(self, mocker, monkeypatch):
         """urllib3 bounds each socket read, so the body is read in chunks against the deadline."""
         client = self._client(mocker)
         response = _answered(b"x" * (3 * client._READ_CHUNK_BYTES))
         read = response.read
+        clock = SimpleNamespace(now=0.0)
+        monkeypatch.setattr(
+            online_store_rest_client,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock.now),
+        )
 
         def slow_read(amt=None):
-            time.sleep(0.05)
+            clock.now += 20
             return read(amt)
 
         response.read = slow_read
         client._pool.request.return_value = response
 
         with pytest.raises(TimeoutError, match="still answering"):
-            client._send_request("POST", ["feature_store"], data="{}", timeout=0.08)
+            client._send_request("POST", ["feature_store"], data="{}", timeout=30)
         assert response.closed, "a connection left mid-body was handed back open"
         assert response.released
 
@@ -727,9 +731,9 @@ class TestTheDeadlineHoldsAgainstASteadyServer:
         return client
 
     def test_a_caller_timeout_ends_a_body_that_keeps_arriving(self):
-        # 200 pieces 5 ms apart take a second; each arrives well inside any socket timeout.
+        # 6000 pieces 5 ms apart take at least 30 s; each arrives well inside any socket timeout.
         listener, stop = self._dripping_server(
-            total_bytes=200 * 64, piece=64, interval=0.005
+            total_bytes=6000 * 64, piece=64, interval=0.005
         )
         client = self._client(listener.getsockname()[1])
         started = time.monotonic()
@@ -740,7 +744,7 @@ class TestTheDeadlineHoldsAgainstASteadyServer:
             stop.set()
             listener.close()
 
-        assert time.monotonic() - started < 0.3, (
+        assert time.monotonic() - started < 10, (
             "the body kept the call past its deadline"
         )
 

@@ -38,9 +38,7 @@ def _tools_and_patches(order):
 
     conn = SimpleNamespace(host="h", port=443, api_key_value="k", _engine="python")
     patches = (
-        mock.patch(
-            "hopsworks.mcp.tools.project.client._get_connection", return_value=conn
-        ),
+        mock.patch("hopsworks_common.client._get_connection", return_value=conn),
         mock.patch("hopsworks.mcp.tools.project.hopsworks.login", side_effect=login),
     )
     return ProjectTools(mock.MagicMock()), patches
@@ -53,12 +51,12 @@ def test_a_project_switch_waits_for_sdk_work_while_the_event_loop_keeps_serving(
 
     def compile_build():
         started.set()
-        release.wait(5)
+        release.wait(30)
         order.append("compile")
 
     async def scenario():
         work = asyncio.ensure_future(sdk.run_sdk(compile_build))
-        await asyncio.to_thread(started.wait, 5)
+        await asyncio.to_thread(started.wait, 30)
         switch = asyncio.ensure_future(tools.use_project("p2"))
         ticks = 0
         for _ in range(5):
@@ -84,11 +82,11 @@ def test_a_cancelled_switch_gives_the_lock_back_once_the_sdk_work_ends():
 
     def compile_build():
         started.set()
-        release.wait(5)
+        release.wait(30)
 
     async def scenario():
         work = asyncio.ensure_future(sdk.run_sdk(compile_build))
-        await asyncio.to_thread(started.wait, 5)
+        await asyncio.to_thread(started.wait, 30)
         switch = asyncio.ensure_future(tools.use_project("p2"))
         await asyncio.sleep(0.05)
         switch.cancel()
@@ -119,7 +117,7 @@ def test_a_project_switch_reads_the_connection_under_the_lock():
     with (
         patches[1],
         mock.patch(
-            "hopsworks.mcp.tools.project.client._get_connection",
+            "hopsworks_common.client._get_connection",
             side_effect=current_connection,
         ),
     ):

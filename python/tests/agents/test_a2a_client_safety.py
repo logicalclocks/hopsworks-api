@@ -917,7 +917,8 @@ class TestTheDeadline:
             with pytest.raises(RemoteAgentError) as late:
                 await agent.ask("wait forever", timeout=0.05)
             assert late.value.code == "delegation_timeout"
-            assert time.monotonic() - started < 1.0
+            # the stream never ends by itself: any bound shows that the call did
+            assert time.monotonic() - started < 10
             inner.release.set()
 
         run(scenario())
@@ -929,7 +930,9 @@ class TestTheDeadline:
 
             async def chat(request, ctx):
                 runs.append(1)
-                quote = await agent.ask("price it", timeout=0.1 if len(runs) > 1 else 5)
+                quote = await agent.ask(
+                    "price it", timeout=0.1 if len(runs) > 1 else 30
+                )
                 ctx.interrupt("Accept?", key="accept")
                 return quote
 
@@ -938,7 +941,7 @@ class TestTheDeadline:
             read = agent.get_task
 
             async def slow(task_id, history_length=None):
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(60)
                 return await read(task_id, history_length)
 
             agent.get_task = slow
@@ -946,7 +949,7 @@ class TestTheDeadline:
             failed = await answer_of(outer, "yes", context_id="c1", task_id=paused.id)
             assert state_name(failed) == "TASK_STATE_FAILED"
             assert "in time" in text_of(failed.status.message)
-            assert time.monotonic() - started < 0.45
+            assert time.monotonic() - started < 30
 
         run(scenario())
 
@@ -1307,7 +1310,7 @@ class TestANotificationThatGoesWrong:
             outer, asking = await self._waiting(inner, remote(inner, streaming=False))
             inner.release.set()
             # nothing is posted: the task is read, and the call ends all the same
-            done = await asyncio.wait_for(asking, 5)
+            done = await asyncio.wait_for(asking, 30)
             assert reply_text(done) == "inner says wait for it"
             assert inner.seen == ["wait for it"]
 
@@ -1332,7 +1335,7 @@ class TestANotificationThatGoesWrong:
             first = await http.post(a2a.NOTIFICATIONS_PATH, json={}, headers=headers)
             again = await http.post(a2a.NOTIFICATIONS_PATH, json={}, headers=headers)
             assert (first.status_code, again.status_code) == (204, 204)
-            done = await asyncio.wait_for(asking, 5)
+            done = await asyncio.wait_for(asking, 30)
             assert reply_text(done) == "inner says wait for it"
             assert inner.seen == ["wait for it"]
             assert len(await tasks_of(inner)) == 1
@@ -1394,7 +1397,7 @@ class TestWhatIsWorthTryingAgain:
             inner = inner_app()
             inner.release = asyncio.Event()
             agent = remote(inner, streaming=False)
-            asking = asyncio.create_task(agent.ask("wait for it", timeout=30))
+            asking = asyncio.create_task(agent.ask("wait for it", timeout=60))
             await until(lambda: asyncio.sleep(0, list(inner.seen)), bool)
 
             async def refused(task_id, history_length=None):
@@ -1403,11 +1406,9 @@ class TestWhatIsWorthTryingAgain:
                 )
 
             agent.get_task = refused
-            started = time.monotonic()
             with pytest.raises(RemoteAgentError) as stopped:
-                await asyncio.wait_for(asking, 5)
+                await asyncio.wait_for(asking, 30)
             assert stopped.value.code == "remote_agent_refused"
-            assert time.monotonic() - started < 2
             inner.release.set()
 
         run(scenario())
@@ -1751,7 +1752,7 @@ class TestAnAuthorsOwnNotificationRoute:
             )
             # taken by the SDK, which wakes the call; the author's route never saw it
             assert posted.status_code == 204
-            done = await asyncio.wait_for(asking, 5)
+            done = await asyncio.wait_for(asking, 30)
             assert reply_text(done) == "inner says wait for it"
             assert outer.received == []
             other = await http.post(

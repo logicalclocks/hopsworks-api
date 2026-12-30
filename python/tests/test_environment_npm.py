@@ -63,7 +63,7 @@ class TestEnvironmentNpm:
 
         # Assert
         env._environment_engine._await_environment_command.assert_called_once_with(
-            "myenv", 12
+            "myenv", 12, raise_on_failure=False
         )
         mock_install.assert_called_once_with(
             "myenv",
