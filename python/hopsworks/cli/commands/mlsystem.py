@@ -1270,7 +1270,7 @@ def system_dir(slug: str) -> None:
     "source",
     required=True,
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="The edited document; it is removed afterwards.",
+    help="The edited document; a staged .system.yaml.edit-<n> is removed afterwards.",
 )
 def system_write_doc(slug_or_dir: str, expected: str, source: Path) -> None:
     """Replace the system.yaml of SLUG_OR_DIR with the edited document in --from.
@@ -1290,7 +1290,9 @@ def system_write_doc(slug_or_dir: str, expected: str, source: Path) -> None:
             target, source.read_text(encoding="utf-8"), expected.lower()
         )
     finally:
-        source.unlink(missing_ok=True)
+        # Any other file is somebody's own, such as the system.yaml itself.
+        if source.name.startswith(f".{system_doc.FILE}.edit-"):
+            source.unlink(missing_ok=True)
     if output.JSON_MODE:
         output.print_json({"path": str(target / "system.yaml"), "sha256": written})
         return

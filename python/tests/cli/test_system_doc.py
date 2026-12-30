@@ -146,6 +146,35 @@ def test_write_doc_exit_codes_and_the_staging_file_is_removed(tmp_path, monkeypa
     assert not staged.exists()
 
 
+@pytest.mark.parametrize(
+    ("system", "expected", "code"),
+    [("churn", None, 0), ("churn", "0" * 64, 3), ("chrun", None, 1)],
+    ids=["written", "changed since", "no such system"],
+)
+@pytest.mark.parametrize(
+    "source", ["churn/system.yaml", "other/system.yaml", "my.yaml"]
+)
+def test_write_doc_removes_a_staged_edit_only(
+    tmp_path, monkeypatch, system, expected, code, source
+):
+    target = _system(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    given = tmp_path / source
+    given.parent.mkdir(exist_ok=True)
+    given.write_text((target / "system.yaml").read_text())
+    before = given.read_text()
+
+    result = CliRunner().invoke(
+        cli,
+        ["factory", "system", "write-doc", system]
+        + ["--expected-sha256", expected or _sha(target)]
+        + ["--from", source],
+    )
+
+    assert result.exit_code == code, result.output
+    assert given.read_text() == before
+
+
 def test_set_py_goes_through_the_same_helper(tmp_path):
     setter = _load(REFERENCES / "system_template" / "set.py", "set_under_test")
     target = _system(tmp_path, {"schema_version": 1, "system": {"slug": "churn"}})

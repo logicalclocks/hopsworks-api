@@ -986,7 +986,7 @@ def test_an_unknown_system_directory(churn):
 
 def test_write_doc_as_json_returns_the_new_digest(churn, tmp_path):
     _, digest = system_doc.read(churn)
-    edited = tmp_path / "edited.yaml"
+    edited = tmp_path / ".system.yaml.edit-1"
     edited.write_text("system:\n  name: Churn v2\n")
     done = invoke(
         "--json",
