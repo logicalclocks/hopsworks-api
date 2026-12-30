@@ -131,6 +131,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         validation_options: dict = None,
         n_processes: int | None = None,
     ):
+        self._check_python_can_write(feature_group)
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
         )
@@ -254,6 +255,25 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
             ) from e
         return df
 
+    @staticmethod
+    def _check_python_can_write(
+        feature_group: fg.FeatureGroup, storage: str | None = None
+    ) -> None:
+        """Refuse an insert that only Spark can do, before anything is saved, deleted or written."""
+        if (
+            engine._get_type().startswith("spark")
+            or feature_group.stream
+            or feature_group.time_travel_format in ["DELTA", "ICEBERG"]
+            or storage == "online"
+            or (storage is None and feature_group.online_enabled)
+        ):
+            return
+        raise exceptions.FeatureStoreException(
+            f"Feature group '{feature_group.name}' version {feature_group.version} can only be inserted into from Spark: "
+            f"it is not a stream feature group and its time travel format is {feature_group.time_travel_format}. "
+            "Run the insert in a PySpark job or notebook."
+        )
+
     def _insert(
         self,
         feature_group: fg.FeatureGroup | fg.ExternalFeatureGroup,
@@ -267,6 +287,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         transform: bool = True,
         n_processes: int | None = None,
     ):
+        self._check_python_can_write(feature_group, storage)
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
         )
@@ -358,18 +379,6 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         if not feature_group.online_enabled and storage == "online":
             raise exceptions.FeatureStoreException(
                 "Online storage is not enabled for this feature group."
-            )
-
-        if (
-            engine._get_type() == "python"
-            and not feature_group.stream
-            and feature_group.time_travel_format not in ["DELTA", "ICEBERG"]
-            and (storage == "offline" or not feature_group.online_enabled)
-        ):
-            raise exceptions.FeatureStoreException(
-                f"Feature group '{feature_group.name}' version {feature_group.version} can only be inserted into from Spark: "
-                f"it is not a stream feature group and its time travel format is {feature_group.time_travel_format}. "
-                "Run the insert in a PySpark job or notebook."
             )
 
         if overwrite:
