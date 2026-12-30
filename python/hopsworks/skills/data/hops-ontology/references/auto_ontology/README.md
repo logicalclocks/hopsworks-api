@@ -918,7 +918,7 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
    ```
 
 5. **The agent's chat app.**
-   The app's **Chat** page is the agent's chat app, a second Hopsworks app that runs the agent SDK's chat page (`@hopsworks/agent-chat`, in `python-app-pipeline`) with the ontology's page: the questions a conversation starts from, the chat's steps, under each reply the answer's query, chart or table as the app shows them, and the session the app keeps the member's token under, which each question the page asks the agent carries.
+   The app's **Chat** page is the agent's chat app, a second Hopsworks app that runs the agent SDK's chat page (`@hopsworks/agent-chat`, in `python-app-pipeline`) with the ontology's page: the questions a conversation starts from, the chat's steps, under each reply the answer's query, chart or table as the app shows them, the dialog a member confirms in what the agent proposes for `AGENTS.md`, a skill or a policy, and the session the app keeps the member's token under, which each question the page asks the agent carries.
    Its page goes into the chat app's folder first, with the app's name written into it, so that the chat app's first start from that folder builds it.
 
    ```bash

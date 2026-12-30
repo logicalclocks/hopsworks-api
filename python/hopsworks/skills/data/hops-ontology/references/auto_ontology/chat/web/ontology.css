@@ -79,3 +79,50 @@
   margin: 4px 0 12px;
   background: transparent;
 }
+
+.onto-change {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--hw-border);
+  border-radius: 8px;
+  background: var(--hw-surface);
+  color: var(--hw-text);
+  font-size: 0.875rem;
+}
+
+.onto-change > button {
+  margin-left: auto;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--hw-accent);
+  color: #ffffff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.onto-change dialog {
+  width: min(56rem, 92vw);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--hw-border);
+  border-radius: 12px;
+  background: var(--hw-bg);
+}
+
+.onto-change dialog::backdrop {
+  background: rgb(0 0 0 / 30%);
+}
+
+/* As tall as the change, whose page scrolls past this. */
+.onto-change iframe {
+  display: block;
+  width: 100%;
+  min-height: 12rem;
+  max-height: 85vh;
+  border: 0;
+}

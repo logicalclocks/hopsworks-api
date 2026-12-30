@@ -9,8 +9,9 @@
 // Added here: the session the system's app keeps the member's token under
 // for the agent's questions, the questions a conversation starts from, a
 // question handed over from the app's search, the steps of the app's chat by
-// name, and, under a reply whose answer the app kept, that answer's query,
-// chart or table as the app shows them.
+// name, under a reply whose answer the app kept, that answer's query, chart or
+// table as the app shows them, and, for a change the agent proposed to what
+// every member's answers follow, the dialog the member confirms it in.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -33,6 +34,20 @@ const STARTING = 6;
 const KEPT = /\n*\[[^\]\n]*\]\([^()\s]*#\/chat\?focus=([0-9a-f-]{36})&message=([0-9a-f-]{36})\)\s*$/;
 // What the answer's frame says of its height (the app's AnswerView).
 const ANSWER_HEIGHT = "ontology-answer-height";
+// The link the agent writes to a change it proposed, which the app holds until
+// the member confirms it (auto_ontology/agent/sources.py of the ontology app).
+const PROPOSED = /\n*\[[^\]\n]*\]\([^()\s]*#\/change\/([\w-]+)\)/;
+// What the change's frame says of itself: its height, what became of the
+// change, and when to close the dialog (the app's ChangeView).
+const AGENT_CHANGE = "ontology-agent-change";
+// How the row under the reply names each state of a change.
+const CHANGE_STATES = {
+  waiting: "A change waits for your confirmation.",
+  applying: "The change is being made.",
+  applied: "The change is made.",
+  discarded: "The change is discarded.",
+  gone: "The change is not held any more.",
+};
 // Where each run carries the session to the agent: its state, which the
 // agent's trace does not record, unlike its context (SESSION_STATE in
 // auto_ontology/agent/app.py of the ontology app).
@@ -294,16 +309,88 @@ function KeptAnswer({ conversation, message }) {
   );
 }
 
-// A reply: its text, and under it the answer the app kept of it. The link
-// the agent wrote to that answer is what any other client shows.
+// Whether this tab has yet to open the dialog of the change `id` by itself,
+// which it does once: a member who closed it opens it from the row.
+function firstShown(id) {
+  const key = `${AGENT_CHANGE}:${id}`;
+  try {
+    if (sessionStorage.getItem(key)) return false;
+    sessionStorage.setItem(key, "1");
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+// A change the agent proposed: a row that says what became of it, and the
+// dialog that shows it, the app's own page of the change in a frame. That page
+// has the buttons: the app takes the member's word there and not from here.
+function ProposedChange({ id }) {
+  const dialog = useRef(null);
+  const frame = useRef(null);
+  const [state, setState] = useState(null);
+  const [open, setOpen] = useState(false);
+  const [height, setHeight] = useState(0);
+  useEffect(() => {
+    let current = true;
+    fetch(`${APP}api/agent/changes/${id}`, { credentials: "same-origin" })
+      .then(async (response) => (response.ok ? (await response.json()).data.state : response.status === 404 ? "gone" : "waiting"))
+      .catch(() => "waiting")
+      .then((found) => {
+        if (!current) return;
+        setState(found);
+        if (found === "waiting" && firstShown(id)) setOpen(true);
+      });
+    return () => {
+      current = false;
+    };
+  }, [id]);
+  useEffect(() => {
+    if (open) dialog.current?.showModal();
+    else dialog.current?.close();
+  }, [open]);
+  useEffect(() => {
+    const told = (event) => {
+      if (event.origin !== location.origin || event.source !== frame.current?.contentWindow) return;
+      if (event.data?.type !== AGENT_CHANGE) return;
+      if (Number.isFinite(event.data.height)) setHeight(Math.max(0, Math.ceil(event.data.height)));
+      if (CHANGE_STATES[event.data.state]) setState(event.data.state);
+      if (event.data.close) setOpen(false);
+    };
+    window.addEventListener("message", told);
+    return () => window.removeEventListener("message", told);
+  }, []);
+  if (!state) return null;
+  return (
+    <div className="onto-change">
+      <span>{CHANGE_STATES[state]}</span>
+      {state === "waiting" && (
+        <button type="button" onClick={() => setOpen(true)}>
+          Review
+        </button>
+      )}
+      <dialog ref={dialog} aria-label="Confirm the agent's change" onClose={() => setOpen(false)}>
+        {open && <iframe ref={frame} title="The change the agent proposes" src={`${APP}#/change/${id}`} style={{ height }} />}
+      </dialog>
+    </div>
+  );
+}
+
+// A reply: its text, and under it the change it proposed and the answer the
+// app kept of it. The links the agent wrote to them are what any other client
+// shows.
 function Reply(props) {
-  const content = props.message?.content;
-  const kept = typeof content === "string" ? KEPT.exec(content) : null;
-  if (!kept) return <AssistantMessage {...props} />;
+  const content = typeof props.message?.content === "string" ? props.message.content : "";
+  const kept = KEPT.exec(content);
+  const said = kept ? content.slice(0, kept.index) : content;
+  const proposed = PROPOSED.exec(said);
+  if (!kept && !proposed) return <AssistantMessage {...props} />;
+  const text = proposed ? said.replace(PROPOSED, "") : said;
   return (
     <>
-      <AssistantMessage {...props} message={{ ...props.message, content: content.slice(0, kept.index) }} />
-      <KeptAnswer conversation={kept[1]} message={kept[2]} />
+      <AssistantMessage {...props} message={{ ...props.message, content: text }} />
+      {proposed && <ProposedChange key={proposed[1]} id={proposed[1]} />}
+      {kept && <KeptAnswer conversation={kept[1]} message={kept[2]} />}
     </>
   );
 }
