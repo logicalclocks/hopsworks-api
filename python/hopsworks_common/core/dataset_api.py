@@ -1717,7 +1717,9 @@ class DatasetApi:
         A job that writes into the directory of its own rule starts itself again and again, so let it write to another one.
 
         An alert says how many files were created, deleted and so on, and names the first ten.
-        The first one is sent within a few seconds of an event, and after an alert the callback waits a minute, so that the next one covers all that came in the meantime.
+        The first one is sent within a few seconds of an event, or a few minutes after the first callback for the receiver was created.
+        After it, the receiver waits before it gets the next one, which covers all that came in the meantime: an hour when it has an email address, unless the administrator has set another time, and a minute when it has none.
+        The callbacks that use the same receiver share this limit, and their alerts come in one message.
 
         Example:
             ```python
