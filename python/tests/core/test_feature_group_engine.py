@@ -1290,6 +1290,59 @@ class TestFeatureGroupEngine:
         assert mock_fg_api.return_value._delete_content.call_count == 0
         assert mock_engine_get_instance.return_value._save_dataframe.call_count == 0
 
+    @pytest.mark.parametrize("engine_type", ["python", "training"])
+    @pytest.mark.parametrize("time_travel_format", ["NONE", "HUDI"])
+    @pytest.mark.parametrize("storage", [None, "online"])
+    def test_an_overwrite_that_would_fill_the_online_table_alone_is_refused(
+        self, mocker, engine_type, time_travel_format, storage
+    ):
+        """The clear empties both stores, and Python can write only the online one again."""
+        # Arrange
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mock_fg_api = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+        mocker.patch("hsfs.engine._get_type", return_value=engine_type)
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            id=10,
+            stream=False,
+            time_travel_format=time_travel_format,
+            online_enabled=True,
+        )
+
+        # Act
+        with pytest.raises(
+            exceptions.FeatureStoreException, match="overwritten from Spark"
+        ):
+            feature_group_engine.FeatureGroupEngine(feature_store_id=99)._insert(
+                feature_group=fg,
+                feature_dataframe=None,
+                overwrite=True,
+                operation=None,
+                storage=storage,
+                write_options=None,
+            )
+
+        # Assert
+        assert mock_fg_api.return_value._delete_content.call_count == 0
+        assert mock_engine_get_instance.return_value._save_dataframe.call_count == 0
+
+    @pytest.mark.parametrize("storage", [None, "online"])
+    def test_a_plain_insert_still_reaches_the_online_table(self, mocker, storage):
+        """It clears nothing, so no offline row is lost."""
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        group = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            id=10,
+            stream=False,
+            time_travel_format="HUDI",
+            online_enabled=True,
+        )
+        feature_group_engine.FeatureGroupEngine._check_python_can_write(group, storage)
+
     def test_a_new_group_only_spark_can_write_is_not_created_from_python(self, mocker):
         # Arrange
         mocker.patch("hsfs.engine._get_instance")
@@ -1316,8 +1369,9 @@ class TestFeatureGroupEngine:
 
     @pytest.mark.parametrize("declared_format", ["HUDI", "NONE"])
     @pytest.mark.parametrize("backend_format", ["DELTA", "HUDI"])
+    @pytest.mark.parametrize("online_overwrite", [False, True])
     def test_the_first_insert_into_a_sink_goes_by_the_format_it_was_created_with(
-        self, mocker, declared_format, backend_format
+        self, mocker, declared_format, backend_format, online_overwrite
     ):
         # Arrange
         mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
@@ -1332,6 +1386,7 @@ class TestFeatureGroupEngine:
             foreign_key=[],
             partition_key=[],
             time_travel_format=declared_format,
+            online_enabled=online_overwrite,
             sink_enabled=True,
             data_source=DataSource(
                 storage_connector=SnowflakeConnector(
@@ -1353,7 +1408,7 @@ class TestFeatureGroupEngine:
             feature_group_engine.FeatureGroupEngine(feature_store_id=99)._insert(
                 feature_group=fg,
                 feature_dataframe=None,
-                overwrite=False,
+                overwrite=online_overwrite,
                 operation=None,
                 storage=None,
                 write_options={},

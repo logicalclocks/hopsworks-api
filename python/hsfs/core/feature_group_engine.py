@@ -257,17 +257,31 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
 
     @staticmethod
     def _check_python_can_write(
-        feature_group: fg.FeatureGroup, storage: str | None = None
+        feature_group: fg.FeatureGroup,
+        storage: str | None = None,
+        overwrite: bool = False,
     ) -> None:
-        """Refuse an insert that only Spark can do, before anything is saved, deleted or written."""
+        """Refuse an insert that only Spark can do, before anything is saved, deleted or written.
+
+        An insert into an online feature group of this kind reaches its online table alone.
+        An overwrite would clear the offline table too, and leave it empty.
+        """
+        goes_online = storage == "online" or (
+            storage is None and feature_group.online_enabled
+        )
         if (
             engine._get_type().startswith("spark")
             or feature_group.stream
             or feature_group.time_travel_format in ["DELTA", "ICEBERG"]
-            or storage == "online"
-            or (storage is None and feature_group.online_enabled)
+            or (goes_online and not overwrite)
         ):
             return
+        if goes_online:
+            raise exceptions.FeatureStoreException(
+                f"Feature group '{feature_group.name}' version {feature_group.version} can only be overwritten from Spark: "
+                f"Python cannot write its offline table, whose time travel format is {feature_group.time_travel_format}. "
+                "No rows were changed. Run the overwrite in a PySpark job or notebook."
+            )
         raise exceptions.FeatureStoreException(
             f"Feature group '{feature_group.name}' version {feature_group.version} can only be inserted into from Spark: "
             f"it is not a stream feature group and its time travel format is {feature_group.time_travel_format}. "
@@ -289,7 +303,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
     ):
         # The backend creates every sink feature group as DELTA, so the format of a new one is only known below.
         if feature_group._id or not feature_group.sink_enabled:
-            self._check_python_can_write(feature_group, storage)
+            self._check_python_can_write(feature_group, storage, bool(overwrite))
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
         )
@@ -349,7 +363,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 dataframe_features,
                 write_options,
             )
-            self._check_python_can_write(feature_group, storage)
+            self._check_python_can_write(feature_group, storage, bool(overwrite))
         else:
             # else, just verify that feature group schema matches user-provided dataframe
             self._verify_schema_compatibility(
