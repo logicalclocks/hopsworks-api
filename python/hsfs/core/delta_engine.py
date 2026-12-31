@@ -146,6 +146,7 @@ class DeltaEngine:
     DELTA_GLUE_CATALOG_IMPL = "org.apache.spark.sql.delta.catalog.DeltaCatalog"
     APPEND = "append"
     REPLACE = "replace"
+    OVERWRITE = "overwrite"
     # A publish holds one staged row group, the batches that delta-rs queues before its writer and the writer's row
     # group. Each has a bound in rows and one in bytes, since a row may be a few numbers or a document.
     STAGE_ROW_GROUP = (16 * 1024, 16 * 1024 * 1024)
@@ -1196,14 +1197,14 @@ class DeltaEngine:
                 .mode("append")
                 .save(location)
             )
-        elif operation == "insert":
+        elif operation in ("insert", self.OVERWRITE):
             _logger.debug(
-                f"Insert operation requested for {location}. Using append mode, skipping merge."
+                f"{operation} operation requested for {location}. Skipping merge."
             )
             (
                 dataset.write.format(DeltaEngine.DELTA_SPARK_FORMAT)
                 .options(**write_options)
-                .mode("append")
+                .mode("append" if operation == "insert" else self.OVERWRITE)
                 .save(location)
             )
         else:
@@ -1532,8 +1533,12 @@ class DeltaEngine:
             and str(write_options.get("mode", "")).lower() == self.APPEND
         )
         commit_properties = self._commit_properties(write_options)
-        replace = (write_options or {}).get(self.REPLACE)
-        replace_predicate = self._replace_predicate(replace) if replace else None
+        # An overwrite of the feature group: its caller changes the online table too.
+        overwrite = operation == self.OVERWRITE
+        replace = overwrite or (write_options or {}).get(self.REPLACE)
+        replace_predicate = (
+            self._replace_predicate(replace) if replace and not overwrite else None
+        )
 
         try:
             fg_source_table = DeltaRsTable(location, storage_options=storage_options)
@@ -1779,7 +1784,11 @@ class DeltaEngine:
         location = self._get_delta_rs_location()
         options = self._get_delta_rs_storage_options() or None
         table, schema = self._replace_target()
-        kept = self._last_of_each_key(files, schema) if merge and files else None
+        kept = (
+            self._last_of_each_key(files, schema, self._upsert_keys())
+            if merge and files
+            else None
+        )
         if kept is not None:
             rows = kept.true_count
         own = self._version_of(table, commit_properties)
@@ -1933,32 +1942,54 @@ class DeltaEngine:
             )
         )
 
-    def _last_of_each_key(self, files: list[str], schema) -> pa.BooleanArray:
+    def _last_of_each_key(
+        self,
+        files: list[str],
+        schema,
+        keys: list[str],
+        newest_by: str | None = None,
+        null_keys: bool = True,
+    ) -> pa.BooleanArray:
         """Which of the staged rows, in the order they were staged, is the last of its key.
 
-        A null is a key like any other value here, so no key stands twice.
+        With `newest_by` it is the row with the highest value in that column, the last one of those that share it. A null there is the lowest.
+        A null is a key like any other value here, so no key stands twice. Without `null_keys` no row with one is kept.
         """
         import numpy as np
         import pyarrow as pa
+        import pyarrow.compute as pc
         import pyarrow.parquet as pq
 
-        keys = self._upsert_keys()
-        columns = pa.schema([schema.field(key) for key in keys])
+        names = list(dict.fromkeys([*keys, *([newest_by] if newest_by else [])]))
+        columns = pa.schema([schema.field(name) for name in names])
         staged = pa.concat_tables(
             pq.ParquetFile(file, pre_buffer=False)
-            .read(columns=keys, use_threads=False)
-            .select(keys)
+            .read(columns=names, use_threads=False)
+            .select(names)
             .cast(columns)
             for file in files
         )
-        row = "__staged_row"
+        # The staged rows from the oldest to the newest.
+        rows = staged.num_rows
+        by_age = np.arange(rows)
+        if newest_by:
+            # The sort is stable and puts nulls last, so it reads the rows backwards and its answer is turned around.
+            backwards = staged[newest_by].combine_chunks().take(pa.array(by_age[::-1]))
+            newest_first = pc.array_sort_indices(backwards, order="descending")
+            by_age = rows - 1 - newest_first.to_numpy()[::-1].astype(np.int64)
+        age = np.empty(rows, dtype=np.int64)
+        age[by_age] = np.arange(rows)
+        name = "__staged_age"
         last = (
-            staged.append_column(row, pa.array(np.arange(staged.num_rows)))
+            staged.select(keys)
+            .append_column(name, pa.array(age))
             .group_by(keys, use_threads=False)
-            .aggregate([(row, "max")])
+            .aggregate([(name, "max")])
         )
-        kept = np.zeros(staged.num_rows, dtype=bool)
-        kept[last[f"{row}_max"].to_numpy()] = True
+        if not null_keys:
+            last = last.drop_null()
+        kept = np.zeros(rows, dtype=bool)
+        kept[by_age[last[f"{name}_max"].to_numpy()]] = True
         return pa.array(kept)
 
     def _staged_rows(self, files: list[str], schema, kept=None) -> pa.RecordBatchReader:
@@ -2000,15 +2031,17 @@ class DeltaEngine:
 
         return pa.RecordBatchReader.from_batches(schema, batches())
 
-    def _keys_before_replace(self, commit_properties: dict[str, Any]) -> pa.Table:
-        """The primary keys that the table held before the replace with these `commit_properties`, made or still to come."""
+    def _keys_before_replace(
+        self, commit_properties: dict[str, Any] | None = None
+    ) -> pa.Table:
+        """The primary keys that the table held before the replace with these `commit_properties`, made or still to come, or that it holds now."""
         import pyarrow as pa
         from deltalake import QueryBuilder
 
         table, schema = self._replace_target()
         keys = self._feature_group.primary_key
         key_schema = pa.schema([schema.field(key) for key in keys])
-        own = self._version_of(table, commit_properties)
+        own = self._version_of(table, commit_properties) if commit_properties else None
         if table is None or own == 0:
             return key_schema.empty_table()
         if own is not None:

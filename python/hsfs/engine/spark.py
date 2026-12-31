@@ -201,6 +201,8 @@ class Engine:
         self._spark_session.conf.set("spark.sql.hive.convertMetastoreParquet", "false")
         self._spark_session.conf.set("spark.sql.session.timeZone", "UTC")
         self._dataset_api = dataset_api.DatasetApi()
+        # Holds the connections of the driver's own online reads.
+        self._online_reader = None
 
         # Stage metrics: enabled by default in Connect mode, can be overridden
         self._metrics = None
@@ -270,6 +272,20 @@ class Engine:
 
     def _is_flyingduck_query_supported(self, query, read_options=None):
         return False  # we do not support flyingduck on pyspark clients
+
+    def _stream_batches(self, sql_query, connector, read_options, online, *args, **kw):
+        """The batches of an online read on the driver, through a cursor as in the Python engine."""
+        if not online:
+            raise FeatureStoreException(
+                "Streaming an offline read needs the Python engine."
+            )
+        from hsfs.engine import python
+
+        if self._online_reader is None:
+            self._online_reader = python.Engine()
+        yield from self._online_reader._stream_batches(
+            sql_query, connector, read_options, online, *args, **kw
+        )
 
     def _sql_offline(self, sql_query, feature_store):
         # ``USE <feature_store>`` switches the active database in Spark's

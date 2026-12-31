@@ -511,6 +511,7 @@ class Query:
 
         Info: Requires the Python engine, ~=5.1.0
             Offline reads stream through the Hopsworks Query Service.
+            From Spark only an online read streams, on the driver.
 
         Parameters:
             online: Whether to read from the online feature store.

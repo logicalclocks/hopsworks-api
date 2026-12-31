@@ -1431,6 +1431,7 @@ class TestFeatureGroupEngine:
             primary_key=[],
             foreign_key=[],
             partition_key=[],
+            time_travel_format="HUDI",
         )
 
         # Act

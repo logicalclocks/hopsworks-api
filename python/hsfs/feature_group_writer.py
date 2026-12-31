@@ -69,7 +69,7 @@ class FeatureGroupWriter:
 
         Parameters:
             features: Features to be inserted in this batch.
-            overwrite: Drop all data in the feature group before inserting, without affecting metadata.
+            overwrite: Replace all data in the feature group with this batch, without affecting metadata.
             operation: Apache Hudi operation type, `"insert"` or `"upsert"`.
             storage: Restrict the write to `"offline"` or `"online"` storage; defaults to both.
             write_options: Additional write options as key-value pairs.

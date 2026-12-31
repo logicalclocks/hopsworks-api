@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
+import time
 import warnings
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +37,7 @@ from hsfs.core import (
     job_api,
     kafka_engine,
     partition_transforms,
+    spark_overwrite,
     transformation_execution_dag,
     transformation_function_engine,
 )
@@ -364,7 +367,22 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 "Online storage is not enabled for this feature group."
             )
 
+        if overwrite and self._python_delta_write(feature_group):
+            self._overwrite(
+                feature_group, feature_dataframe, storage, write_options or {}
+            )
+            return None, ge_report
+        if overwrite and self._spark_delta_write(feature_group):
+            spark_overwrite._overwrite(
+                feature_group, feature_dataframe, storage, write_options or {}
+            )
+            return None, ge_report
         if overwrite:
+            if storage == "online":
+                raise exceptions.FeatureStoreException(
+                    'An overwrite with storage="online" would delete the offline rows of this feature group too. '
+                    "Nothing was changed. Overwrite both stores by leaving storage out."
+                )
             self._feature_group_api._delete_content(feature_group)
 
         return (
@@ -384,6 +402,60 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
     _ONLINE_KEYS_A_DIGEST = 10_000
     # The most rows and bytes of one step of an online replace.
     _ONLINE_STEP = (50_000, 64 * 1024 * 1024)
+    # A load of so few rows goes online in one step, if its bytes fit in one, since each step has a Kafka producer and a call to Hopsworks of its own.
+    _ONLINE_SMALL = 10_000
+
+    def _overwrite(self, feature_group, dataframe, storage, write_options) -> None:
+        """Replace every row of a Delta feature group from the Python engine, with no moment in which it is empty.
+
+        The offline table changes in one commit, and the online table key by key behind it, as in `_publish_replace`.
+        With `storage="offline"` the online rows go, since the rows they stand for are gone.
+        With `storage="online"` the offline table stays as it is.
+        """
+        # A multi-part insert keeps the producer and the headers of its first batch, and those of an overwrite are for its own rows alone.
+        in_parts = feature_group._multi_part_insert
+        if in_parts and feature_group._kafka_producer is not None:
+            kafka_engine._flush_producer(feature_group._kafka_producer)
+        feature_group._multi_part_insert = False
+        try:
+            self._overwrite_stores(feature_group, dataframe, storage, write_options)
+        finally:
+            feature_group._multi_part_insert = in_parts
+
+    def _overwrite_stores(
+        self, feature_group, dataframe, storage, write_options
+    ) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            if feature_group.online_enabled:
+                delta = delta_engine.DeltaEngine(
+                    feature_group.feature_store_id,
+                    feature_group.feature_store_name,
+                    feature_group,
+                    None,
+                    None,
+                )
+                # Before the offline commit, so that what fails here leaves both stores as they are.
+                delta._stage_batch(
+                    dataframe.head(0) if storage == "offline" else dataframe, folder
+                )
+                chosen = self._rows_for_online(
+                    feature_group, delta, folder, write_options
+                )
+                gone = self._online_keys_gone(feature_group, delta, folder, chosen)
+            if storage != "online":
+                engine._get_instance()._save_dataframe(
+                    feature_group,
+                    dataframe,
+                    delta_engine.DeltaEngine.OVERWRITE,
+                    feature_group.online_enabled,
+                    "offline",
+                    write_options,
+                    write_options,
+                )
+            if feature_group.online_enabled:
+                self._replace_online(
+                    feature_group, delta, folder, chosen, gone, write_options
+                )
 
     def _publish_replace(
         self,
@@ -417,23 +489,69 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 f"Replacing the rows of an online feature group needs pandas 1.5 or newer, and {pd.__version__} is installed. Nothing was changed."
             )
         # Before the offline commit, so that a read that fails or does not fit leaves both stores as they are.
-        gone = (
-            self._online_keys_gone(feature_group, delta, folder, commit_properties)
-            if feature_group.online_enabled
-            else None
-        )
+        if feature_group.online_enabled:
+            chosen = self._rows_for_online(
+                feature_group, delta, folder, write_options or {}
+            )
+            gone = self._online_keys_gone(
+                feature_group, delta, folder, chosen, commit_properties
+            )
         commit = delta._publish_replace(
             folder, rows, commit_properties, merge, allow_empty, allow_empty_columns
         )
-        if gone is not None:
+        if feature_group.online_enabled:
             self._replace_online(
-                feature_group, delta, folder, gone, write_options or {}
+                feature_group, delta, folder, chosen, gone, write_options or {}
             )
         return commit
 
     @staticmethod
-    def _online_keys_gone(feature_group, delta, folder, commit_properties) -> pa.Table:
-        """The online keys on which no staged row will be written, in the form in which the online store holds them."""
+    def _rows_for_online(
+        feature_group, delta, folder, write_options
+    ) -> pa.BooleanArray | None:
+        """Which of the staged rows go online, `None` for all: the newest of its key, and none that has expired.
+
+        They are chosen once over the whole load. A step that chose among its own rows would write an older row over the newer one of the step before.
+        Each replaces its old row whatever its event time, so a caller who asks for `upsert_if_newer` gets the newest of the new rows here.
+        Of two rows with one event time the later one stands, where a plain insert from pandas keeps the first.
+        """
+        import pandas as pd
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+
+        # `_online_frame` needs it, behind the offline commit.
+        if not hasattr(pd, "ArrowDtype"):
+            raise exceptions.FeatureStoreException(
+                f"Replacing the rows of an online feature group needs pandas 1.5 or newer, and {pd.__version__} is installed. Nothing was changed."
+            )
+        files = delta._staged_files(folder)
+        keys, event_time = feature_group.primary_key, feature_group.event_time
+        if not files or not keys:
+            return None
+        options = write_options.get("online_ingestion_options") or {}
+        mark = options.get("mark_online_rows", True)
+        expires = bool(feature_group.ttl_enabled and feature_group.ttl)
+        chosen = None
+        if options.get("upsert_if_newer") or mark:
+            # The online store holds no null key.
+            chosen = delta._last_of_each_key(
+                files, pq.read_schema(files[0]), keys, event_time, null_keys=False
+            )
+        if mark and expires and event_time:
+            times = pa.concat_tables(
+                pq.read_table(file, columns=[event_time]) for file in files
+            ).to_pandas()
+            alive = engine._get_instance()._mark_online_rows(feature_group, times)
+            alive = pa.array(alive, pa.bool_())
+            chosen = alive if chosen is None else pc.and_(chosen, alive)
+        return chosen
+
+    @staticmethod
+    def _online_keys_gone(
+        feature_group, delta, folder, chosen, commit_properties=None
+    ) -> pa.Table:
+        """The online keys on which none of the `chosen` rows will be written, in the form in which the online store holds them."""
         import pyarrow as pa
         import pyarrow.parquet as pq
         from hsfs.core.vector_db_client import VectorDbClient
@@ -466,6 +584,8 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 ),
             ]
         )
+        if chosen is not None:
+            new = new.filter(chosen)
         if feature_group.embedding_index:
             online = stored(
                 page.select(names).cast(schema)
@@ -562,8 +682,47 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         return keys
 
     @staticmethod
+    def _ask_online(feature_group, texts: list[str], statement: str, **values):
+        """The answer of the online store to a statement, in which `{select}` is a read of the `texts`."""
+        import pyarrow as pa
+        from sqlalchemy import text
+
+        select, connector = feature_group.select(texts)._prep_read(True, {})
+        return pa.Table.from_batches(
+            engine._get_instance()._stream_batches(
+                text(statement.replace("{select}", select)).bindparams(**values),
+                connector,
+                {},
+                True,
+                FeatureGroupEngine._ONLINE_KEYS_A_READ,
+            )
+        )
+
+    @staticmethod
+    def _collations_online(feature_group, texts: list[str]) -> list[tuple[str, str]]:
+        """The character set and the collation of the online column of each of the `texts`."""
+        # The join gives a row for an empty table too.
+        columns = FeatureGroupEngine._ask_online(
+            feature_group,
+            texts,
+            "SELECT "
+            + ", ".join(
+                f"CHARSET(`{name}`) AS charset_{n}, COLLATION(`{name}`) AS collation_{n}"
+                for n, name in enumerate(texts)
+            )
+            + " FROM (SELECT 1) one LEFT JOIN (SELECT * FROM ({select}) held LIMIT 1) held ON TRUE",
+        ).to_pylist()[0]
+        return [
+            (columns[f"charset_{n}"], columns[f"collation_{n}"])
+            for n in range(len(texts))
+        ]
+
+    @staticmethod
     def _keys_as_compared_online(
-        feature_group, keys: pa.Table, texts: list[str]
+        feature_group,
+        keys: pa.Table,
+        texts: list[str],
+        collations: list[tuple[str, str]] | None = None,
     ) -> pa.Table:
         """The keys with each of the `texts` replaced by a digest of what its online column compares of it.
 
@@ -572,37 +731,16 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         Where the collation ignores trailing spaces their weights go, as `=` pads the shorter string with them.
         """
         import pyarrow as pa
-        from sqlalchemy import text
 
-        select, connector = feature_group.select(texts)._prep_read(True, {})
-
-        def answer(statement, **values):
-            return pa.Table.from_batches(
-                engine._get_instance()._stream_batches(
-                    text(statement).bindparams(**values),
-                    connector,
-                    {},
-                    True,
-                    FeatureGroupEngine._ONLINE_KEYS_A_READ,
-                )
-            )
-
-        # The join gives a row for an empty table too.
-        columns = answer(
-            "SELECT "
-            + ", ".join(
-                f"CHARSET(`{name}`) AS charset_{n}, COLLATION(`{name}`) AS collation_{n}"
-                for n, name in enumerate(texts)
-            )
-            + f" FROM (SELECT 1) one LEFT JOIN (SELECT * FROM ({select}) held LIMIT 1) held ON TRUE"
-        ).to_pylist()[0]
-        for n, name in enumerate(texts):
-            digest = FeatureGroupEngine._compared_online(
-                "letters", columns[f"charset_{n}"], columns[f"collation_{n}"]
-            )
+        if collations is None:
+            collations = FeatureGroupEngine._collations_online(feature_group, texts)
+        for name, (charset, collation) in zip(texts, collations, strict=True):
+            digest = FeatureGroupEngine._compared_online("letters", charset, collation)
             size = FeatureGroupEngine._ONLINE_KEYS_A_DIGEST
             digests = [
-                answer(
+                FeatureGroupEngine._ask_online(
+                    feature_group,
+                    texts,
                     f"SELECT {digest} AS digest FROM JSON_TABLE(:keys, '$[*]' COLUMNS ("
                     "place FOR ORDINALITY, letters LONGTEXT CHARACTER SET utf8mb4 PATH '$')) texts ORDER BY place",
                     # As they are, since an escaped emoji has 12 bytes in place of 4, and MySQL bounds a statement by its bytes.
@@ -654,18 +792,38 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         return frame
 
     @staticmethod
-    def _replace_online(feature_group, delta, folder, gone: pa.Table, write_options):
-        """Write the staged rows online, and delete the keys that are gone in step with them.
+    def _replace_online(
+        feature_group,
+        delta,
+        folder,
+        chosen: pa.BooleanArray | None,
+        gone: pa.Table,
+        write_options,
+    ):
+        """Write the staged rows online that are `chosen`, and delete the keys that are gone in step with them.
 
         Keys leave before the rows of their step come. With every key new the online table would otherwise hold the old rows and the new ones at once, which a project near its memory limit has no room for.
         Each step takes its share of them, so that the table is not empty before the last rows are written.
+        A small load needs no such room. It goes in one step, its rows before the deletes.
         """
         import pyarrow.parquet as pq
 
         python_engine = engine._get_instance()
 
+        # The rows are chosen, and each replaces its old one, also where that has a newer event time.
+        options = {**(write_options.get("online_ingestion_options") or {})}
+        options |= {"mark_online_rows": False, "upsert_if_newer": False}
+        write_options = {**write_options, "online_ingestion_options": options}
+        # One wait at the end for all steps, so that no step waits for OnlineFS before the next one is sent.
+        step_options = {**write_options, "wait_for_online_ingestion": False}
+        steps = []
+
         files = delta._staged_files(folder)
-        staged = sum(pq.read_metadata(file).num_rows for file in files)
+        staged = (
+            sum(pq.read_metadata(file).num_rows for file in files)
+            if chosen is None
+            else chosen.true_count
+        )
         written = sent = 0
 
         def step(rows, batches):
@@ -677,25 +835,36 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
             )
             deleted = gone.slice(sent, due - sent)
             sent = due
+            if small:
+                write(batches)
             if deleted.num_rows:
-                python_engine._delete_dataframe_kafka(
-                    feature_group, deleted.to_pandas(), write_options
+                steps.append(
+                    python_engine._delete_dataframe_kafka(
+                        feature_group, deleted.to_pandas(), step_options
+                    )
                 )
+            if not small:
+                write(batches)
+
+        def write(batches):
             if batches:
-                python_engine._write_dataframe_kafka(
-                    feature_group,
-                    FeatureGroupEngine._online_frame(batches),
-                    write_options,
-                    kafka_engine._STORAGE_ONLINE,
+                steps.append(
+                    python_engine._write_dataframe_kafka(
+                        feature_group,
+                        FeatureGroupEngine._online_frame(batches),
+                        step_options,
+                        kafka_engine._STORAGE_ONLINE,
+                    )
                 )
 
+        small = staged <= FeatureGroupEngine._ONLINE_SMALL
         most, most_bytes = FeatureGroupEngine._ONLINE_STEP
-        if gone.num_rows:
+        if gone.num_rows and not small:
             # Ten steps or more, so that few of the rows are away at once.
             most = min(most, max(1, staged // 10))
         batches, rows, size = [], 0, 0
         _, schema = delta._replace_target()
-        for staged_batch in delta._staged_rows(files, schema):
+        for staged_batch in delta._staged_rows(files, schema, chosen):
             for start in range(0, staged_batch.num_rows, most):
                 batch = staged_batch.slice(start, most)
                 batches.append(batch)
@@ -706,6 +875,24 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                     batches, rows, size = [], 0, 0
         if batches or not staged:
             step(rows, batches)
+        if not write_options.get("wait_for_online_ingestion"):
+            return
+        # The caller's timeout is for all steps together, and 0 waits without an end.
+        timeout = options.get("timeout", 60)
+        end = time.monotonic() + timeout
+        for place, headers in enumerate(steps):
+            left = end - time.monotonic() if timeout else 0
+            if timeout and left <= 0:
+                warnings.warn(
+                    f"The timeout of {timeout} seconds was exceeded with {len(steps) - place} of {len(steps)} steps of the online write left to wait for. "
+                    "Their rows are sent, and the online feature store may still be writing them.",
+                    stacklevel=1,
+                )
+                return
+            waiting = {"online_ingestion_options": {**options, "timeout": left}}
+            kafka_engine._wait_for_online_ingestion(
+                feature_group, headers, {**write_options, **waiting}
+            )
 
     def _commit_details(self, feature_group, wallclock_time, limit):
         if (
@@ -733,6 +920,26 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 "rowsDeleted": feature_group_commit.rows_deleted,
             }
         return commit_details
+
+    @staticmethod
+    def _spark_delta_write(feature_group) -> bool:
+        """Whether Spark writes the offline table with Delta, and no job of a stream does."""
+        return (
+            engine._get_type().startswith("spark")
+            and not isinstance(feature_group, fg.ExternalFeatureGroup)
+            and feature_group.time_travel_format == "DELTA"
+            and not feature_group.stream
+        )
+
+    @staticmethod
+    def _python_delta_write(feature_group) -> bool:
+        """Whether the Python engine writes the offline table with delta-rs, and no job of a stream does."""
+        return (
+            engine._get_type() == "python"
+            and not isinstance(feature_group, fg.ExternalFeatureGroup)
+            and feature_group.time_travel_format == "DELTA"
+            and not feature_group.stream
+        )
 
     @staticmethod
     def _get_spark_session_and_context():
