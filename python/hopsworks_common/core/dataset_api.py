@@ -25,18 +25,13 @@ import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from hopsworks_apigen import also_available_as, public
 from hopsworks_common import client, tag, usage, util
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
 from hopsworks_common.core import dataset, inode, users_api, variable_api
 from tqdm.auto import tqdm
-
-
-if TYPE_CHECKING:
-    import pandas as pd
-    from hsfs.feature_group import FeatureGroup
 
 
 @also_available_as("hopsworks.core.dataset_api.Chunk", "hsml.core.dataset_api.Chunk")
@@ -909,47 +904,6 @@ class DatasetApi:
         path_params = ["project", _client._project_id, "dataset", source_path]
         query_params = {"action": action, "destination_path": destination_path}
         _client._send_request("POST", path_params, query_params=query_params)
-
-    @public
-    @usage._method_logger
-    def upload_feature_group(
-        self, feature_group: FeatureGroup, path: str, dataframe: pd.DataFrame
-    ):
-        """Upload a dataframe to a path in Parquet format using a feature group metadata.
-
-        Warning:
-            This method is a legacy method kept for backwards-compatibility; do not use it in new code.
-
-        Parameters:
-            feature_group: The feature group metadata to use for the upload.
-            path: The path to upload the dataframe to.
-            dataframe: The dataframe to upload.
-        """
-        # Convert the dataframe into PARQUET for upload
-        df_parquet = dataframe.to_parquet(index=False)
-        parquet_length = len(df_parquet)
-        num_chunks = math.ceil(parquet_length / self.DEFAULT_FLOW_CHUNK_SIZE)
-
-        base_params = self._get_flow_base_params(
-            feature_group, num_chunks, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE
-        )
-
-        chunk_number = 1
-        for i in range(0, parquet_length, self.DEFAULT_FLOW_CHUNK_SIZE):
-            query_params = base_params
-            query_params["flowCurrentChunkSize"] = len(
-                df_parquet[i : i + self.DEFAULT_FLOW_CHUNK_SIZE]
-            )
-            query_params["flowChunkNumber"] = chunk_number
-
-            self._upload_request(
-                query_params,
-                path,
-                util._feature_group_name(feature_group),
-                df_parquet[i : i + self.DEFAULT_FLOW_CHUNK_SIZE],
-            )
-
-            chunk_number += 1
 
     @public
     @usage._method_logger

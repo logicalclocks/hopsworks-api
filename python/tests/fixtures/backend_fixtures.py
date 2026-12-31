@@ -47,7 +47,6 @@ FIXTURES = [
     "inference_batcher",
     "inference_endpoint",
     "inference_logger",
-    "ingestion_job",
     "inode",
     "job",
     "join",
