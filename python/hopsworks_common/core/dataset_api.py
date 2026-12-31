@@ -21,7 +21,6 @@ import logging
 import math
 import os
 import posixpath
-import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -37,6 +36,9 @@ from tqdm.auto import tqdm
 if TYPE_CHECKING:
     import pandas as pd
     from hsfs.feature_group import FeatureGroup
+
+# The mounted filesystems this process sees. Only Linux has it, as only Linux has a HopsFS mount.
+MOUNTS_FILE = "/proc/self/mountinfo"
 
 
 @also_available_as("hopsworks.core.dataset_api.Chunk", "hsml.core.dataset_api.Chunk")
@@ -98,7 +100,9 @@ class DatasetApi:
         Parameters:
             path: Path in Hopsworks filesystem to the file.
             local_path: Path where to download the file in the local filesystem.
-            overwrite: Overwrite local file if exists.
+            overwrite:
+                Overwrite local file if exists.
+                On a HopsFS mount, a file downloaded onto itself is left as it is.
             chunk_size: Upload chunk size in bytes, defaults to 1 MB.
 
         Returns:
@@ -106,6 +110,7 @@ class DatasetApi:
 
         Raises:
             hopsworks.client.exceptions.DatasetException: If the path is a directory.
+            OSError: If the local file exists and overwrite is not set to `True`, or if the local destination is a directory.
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
         _client = client._get_instance()
@@ -131,16 +136,6 @@ class DatasetApi:
         if os.path.isdir(local_path):
             local_path = os.path.join(local_path, os.path.basename(path))
 
-        if overwrite:
-            if os.path.isfile(local_path):
-                os.remove(local_path)
-            elif os.path.isdir(local_path):
-                shutil.rmtree(local_path)
-        elif os.path.exists(local_path):
-            raise OSError(
-                f"{local_path} already exists, set overwrite=True to overwrite it"
-            )
-
         metadata = self._get(path)
         # A top-level dataset is a directory, and its metadata has no inode attributes.
         if "datasetType" in metadata or metadata["attributes"].get("dir"):
@@ -148,6 +143,21 @@ class DatasetApi:
                 f"{path} is a directory, and only files can be downloaded. "
                 "Zip it first with zip(), then download the zip file."
             )
+
+        if os.path.isdir(local_path):
+            raise IsADirectoryError(
+                f"{local_path} is a directory, and a downloaded file cannot replace it"
+            )
+        if overwrite:
+            if os.path.isfile(local_path):
+                if self._is_remote_file(local_path, metadata["attributes"]):
+                    return local_path
+                os.remove(local_path)
+        elif os.path.exists(local_path):
+            raise OSError(
+                f"{local_path} already exists, set overwrite=True to overwrite it"
+            )
+
         file_size = int(metadata["attributes"]["size"])
         with (
             _client._send_request(
@@ -178,6 +188,34 @@ class DatasetApi:
                 self._log.info("Download finished")
 
         return local_path
+
+    @staticmethod
+    def _is_remote_file(local_path: str, attributes: dict) -> bool:
+        """Whether a local file is the remote file itself, seen through a HopsFS mount.
+
+        The mount shows the HopsFS id of a directory as its inode number.
+        The file's own id is not compared: for some seconds after a file is replaced, the mount still shows the old one.
+        """
+        directory, name = os.path.split(local_path)
+        return (
+            name == posixpath.basename(attributes["path"])
+            and os.stat(directory).st_ino == attributes["parentId"]
+            and DatasetApi._is_on_hopsfs_mount(directory)
+        )
+
+    @staticmethod
+    def _is_on_hopsfs_mount(directory: str) -> bool:
+        """Whether a local directory is on a HopsFS mount, which Linux lists by the device number of its files."""
+        if not os.path.exists(MOUNTS_FILE):
+            return False
+        device = os.stat(directory).st_dev
+        device_number = f"{os.major(device)}:{os.minor(device)}"
+        with open(MOUNTS_FILE, encoding="utf-8", errors="replace") as mounts:
+            for mount in mounts:
+                mounted_at, _, mounted_from = mount.partition(" - ")
+                if mounted_at.split()[2] == device_number:
+                    return mounted_from.startswith("fuse.hopsfs ")
+        return False
 
     @public
     @usage._method_logger
