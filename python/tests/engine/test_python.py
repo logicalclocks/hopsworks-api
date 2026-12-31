@@ -2441,52 +2441,10 @@ class TestPython:
             == "Training dataset creation from Dataframes is not supported in Python environment. Use HSFS Query object instead."
         )
 
-    def test_save_dataframe(self, mocker):
-        # Arrange
-        mock_python_engine_write_dataframe_kafka = mocker.patch(
-            "hsfs.engine.python.Engine._write_dataframe_kafka"
-        )
-        mock_python_engine_legacy_save_dataframe = mocker.patch(
-            "hsfs.engine.python.Engine._legacy_save_dataframe"
-        )
-        mocker.patch("hsfs.engine._get_type")
-
-        python_engine = python.Engine()
-
-        fg = feature_group.FeatureGroup(
-            name="test",
-            version=1,
-            featurestore_id=99,
-            primary_key=[],
-            partition_key=[],
-            id=10,
-            stream=False,
-            time_travel_format="NONE",
-        )
-
-        # Act
-        python_engine._save_dataframe(
-            feature_group=fg,
-            dataframe=None,
-            operation=None,
-            online_enabled=None,
-            storage=None,
-            offline_write_options=None,
-            online_write_options=None,
-            validation_id=None,
-        )
-
-        # Assert
-        assert mock_python_engine_write_dataframe_kafka.call_count == 0
-        assert mock_python_engine_legacy_save_dataframe.call_count == 1
-
     def test_save_dataframe_stream(self, mocker):
         # Arrange
         mock_python_engine_run_materialization_job = mocker.patch(
             "hsfs.engine.python.Engine._run_materialization_job"
-        )
-        mock_python_engine_legacy_save_dataframe = mocker.patch(
-            "hsfs.engine.python.Engine._legacy_save_dataframe"
         )
 
         python_engine = python.Engine()
@@ -2515,15 +2473,11 @@ class TestPython:
 
         # Assert
         assert mock_python_engine_run_materialization_job.call_count == 1
-        assert mock_python_engine_legacy_save_dataframe.call_count == 0
 
     def test_save_dataframe_delta_time_travel_format(self, mocker):
         # Arrange
         mock_python_engine_write_dataframe_kafka = mocker.patch(
             "hsfs.engine.python.Engine._write_dataframe_kafka"
-        )
-        mock_python_engine_legacy_save_dataframe = mocker.patch(
-            "hsfs.engine.python.Engine._legacy_save_dataframe"
         )
         mock_delta_engine = mocker.patch("hsfs.core.delta_engine.DeltaEngine")
         mocker.patch("hsfs.engine._get_type", return_value="python")
@@ -2557,7 +2511,6 @@ class TestPython:
 
         # Assert
         assert mock_python_engine_write_dataframe_kafka.call_count == 0
-        assert mock_python_engine_legacy_save_dataframe.call_count == 0
         assert mock_delta_engine.call_count == 1
 
         # Verify DeltaEngine was called with correct parameters
@@ -2614,44 +2567,6 @@ class TestPython:
         # Act + Assert
         with pytest.raises(TypeError, match="Unsupported dataframe type"):
             python_engine._to_arrow_table([1, 2, 3])
-
-    def test_legacy_save_dataframe(self, mocker):
-        # Arrange
-        mocker.patch("hopsworks_common.client._get_instance")
-        mock_get_url = mocker.patch("hopsworks_common.execution.Execution.get_url")
-        mock_execution_api = mocker.patch(
-            "hopsworks_common.core.execution_api.ExecutionApi",
-        )
-        mock_execution_api.return_value._start.return_value = (
-            hopsworks_common.execution.Execution(job=mocker.Mock())
-        )
-        mocker.patch("hsfs.engine.python.Engine._get_app_options")
-        mock_fg_api = mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
-        mock_dataset_api = mocker.patch("hsfs.core.dataset_api.DatasetApi")
-
-        python_engine = python.Engine()
-
-        mock_fg_api.return_value._ingestion.return_value.job = job.Job(
-            1, "test_job", None, None, None, None
-        )
-
-        # Act
-        python_engine._legacy_save_dataframe(
-            feature_group=mocker.Mock(),
-            dataframe=None,
-            operation=None,
-            online_enabled=None,
-            storage=None,
-            offline_write_options={},
-            online_write_options=None,
-            validation_id=None,
-        )
-
-        # Assert
-        assert mock_fg_api.return_value._ingestion.call_count == 1
-        assert mock_dataset_api.return_value.upload_feature_group.call_count == 1
-        assert mock_execution_api.return_value._start.call_count == 1
-        assert mock_get_url.call_count == 1
 
     def test_get_training_data(self, mocker):
         # Arrange
@@ -4112,21 +4027,6 @@ class TestPython:
         # Assert
         assert result is None
         assert mock_fg_api.return_value._update_table_schema.call_count == 1
-
-    def test_get_app_options(self, mocker):
-        # Arrange
-        mock_ingestion_job_conf = mocker.patch(
-            "hsfs.core.ingestion_job_conf.IngestionJobConf"
-        )
-
-        python_engine = python.Engine()
-
-        # Act
-        python_engine._get_app_options(user_write_options={"spark": 1, "test": 2})
-
-        # Assert
-        assert mock_ingestion_job_conf.call_count == 1
-        assert mock_ingestion_job_conf.call_args[1]["write_options"] == {"test": 2}
 
     @pytest.mark.parametrize(
         "distribute_arg",

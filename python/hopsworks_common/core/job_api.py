@@ -33,7 +33,6 @@ from hopsworks_common import (
 
 if TYPE_CHECKING:
     from hopsworks_common.core import (
-        ingestion_job_conf,
         job_configuration,
         sink_job_configuration,
     )
@@ -283,7 +282,6 @@ class JobApi:
         name: str,
         job_conf: (
             job_configuration.JobConfiguration
-            | ingestion_job_conf.IngestionJobConf
             | sink_job_configuration.SinkJobConfiguration
         ),
     ) -> job.Job:

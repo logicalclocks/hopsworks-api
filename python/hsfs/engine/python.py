@@ -80,7 +80,6 @@ from hsfs.core import (
     feature_group_api,
     feature_view_api,
     iceberg_engine,
-    ingestion_job_conf,
     job,
     job_api,
     kafka_engine,
@@ -1581,54 +1580,7 @@ class Engine:
                 offline_write_options,
                 kafka_storage,
             )
-            inserted = True
-
-        if not inserted:
-            # for backwards compatibility
-            return self._legacy_save_dataframe(
-                feature_group,
-                dataframe,
-                operation,
-                online_enabled,
-                storage,
-                offline_write_options,
-                online_write_options,
-                validation_id,
-            )
         return None
-
-    def _legacy_save_dataframe(
-        self,
-        feature_group: FeatureGroup,
-        dataframe: pd.DataFrame | pl.DataFrame,
-        operation: str,
-        online_enabled: bool,
-        storage: str,
-        offline_write_options: dict[str, Any],
-        online_write_options: dict[str, Any],
-        validation_id: int | None = None,
-    ) -> job.Job | None:
-        # App configuration
-        app_options = self._get_app_options(offline_write_options)
-
-        # Setup job for ingestion
-        # Configure Hopsworks ingestion job
-        print("Configuring ingestion job...")
-        ingestion_job = self._feature_group_api._ingestion(feature_group, app_options)
-
-        # Upload dataframe into Hopsworks
-        print("Uploading Pandas dataframe...")
-        self._dataset_api.upload_feature_group(
-            feature_group, ingestion_job.data_path, dataframe
-        )
-
-        # run job
-        ingestion_job.job.run(
-            await_termination=offline_write_options is None
-            or offline_write_options.get("wait_for_job", True)
-        )
-
-        return ingestion_job.job
 
     def _get_training_data(
         self,
@@ -2070,28 +2022,6 @@ class Engine:
     ) -> None:
         _job = self._feature_group_api._update_table_schema(feature_group)
         _job._wait_for_job(await_termination=True)
-
-    def _get_app_options(
-        self, user_write_options: dict[str, Any] | None = None
-    ) -> ingestion_job_conf.IngestionJobConf:
-        """Generate the options that should be passed to the application doing the _ingestion.
-
-        Options should be data format, data options to read the input dataframe and
-        insert options to be passed to the insert method.
-
-        Users can pass Spark configurations to the save/insert method
-        Property name should match the value in the JobConfiguration.__init__
-        """
-        spark_job_configuration = (
-            user_write_options.pop("spark", None) if user_write_options else None
-        )
-
-        return ingestion_job_conf.IngestionJobConf(
-            data_format="PARQUET",
-            data_options=[],
-            write_options=user_write_options or {},
-            spark_job_configuration=spark_job_configuration,
-        )
 
     def _add_file(self, file: str | None, distribute=True) -> str | None:
         if not file:
