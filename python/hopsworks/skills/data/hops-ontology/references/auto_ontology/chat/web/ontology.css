@@ -96,12 +96,18 @@
 .onto-change > button {
   margin-left: auto;
   padding: 4px 10px;
-  border: 1px solid transparent;
+  border: 1px solid var(--hw-border);
   border-radius: 8px;
-  background: var(--hw-accent);
-  color: #ffffff;
+  background: none;
+  color: inherit;
   font: inherit;
   cursor: pointer;
+}
+
+.onto-change > button.onto-change-waits {
+  border-color: transparent;
+  background: var(--hw-accent);
+  color: #ffffff;
 }
 
 .onto-change dialog {

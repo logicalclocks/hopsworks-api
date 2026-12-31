@@ -36,7 +36,9 @@ const KEPT = /\n*\[[^\]\n]*\]\([^()\s]*#\/chat\?focus=([0-9a-f-]{36})&message=([
 const ANSWER_HEIGHT = "ontology-answer-height";
 // The link the agent writes to a change it proposed, which the app holds until
 // the member confirms it (auto_ontology/agent/sources.py of the ontology app).
-const PROPOSED = /\n*\[[^\]\n]*\]\([^()\s]*#\/change\/([\w-]+)\)/;
+// Only links to kept answers follow it: one the model wrote in its own text is
+// a link like any other.
+const PROPOSED = /\n*\[[^\]\n]*\]\([^()\s]*#\/change\/([\w-]+)\)(?=(?:\s*\[[^\]\n]*\]\([^()\s]*#\/chat\?focus=[^()\s]*\))*\s*$)/;
 // What the change's frame says of itself: its height, what became of the
 // change, and when to close the dialog (the app's ChangeView).
 const AGENT_CHANGE = "ontology-agent-change";
@@ -45,9 +47,13 @@ const CHANGE_STATES = {
   waiting: "A change waits for your confirmation.",
   applying: "The change is being made.",
   applied: "The change is made.",
+  unchanged: "The change was confirmed, and the ontology did not allow it.",
   discarded: "The change is discarded.",
-  gone: "The change is not held any more.",
+  gone: "The change does not wait any more.",
+  unread: "The agent proposed a change, whose state could not be read.",
 };
+// How often the row reads again a change that is being made.
+const APPLYING_MS = 3000;
 // Where each run carries the session to the agent: its state, which the
 // agent's trace does not record, unlike its context (SESSION_STATE in
 // auto_ontology/agent/app.py of the ontology app).
@@ -331,20 +337,39 @@ function ProposedChange({ id }) {
   const [state, setState] = useState(null);
   const [open, setOpen] = useState(false);
   const [height, setHeight] = useState(0);
-  useEffect(() => {
-    let current = true;
-    fetch(`${APP}api/agent/changes/${id}`, { credentials: "same-origin" })
-      .then(async (response) => (response.ok ? (await response.json()).data.state : response.status === 404 ? "gone" : "waiting"))
-      .catch(() => "waiting")
-      .then((found) => {
-        if (!current) return;
-        setState(found);
-        if (found === "waiting" && firstShown(id)) setOpen(true);
-      });
-    return () => {
-      current = false;
-    };
+  const mounted = useRef(true);
+  // The state the app has the change in: another tab may have decided it.
+  const read = useCallback(async () => {
+    let found = null;
+    try {
+      const response = await fetch(`${APP}api/agent/changes/${id}`, { credentials: "same-origin" });
+      if (response.ok) found = (await response.json()).data.state;
+      else if (response.status === 404) found = "gone";
+    } catch {
+      // Said below as not read.
+    }
+    if (mounted.current) setState((before) => found ?? before ?? "unread");
+    return found;
   }, [id]);
+  useEffect(() => {
+    mounted.current = true;
+    read().then((found) => {
+      if (mounted.current && found === "waiting" && firstShown(id)) setOpen(true);
+    });
+    const seen = () => {
+      if (!document.hidden) read();
+    };
+    document.addEventListener("visibilitychange", seen);
+    return () => {
+      mounted.current = false;
+      document.removeEventListener("visibilitychange", seen);
+    };
+  }, [id, read]);
+  useEffect(() => {
+    if (state !== "applying") return undefined;
+    const reading = setInterval(read, APPLYING_MS);
+    return () => clearInterval(reading);
+  }, [state, read]);
   useEffect(() => {
     if (open) dialog.current?.showModal();
     else dialog.current?.close();
@@ -361,15 +386,20 @@ function ProposedChange({ id }) {
     return () => window.removeEventListener("message", told);
   }, []);
   if (!state) return null;
+  // Closed while the change is being made, the frame does not say what came of it.
+  const closed = () => {
+    setOpen(false);
+    read();
+  };
   return (
     <div className="onto-change">
       <span>{CHANGE_STATES[state]}</span>
-      {state === "waiting" && (
-        <button type="button" onClick={() => setOpen(true)}>
-          Review
+      {state !== "gone" && (
+        <button type="button" className={state === "waiting" ? "onto-change-waits" : undefined} onClick={() => setOpen(true)}>
+          {state === "waiting" ? "Review" : "Show"}
         </button>
       )}
-      <dialog ref={dialog} aria-label="Confirm the agent's change" onClose={() => setOpen(false)}>
+      <dialog ref={dialog} aria-label="The change the agent proposes" onClose={closed}>
         {open && <iframe ref={frame} title="The change the agent proposes" src={`${APP}#/change/${id}`} style={{ height }} />}
       </dialog>
     </div>
