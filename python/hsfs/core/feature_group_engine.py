@@ -409,6 +409,13 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
             None,
             None,
         )
+        import pandas as pd
+
+        # `_online_frame` needs it, behind the offline commit.
+        if feature_group.online_enabled and not hasattr(pd, "ArrowDtype"):
+            raise exceptions.FeatureStoreException(
+                f"Replacing the rows of an online feature group needs pandas 1.5 or newer, and {pd.__version__} is installed. Nothing was changed."
+            )
         # Before the offline commit, so that a read that fails or does not fit leaves both stores as they are.
         gone = (
             self._online_keys_gone(feature_group, delta, folder, commit_properties)
@@ -616,13 +623,43 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         return keys
 
     @staticmethod
+    def _online_frame(batches: list[pa.RecordBatch]) -> pd.DataFrame:
+        """The batches as a frame whose rows can be encoded for the online store.
+
+        The columns stay in Arrow. NumPy has a float for each whole number beside a null, which the encoder refuses, and NaN for a null.
+        A map becomes a dict, where Arrow gives a list of pairs.
+        """
+        import pandas as pd
+        import pyarrow as pa
+
+        def with_dicts(value, kind):
+            if value is None:
+                return None
+            if pa.types.is_map(kind):
+                return {k: with_dicts(v, kind.item_type) for k, v in value}
+            if pa.types.is_list(kind) or pa.types.is_large_list(kind):
+                return [with_dicts(v, kind.value_type) for v in value]
+            if pa.types.is_struct(kind):
+                return {f.name: with_dicts(value[f.name], f.type) for f in kind}
+            return value
+
+        table = pa.Table.from_batches(batches)
+        frame = table.to_pandas(types_mapper=pd.ArrowDtype)
+        for field in table.schema:
+            if "map<" in str(field.type):
+                values = table[field.name].to_pylist()
+                frame[field.name] = pd.Series(
+                    [with_dicts(value, field.type) for value in values], dtype=object
+                )
+        return frame
+
+    @staticmethod
     def _replace_online(feature_group, delta, folder, gone: pa.Table, write_options):
         """Write the staged rows online, and delete the keys that are gone in step with them.
 
         Keys leave before the rows of their step come. With every key new the online table would otherwise hold the old rows and the new ones at once, which a project near its memory limit has no room for.
         Each step takes its share of them, so that the table is not empty before the last rows are written.
         """
-        import pyarrow as pa
         import pyarrow.parquet as pq
 
         python_engine = engine._get_instance()
@@ -647,7 +684,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
             if batches:
                 python_engine._write_dataframe_kafka(
                     feature_group,
-                    pa.Table.from_batches(batches).to_pandas(),
+                    FeatureGroupEngine._online_frame(batches),
                     write_options,
                     kafka_engine._STORAGE_ONLINE,
                 )

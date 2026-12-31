@@ -17,6 +17,7 @@
 """A staged replace on a real Delta table on disk; only the backend's commit call is recorded."""
 
 import datetime
+import io
 import json
 import os
 import signal
@@ -30,7 +31,7 @@ import pyarrow.parquet as pq
 import pytest
 from hopsworks_common.client.exceptions import FeatureStoreException
 from hsfs import engine, feature_group
-from hsfs.core import feature_group_engine
+from hsfs.core import feature_group_engine, kafka_engine
 from hsfs.core.delta_engine import DeltaEngine
 from hsfs.core.vector_db_client import VectorDbClient
 from hsfs.embedding import EmbeddingFeature, EmbeddingIndex
@@ -39,6 +40,7 @@ from hsfs.feature import Feature
 
 
 deltalake = pytest.importorskip("deltalake")
+fastavro = pytest.importorskip("fastavro")
 RUN = {"app_id": "load-7", "version": 1}
 
 
@@ -249,6 +251,41 @@ def test_an_upsert_of_batches_keeps_the_last_row_of_a_key(delta, stage):
     assert _read(delta) == {1: "first", 2: "second", 3: "second"}
 
 
+_LONG = ["null", "long"]
+_AVRO = {
+    "boolean": "boolean",
+    "int": "int",
+    "bigint": "long",
+    "double": "double",
+    "string": "string",
+    "date": {"type": "int", "logicalType": "date"},
+    "timestamp": {"type": "long", "logicalType": "timestamp-micros"},
+    "array<bigint>": {"type": "array", "items": _LONG},
+    "map<string,bigint>": {"type": "map", "values": _LONG},
+    "struct<a:bigint>": {
+        "type": "record",
+        "name": "S_c",
+        "fields": [{"name": "a", "type": _LONG}],
+    },
+}
+
+
+def _through_kafka(group, frame):
+    """The rows as OnlineFS reads them: each encoded by the client's own encoder with the schema of the group, and decoded again."""
+    types = {f.name: ["null", _AVRO[f.type]] for f in group.columns}
+    fields = [{"name": name, "type": kind} for name, kind in types.items()]
+    schema = {"type": "record", "name": "row", "fields": fields}
+    group._subject = {"id": 1, "schema": json.dumps(schema)}
+    writers, writer = kafka_engine._get_writer_function(group)
+    sent = json.loads(group._get_encoded_avro_schema())
+    for row in python_engine.Engine._iter_dataframe_rows(frame):
+        data = kafka_engine._encode_row(writers, writer, row)
+        row = fastavro.schemaless_reader(io.BytesIO(data), sent)
+        for name in writers:
+            row[name] = fastavro.schemaless_reader(io.BytesIO(row[name]), types[name])
+        yield row
+
+
 class _Online:
     """An online table behind the engine's own calls: the key read, what its column compares of a text, and the writes and deletes in the order they are sent.
 
@@ -291,7 +328,7 @@ class _Online:
         self.rows.update((self._key(row), row) for row in self.arrives)
 
     def _write_dataframe_kafka(self, _group, rows, *_):
-        for row in rows.to_dict("records"):
+        for row in _through_kafka(_group, rows):
             key = self._key(row)
             if self.keeps_spelling and key in self.rows:
                 row |= {name: self.rows[key][name] for name in self.names}
@@ -867,3 +904,50 @@ def test_our_own_commit_is_registered_after_another_writers(delta, stage, mocker
     commit = delta._feature_group_api._commit.call_args.args[1]
     assert commit.rows_inserted == 3
     assert _table(delta).version() == 2
+
+
+_BIG = 9_007_199_254_740_993  # The first whole number that a float cannot hold.
+
+
+@pytest.mark.parametrize(
+    "kind, arrow, values",
+    [
+        ("bigint", pa.int64(), [_BIG, None]),
+        ("bigint", pa.int64(), [None, None]),
+        ("int", pa.int32(), [1, None]),
+        ("double", pa.float64(), [1.5, None]),
+        ("boolean", pa.bool_(), [True, None]),
+        ("string", pa.string(), ["a", None]),
+        ("date", pa.date32(), [datetime.date(2026, 12, 31), None]),
+        ("array<bigint>", pa.list_(pa.int64()), [[_BIG, None], None]),
+        ("struct<a:bigint>", pa.struct([("a", pa.int64())]), [{"a": None}, {"a": 2}]),
+        ("map<string,bigint>", pa.map_(pa.string(), pa.int64()), [{"k": None}, None]),
+        ("map<string,bigint>", pa.map_(pa.string(), pa.int64()), [{"k": _BIG}, {}]),
+    ],
+)
+def test_a_value_goes_online_as_it_is_also_beside_a_null(
+    delta, stage, group, online, kind, arrow, values
+):
+    group._features.append(Feature("c", kind))
+    # pyarrow takes a map as a list of pairs.
+    pairs = [
+        list(v.items()) if pa.types.is_map(arrow) and v is not None else v
+        for v in values
+    ]
+    delta._stage_batch(_rows([1, 2]).append_column("c", pa.array(pairs, arrow)), stage)
+    table = online([])
+    _publish(group, stage, 2, allow_empty_columns=True)
+    assert [table.rows[(key,)]["c"] for key in (1, 2)] == values
+
+
+def test_a_pandas_without_arrow_columns_is_refused_before_anything_changes(
+    delta, stage, group, online, monkeypatch
+):
+    old = _rows([1, 2], "old")
+    deltalake.write_deltalake(delta._get_delta_rs_location(), old)
+    delta._stage_batch(_rows([2, 3]), stage)
+    table = online(old.to_pylist())
+    monkeypatch.delattr("pandas.ArrowDtype")
+    with pytest.raises(FeatureStoreException, match="pandas 1.5 or newer"):
+        _publish(group, stage, 2)
+    assert _read(delta) == {1: "old", 2: "old"} and _ids(table) == [1, 2]
