@@ -121,10 +121,20 @@ class _Consumer:
         return self._messages.pop(0) if self._messages else None
 
     def committed(self, partitions, timeout):
-        return [SimpleNamespace(partition=0, offset=self._committed)]
+        return [
+            SimpleNamespace(partition=p.partition, offset=self._committed)
+            for p in partitions
+        ]
 
     def get_watermark_offsets(self, partition, timeout):
-        return self._first, self._first + len(self._messages)
+        offsets = [
+            m._offset
+            for m in self._messages
+            if m._error is None and m._partition == partition.partition
+        ]
+        return self._first, max(
+            [self._first, self._committed, *(o + 1 for o in offsets)]
+        )
 
     def store_offsets(self, message):
         value = message._value
@@ -338,6 +348,8 @@ class TestWatch:
             _Message(_event(i, 1, rules=["other"]), seconds=990 + i) for i in range(50)
         ]
         events, consumer, _ = _watch(mocker, others, timeout=20)
+        # The others came after it was let in.
+        consumer.get_watermark_offsets = lambda partition, timeout: (0, 10)
 
         assert list(events) == []
         # Up to 1010 they were published before the wait began or soon after, and one of the rule could follow.
@@ -363,6 +375,40 @@ class TestWatch:
         consumer.poll = slow_poll
 
         assert [e.id for e in events] == ["1-1"]
+
+    @pytest.mark.parametrize("silence", [100, 200])
+    def test_waits_longer_for_what_is_in_the_topic(self, mocker, silence):
+        clock = [1000.0]
+        for name in ("time", "monotonic"):
+            mocker.patch.object(
+                file_event_engine.time, name, side_effect=lambda: clock[0]
+            )
+        events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)], timeout=1)
+        poll = consumer.poll
+        polls = itertools.count()
+
+        def slow_poll(timeout):
+            clock[0] += 10
+            if next(polls) > 0 and clock[0] <= 1000 + silence:
+                return None
+            return poll(timeout)
+
+        consumer.poll = slow_poll
+
+        if silence < file_event_engine._SILENCE_S:
+            assert [e.id for e in events] == ["1-1", "2-1"]
+        else:
+            with pytest.raises(TimeoutError, match="did not return"):
+                list(events)
+        assert consumer.closed
+
+    def test_does_not_wait_for_a_partition_that_another_consumer_got(self, mocker):
+        events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)])
+        next(events)
+        consumer.on_assign(consumer, [])
+        consumer._messages.clear()
+
+        assert list(events) == []
 
     def test_tells_when_kafka_never_lets_it_read(self, mocker):
         clock = itertools.count(1000, 50)
@@ -460,15 +506,21 @@ class TestMovedDirectory:
         assert [e.path for e in events] == [self.TREE[0][0]]
         assert walk.paths == ["/Projects/demo/Resources/in"]
 
-    def test_of_an_earlier_path_of_the_rule(self, mocker):
-        moved = {**self._moved(), "path": "/Projects/demo/Resources/before/new"}
-        tree = [("/Projects/demo/Resources/before/new/b.pdf", False, False)]
-        events, _, walk = _watch(mocker, [moved], tree=tree)
+    @pytest.mark.parametrize("suffix", [".pdf", None])
+    @pytest.mark.parametrize("path", ["before/new", "in2", "i"])
+    def test_that_the_rule_does_not_cover_anymore(self, mocker, suffix, path):
+        moved = {**self._moved(), "path": f"/Projects/demo/Resources/{path}"}
+        events, _, walk = _watch(mocker, [moved], suffix=suffix, tree=self.TREE)
 
-        assert [(e.path, e.old_path) for e in events] == [
-            (tree[0][0], "/Projects/demo/Resources/old/b.pdf")
-        ]
-        assert walk.paths == ["/Projects/demo/Resources/before/new"]
+        assert [e.path for e in events] == [moved["path"]] * (suffix is None)
+        assert walk.paths == []
+
+    def test_that_is_the_directory_of_the_rule(self, mocker):
+        moved = {**self._moved(), "path": "/Projects/demo/Resources/in"}
+        events, _, walk = _watch(mocker, [moved], tree=self.TREE)
+
+        assert [e.path for e in events] == [self.TREE[0][0]]
+        assert walk.paths == ["/Projects/demo/Resources/in"]
 
     def test_after_the_rule_got_another_directory(self, mocker):
         moved = {**self._moved(), "path": "/Projects/demo/Resources/other"}
@@ -554,28 +606,48 @@ class TestRules:
         assert config == {"group.id": expected, "bootstrap.servers": "b:9092"}
         engine.return_value._events.assert_called_once_with(3)
 
-        client._project_name = "other"
-        with pytest.raises(RuntimeError, match="demo"):
-            get_rule()
-
     @pytest.mark.parametrize(
-        ("external", "folder", "downloads"),
-        [(True, None, True), (True, "/tmp/certs", False), (False, None, False)],
+        "other", [{"_project_id": 120}, {"_host": "another.cluster"}]
     )
+    def test_watch_ends_with_a_login_to_another_project(self, mocker, client, other):
+        mocker.patch.object(DatasetApi, "_get_kafka_config", return_value={})
+        walked, closed = [], []
+
+        def events(timeout):
+            try:
+                yield "directory"
+                walked.append(1)
+                yield "file"
+            finally:
+                closed.append(1)
+
+        engine = mocker.patch.object(file_event_engine, "_FileEventEngine")
+        engine.return_value._events = events
+
+        assert list(DatasetApi().watch("pdfs")) == ["directory", "file"]
+        assert (walked, closed) == ([1], [1])
+
+        watch = DatasetApi().watch("pdfs")
+        assert next(watch) == "directory"
+        client.configure_mock(**other)
+        with pytest.raises(RuntimeError, match="demo"):
+            next(watch)
+        assert (walked, closed) == ([1], [1, 1])
+
+    @pytest.mark.parametrize("external", [True, False])
     def test_watch_outside_the_cluster_gets_the_certificates_first(
-        self, mocker, client, external, folder, downloads
+        self, mocker, client, external
     ):
         client._is_external.return_value = external
-        client._cert_folder = folder
         mocker.patch(
             "hopsworks_common.core.kafka_api.KafkaApi.get_default_config",
-            side_effect=lambda: {"downloaded": client._download_certs.called},
+            side_effect=lambda: {"there": client._ensure_pem_files.called},
         )
         engine = mocker.patch.object(file_event_engine, "_FileEventEngine")
 
         DatasetApi().watch("pdfs")
 
-        assert engine.call_args[0][2]["downloaded"] is downloads
+        assert engine.call_args[0][2]["there"] is external
 
 
 class TestWalk:
@@ -848,11 +920,41 @@ class TestCallbacks:
             "name": "index",
             "rule": "pdfs",
             "job": "index_files",
-            "maxEvents": 1000,
-            "maxActiveRuns": 1,
+            "maxEvents": None,
+            "maxActiveRuns": None,
+            "receiver": None,
+            "severity": None,
         }
         assert update.args == ("PUT", [*base, "index"])
         assert json.loads(update.kwargs["data"])["maxEvents"] == 10
+
+    @pytest.mark.parametrize(
+        ("receiver", "expected"),
+        [
+            ("team", "demo__team"),
+            ("demo__team", "demo__team"),
+            ("global-receiver__slack", "global-receiver__slack"),
+        ],
+    )
+    def test_an_alert(self, client, receiver, expected):
+        client._project_name = "demo"
+        client._send_request.return_value = {
+            "name": "tell",
+            "rule": "pdfs",
+            "receiver": expected,
+            "severity": "WARNING",
+            "failures": 0,
+        }
+
+        callback = DatasetApi().create_event_callback(
+            "tell", "pdfs", receiver=receiver, severity="warning"
+        )
+
+        sent = json.loads(client._send_request.call_args.kwargs["data"])
+        assert (sent["receiver"], sent["severity"]) == (expected, "WARNING")
+        assert sent["job"] is sent["maxEvents"] is sent["maxActiveRuns"] is None
+        assert (callback.receiver, callback.severity) == (expected, "warning")
+        assert callback.job is callback.max_events is callback.max_active_runs is None
 
     def test_get_and_delete(self, client):
         api = DatasetApi()

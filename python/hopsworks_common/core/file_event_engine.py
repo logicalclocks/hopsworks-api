@@ -124,6 +124,9 @@ class _FileEventReader:
         holds_rule = self._path.startswith(event.path + "/")
         if not holds_rule and self._rule.suffix is None:
             yield event
+        if not holds_rule and not (event.path + "/").startswith(self._path + "/"):
+            # The rule covers another directory now.
+            return
         for inode in self._walk(self._path if holds_rule else event.path):
             if inode.under_construction or (
                 self._rule.suffix is not None
@@ -172,8 +175,11 @@ class _FileEventEngine(_FileEventReader):
         self._gap = False
         # By partition, the offset that the next record has unless Kafka deleted it.
         self._next: dict[int, int] = {}
+        # By partition, the offset after the last record when Kafka let this consumer read.
+        self._ends: dict[int, int] = {}
         # Since when no event of the rule has come: None until Kafka lets this consumer read, which can take seconds.
         self._waiting_since: float | None = None
+        self._heard = 0.0
 
     def _refresh(self) -> None:
         try:
@@ -204,6 +210,7 @@ class _FileEventEngine(_FileEventReader):
                     self._gap = False
                     yield self._overflow()
                     self._waiting_since = time.time()
+                    self._heard = time.monotonic()
                 if message is None:
                     if timeout is None:
                         continue
@@ -211,6 +218,11 @@ class _FileEventEngine(_FileEventReader):
                         if time.monotonic() - asked > max(timeout, _SILENCE_S):
                             raise TimeoutError(
                                 f"Kafka did not let this program read {self._rule.topic}."
+                            )
+                    elif self._has_unread():
+                        if time.monotonic() - self._heard > _SILENCE_S:
+                            raise TimeoutError(
+                                f"Kafka did not return the events in {self._rule.topic} for {_SILENCE_S} seconds."
                             )
                     elif time.time() - self._waiting_since >= timeout:
                         return
@@ -222,10 +234,12 @@ class _FileEventEngine(_FileEventReader):
                 # Another consumer of the group has the partition when the caller took too long, and reads the event again.
                 with contextlib.suppress(confluent_kafka.KafkaException):
                     consumer.store_offsets(message)
+                self._heard = time.monotonic()
                 if found:
                     self._waiting_since = time.time()
                 elif (
                     timeout is not None
+                    and not self._has_unread()
                     and message.timestamp()[1] / 1000 - self._waiting_since > timeout
                 ):
                     # The topic has gone on for that long without an event of the rule.
@@ -234,16 +248,22 @@ class _FileEventEngine(_FileEventReader):
             consumer.close()
 
     def _on_assign(self, consumer, partitions) -> None:
-        """Notes when Kafka has deleted events that this group has not read."""
+        """Notes what there is to read, and when Kafka has deleted events that this group has not read."""
+        self._ends = {}
         for partition in consumer.committed(partitions, timeout=30):
             # Another consumer can have read on in it.
             self._forget(partition.partition)
-            first, _ = consumer.get_watermark_offsets(partition, timeout=30)
+            first, end = consumer.get_watermark_offsets(partition, timeout=30)
             read = max(partition.offset, 0)
             self._gap |= first > read
             self._next[partition.partition] = max(first, read)
+            self._ends[partition.partition] = end
+        self._heard = time.monotonic()
         if self._waiting_since is None:
             self._waiting_since = time.time()
+
+    def _has_unread(self) -> bool:
+        return any(self._next[partition] < end for partition, end in self._ends.items())
 
 
 class _CallbackEventReader(_FileEventReader):

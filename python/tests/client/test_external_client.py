@@ -20,6 +20,8 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from hopsworks_common import constants
@@ -53,6 +55,7 @@ class TestExternalClient:
         client._connected = True
         client._engine = "python"
         client._cert_key = None
+        client._pem_files_lock = threading.Lock()
         # Set cert_folder based on whether using default or custom
         if cert_folder_base == CLIENT.CERT_FOLDER_DEFAULT:
             client._cert_folder = os.path.join(
@@ -557,6 +560,60 @@ class TestExternalClient:
             with open(os.path.join(cert_folder, "client_key.pem")) as f:
                 assert "test_client_key" in f.read()
 
+    CREDENTIALS = {
+        "kStore": "a2V5",
+        "tStore": "dHJ1c3Q=",
+        "password": "secret",
+        "caChain": "ca",
+        "clientCert": "cert",
+        "clientKey": "key",
+    }
+
+    def test_threads_fetch_the_pem_files_once(self, mocker, tmp_path):
+        client = self._create_client(str(tmp_path / "certs"), mocker)
+        fetch = mocker.patch.object(
+            client, "_get_credentials", return_value=self.CREDENTIALS
+        )
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _: client._ensure_pem_files(), range(8)))
+
+        assert fetch.call_count == 1
+        assert (tmp_path / "certs" / "client_key.pem").read_text() == "key"
+
+    def test_pem_files_next_to_the_key_stores_that_spark_was_started_with(
+        self, mocker, tmp_path
+    ):
+        for store in ("keyStore.jks", "trustStore.jks"):
+            (tmp_path / store).write_text("provided")
+        client = self._create_client(str(tmp_path), mocker)
+        client._engine = "spark"
+        client._cert_folder = None
+        client._key_store_path = str(tmp_path / "keyStore.jks")
+        client._trust_store_path = str(tmp_path / "trustStore.jks")
+        fetch = mocker.patch.object(
+            client,
+            "_get_credentials",
+            side_effect=[OSError("no answer"), self.CREDENTIALS],
+        )
+
+        with pytest.raises(OSError, match="no answer"):
+            client._ensure_pem_files()
+        client._ensure_pem_files()
+        client._ensure_pem_files()
+
+        assert fetch.call_count == 2
+        folder = client._cert_folder
+        assert folder != str(tmp_path)
+        with open(client._get_client_key_path()) as key:
+            assert key.read() == "key"
+        assert client._get_jks_key_store_path() == str(tmp_path / "keyStore.jks")
+
+        client._close()
+
+        assert not os.path.exists(folder)
+        assert sorted(os.listdir(tmp_path)) == ["keyStore.jks", "trustStore.jks"]
+
     def test_materialize_certs_reuses_existing_directory_for_default(self, mocker):
         """Test that _materialize_certs works when cert_folder already exists (re-login scenario)."""
         with tempfile.TemporaryDirectory() as cert_folder:
@@ -738,6 +795,7 @@ class TestExternalClient:
         client._connected = True
         client._engine = "python"
         client._cert_key = None
+        client._pem_files_lock = threading.Lock()
         # Set cert_folder based on whether using default or custom
         if cert_folder_base == CLIENT.CERT_FOLDER_DEFAULT:
             client._cert_folder = os.path.join(

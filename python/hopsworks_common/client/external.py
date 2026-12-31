@@ -20,6 +20,8 @@ import base64
 import contextlib
 import logging
 import os
+import tempfile
+import threading
 from typing import TYPE_CHECKING
 
 import hopsworks_common.client
@@ -96,6 +98,7 @@ class Client(base.Client):
         self._cert_key = None
         self._cert_folder_base = cert_folder
         self._cert_folder = None
+        self._pem_files_lock = threading.Lock()
 
         self._engine = engine
 
@@ -218,10 +221,29 @@ class Client(base.Client):
 
     def _download_certs(self):
         res = self._materialize_certs()
-        self._write_pem_file(res["caChain"], self._get_ca_chain_path())
-        self._write_pem_file(res["clientCert"], self._get_client_cert_path())
-        self._write_pem_file(res["clientKey"], self._get_client_key_path())
+        self._write_pem_files(res)
         return res
+
+    def _write_pem_files(self, credentials: dict) -> None:
+        self._write_pem_file(credentials["caChain"], self._get_ca_chain_path())
+        self._write_pem_file(credentials["clientCert"], self._get_client_cert_path())
+        self._write_pem_file(credentials["clientKey"], self._get_client_key_path())
+
+    def _ensure_pem_files(self) -> None:
+        """Fetches the certificates as PEM files unless they are there, also when several threads call it."""
+        with self._pem_files_lock:
+            # The key is written last.
+            if self._cert_folder is not None and os.path.exists(
+                self._get_client_key_path()
+            ):
+                return
+            if self._engine != "spark":
+                self._download_certs()
+                return
+            # Spark was started with key stores that somebody else keeps, and goes on with those.
+            if self._cert_folder is None:
+                self._cert_folder = tempfile.mkdtemp(prefix="hopsworks-")
+            self._write_pem_files(self._get_credentials(self._project_id))
 
     def _get_certs_folder(self):
         # Custom cert_folder: use directly
@@ -313,8 +335,9 @@ class Client(base.Client):
 
         # Clean up certificate files in user-specific directory
         _logger.debug("Cleaning up certificate files.")
-        self._cleanup_file(self._get_jks_key_store_path())
-        self._cleanup_file(self._get_jks_trust_store_path())
+        # Spark can use key stores that are elsewhere, and were not fetched by this client.
+        self._cleanup_file(os.path.join(self._cert_folder, "keyStore.jks"))
+        self._cleanup_file(os.path.join(self._cert_folder, "trustStore.jks"))
         self._cleanup_file(self._get_material_passwd_path())
         self._cleanup_file(self._get_ca_chain_path())
         self._cleanup_file(self._get_client_cert_path())

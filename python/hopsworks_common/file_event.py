@@ -82,7 +82,7 @@ class FileEventRule:
 @public("hopsworks.file_event.FileEventCallback")
 @dataclass(frozen=True)
 class FileEventCallback:
-    """A job that Hopsworks runs on the events of a rule."""
+    """A job that Hopsworks runs, or an alert that it sends, on the events of a rule."""
 
     name: str
     """Name of the callback, unique in the project."""
@@ -90,26 +90,32 @@ class FileEventCallback:
     rule: str
     """Name of the rule."""
 
-    job: str
-    """Name of the job."""
+    job: str | None
+    """Name of the job, or `None` for a callback that sends an alert."""
 
-    max_events: int
-    """The most events that one run is started for."""
+    max_events: int | None
+    """The most events that one run is started for, or `None` without a job."""
 
-    max_active_runs: int
-    """The number of unfinished executions of the job, whoever started them, at which events wait."""
+    max_active_runs: int | None
+    """The number of unfinished executions of the job, whoever started them, at which events wait, or `None` without a job."""
 
     creator: str | None = None
     """Username of the member the job runs as, who created the callback or was the last to update it."""
 
     execution_id: int | None = None
-    """The last execution that was started, or `None` before the first."""
+    """The last execution that was started, or `None` before the first and after an alert."""
 
     failures: int = 0
-    """How often in a row the job could not be started. Hopsworks tries again, at least every 5 minutes."""
+    """How often in a row the job could not be started, or the alert not be sent. Hopsworks tries again, at least every 5 minutes."""
 
     error: str | None = None
-    """Why the job could not be started the last time, or `None` when it was."""
+    """Why the last attempt failed, or `None` when it did not."""
+
+    receiver: str | None = None
+    """Name of the alert receiver, or `None` for a callback that runs a job."""
+
+    severity: str | None = None
+    """Severity of the alerts: `info`, `warning` or `critical`, or `None` for a callback that runs a job."""
 
     @classmethod
     def from_response_json(
@@ -122,16 +128,19 @@ class FileEventCallback:
 
     @classmethod
     def _from_item(cls, item: dict[str, Any]) -> FileEventCallback:
+        severity = item.get("severity")
         return cls(
             name=item["name"],
             rule=item["rule"],
-            job=item["job"],
-            max_events=item["max_events"],
-            max_active_runs=item["max_active_runs"],
+            job=item.get("job"),
+            max_events=item.get("max_events"),
+            max_active_runs=item.get("max_active_runs"),
             creator=item.get("creator"),
             execution_id=item.get("execution_id"),
             failures=item.get("failures") or 0,
             error=item.get("error"),
+            receiver=item.get("receiver"),
+            severity=severity and severity.lower(),
         )
 
 

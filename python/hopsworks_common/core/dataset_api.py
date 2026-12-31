@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -32,6 +33,7 @@ from hopsworks_apigen import also_available_as, deprecated, public
 from hopsworks_common import client, file_event, tag, usage, util
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
 from hopsworks_common.core import (
+    alerts_api,
     dataset,
     file_event_engine,
     inode,
@@ -1597,36 +1599,56 @@ class DatasetApi:
             hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
             ModuleNotFoundError: If `confluent-kafka` is not installed.
             RuntimeError: If the program logs in to another project while it reads the events.
-            TimeoutError: If there is a `timeout` and Kafka does not answer.
+            TimeoutError: If there is a `timeout` and Kafka does not answer, or does not return the events that are in the topic.
         """
         project = client._get_instance()._project_name
-
-        def get_rule() -> file_event.FileEventRule:
-            if client._get_instance()._project_name != project:
-                raise RuntimeError(
-                    f"The program has logged in to another project since it began to read the events of {project}."
-                )
-            return self.get_event_rule(rule)
-
         config = self._get_kafka_config()
         # Projects share the names of groups in Kafka. No rule has a dot in its name.
         config["group.id"] = f"{project}__fsevents__{rule}" + (
             f".{group}" if group else ""
         )
-        return file_event_engine._FileEventEngine(
-            get_rule(),
-            project,
-            config,
-            self._walk,
-            get_rule,
-        )._events(timeout)
+        return self._until_another_login(
+            file_event_engine._FileEventEngine(
+                self.get_event_rule(rule),
+                project,
+                config,
+                self._walk,
+                lambda: self.get_event_rule(rule),
+            )._events(timeout)
+        )
+
+    @staticmethod
+    def _until_another_login(
+        events: Iterator[file_event.FileEvent],
+    ) -> Iterator[file_event.FileEvent]:
+        """The events, or an error once the program is logged in to a project in which their directories are not listed."""
+
+        def login() -> tuple[Any, ...]:
+            _client = client._get_instance()
+            return _client._host, _client._project_id
+
+        project = client._get_instance()._project_name
+        first = login()
+
+        def checked() -> Iterator[file_event.FileEvent]:
+            with contextlib.closing(events):
+                while True:
+                    if login() != first:
+                        raise RuntimeError(
+                            f"The program has logged in to another project since it began to read the events of {project}."
+                        )
+                    event = next(events, None)
+                    if event is None:
+                        return
+                    yield event
+
+        return checked()
 
     @staticmethod
     def _get_kafka_config() -> dict[str, Any]:
         _client = client._get_instance()
-        # Python clients have them since the login, and other watches may be reading them.
-        if _client._is_external() and _client._cert_folder is None:
-            _client._download_certs()
+        if _client._is_external():
+            _client._ensure_pem_files()
         return kafka_api.KafkaApi().get_default_config()
 
     def _write_event_callback(
@@ -1635,10 +1657,16 @@ class DatasetApi:
         *selector: str,
         name: str,
         rule: str | file_event.FileEventRule,
-        job: str | Job,
-        max_events: int,
-        max_active_runs: int,
+        job: str | Job | None,
+        max_events: int | None,
+        max_active_runs: int | None,
+        receiver: str | None,
+        severity: alerts_api._SEVERITY_ARG | None,
     ) -> file_event.FileEventCallback:
+        if receiver is not None:
+            receiver = alerts_api.AlertsApi()._fix_receiver_name(
+                receiver, client._get_instance()._project_name
+            )
         return file_event.FileEventCallback.from_response_json(
             self._send_event_request(
                 method,
@@ -1649,9 +1677,11 @@ class DatasetApi:
                     {
                         "name": name,
                         "rule": rule if isinstance(rule, str) else rule.name,
-                        "job": job if isinstance(job, str) else job.name,
+                        "job": getattr(job, "name", job),
                         "maxEvents": max_events,
                         "maxActiveRuns": max_active_runs,
+                        "receiver": receiver,
+                        "severity": severity and severity.upper(),
                     }
                 ),
             )
@@ -1663,11 +1693,15 @@ class DatasetApi:
         self,
         name: str,
         rule: str | file_event.FileEventRule,
-        job: str | Job,
-        max_events: int = 1000,
-        max_active_runs: int = 1,
+        job: str | Job | None = None,
+        max_events: int | None = None,
+        max_active_runs: int | None = None,
+        receiver: str | None = None,
+        severity: alerts_api._SEVERITY_ARG | None = None,
     ) -> file_event.FileEventCallback:
-        """Run a job when files change.
+        """Run a job or send an alert when files change.
+
+        Give either a `job` or a `receiver`.
 
         Hopsworks starts the job within a few seconds of an event of the rule, and the job reads its events with [`DatasetApi.get_callback_events`][hopsworks.core.dataset_api.DatasetApi.get_callback_events].
         While the job runs, new events wait, and the next run gets all of them together, up to `max_events`.
@@ -1678,6 +1712,9 @@ class DatasetApi:
 
         The job runs as the member who creates the callback.
         A job that writes into the directory of its own rule starts itself again and again, so let it write to another one.
+
+        An alert says how many files were created, deleted and so on, and names the first ten.
+        The first one is sent within a few seconds of an event, and after an alert the callback waits a minute, so that the next one covers all that came in the meantime, up to 10000 events.
 
         Example:
             ```python
@@ -1695,26 +1732,33 @@ class DatasetApi:
             dataset_api.create_event_callback(
                 "index-invoices", rule="new-invoices", job="index_invoices"
             )
+            dataset_api.create_event_callback(
+                "tell-finance", rule="new-invoices", receiver="finance_email"
+            )
             ```
 
         Parameters:
             name: Name of the callback, unique in the project: letters, digits, `_` and `-`, at most 63.
-            rule: The rule whose events start the job, or its name.
+            rule: The rule whose events the callback acts on, or its name.
             job:
                 The job to run, or its name: any type but Python apps, Docker jobs and agent evaluations.
                 Ingestion jobs are started, but do not learn of their events.
             max_events:
-                The most events for one run, up to 10000. With 1, each event has a run of its own.
+                The most events for one run, up to 10000; 1000 when it is `None`.
+                With 1, each event has a run of its own.
                 A directory that is moved is one event here, with all its files.
             max_active_runs:
-                The number of unfinished executions of the job, whoever started them, at which events wait, up to 100.
+                The number of unfinished executions of the job, whoever started them, at which events wait, up to 100; 1 when it is `None`.
                 With more than 1, the events of one file can be in two runs at the same time.
+            receiver:
+                The alert receiver to send an alert to instead: one of the project, with or without the project's name in front, or a global one.
+            severity: Severity of the alerts: `info`, `warning` or `critical`; `info` when it is `None`.
 
         Returns:
             The callback.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the callback exists already, the rule or the job does not exist, or your role does not allow you to run jobs.
+            hopsworks.client.exceptions.RestAPIError: If the callback exists already, the rule, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
         """
         return self._write_event_callback(
             "POST",
@@ -1723,6 +1767,8 @@ class DatasetApi:
             job=job,
             max_events=max_events,
             max_active_runs=max_active_runs,
+            receiver=receiver,
+            severity=severity,
         )
 
     @public
@@ -1731,27 +1777,31 @@ class DatasetApi:
         self,
         name: str,
         rule: str | file_event.FileEventRule,
-        job: str | Job,
-        max_events: int = 1000,
-        max_active_runs: int = 1,
+        job: str | Job | None = None,
+        max_events: int | None = None,
+        max_active_runs: int | None = None,
+        receiver: str | None = None,
+        severity: alerts_api._SEVERITY_ARG | None = None,
     ) -> file_event.FileEventCallback:
         """Replace what a callback does.
 
-        It goes on with the events that no run has had yet, and runs the job as the member who updates it.
+        It goes on with the events that no run or alert has had yet, and runs the job as the member who updates it.
         It keeps nothing of its earlier settings, so give every one it should have.
 
         Parameters:
             name: Name of the callback.
-            rule: The rule whose events start the job, or its name.
+            rule: The rule whose events the callback acts on, or its name.
             job: The job to run, or its name.
             max_events: The most events for one run.
             max_active_runs: The number of unfinished executions of the job at which events wait.
+            receiver: The alert receiver to send an alert to, instead of running a job.
+            severity: Severity of the alerts.
 
         Returns:
             The callback as it is now.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the callback, the rule or the job does not exist, or your role does not allow you to run jobs.
+            hopsworks.client.exceptions.RestAPIError: If the callback, the rule, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
         """
         return self._write_event_callback(
             "PUT",
@@ -1761,6 +1811,8 @@ class DatasetApi:
             job=job,
             max_events=max_events,
             max_active_runs=max_active_runs,
+            receiver=receiver,
+            severity=severity,
         )
 
     @public
@@ -1781,7 +1833,7 @@ class DatasetApi:
     @public
     @usage._method_logger
     def get_event_callback(self, name: str) -> file_event.FileEventCallback:
-        """Get one of the project's callbacks for file events, with the last run and why a run could not be started.
+        """Get one of the project's callbacks for file events, with the last run and why the last attempt failed.
 
         Parameters:
             name: Name of the callback.
@@ -1799,7 +1851,7 @@ class DatasetApi:
     @public
     @usage._method_logger
     def delete_event_callback(self, name: str) -> None:
-        """Stop running a job on file events.
+        """Stop running a job or sending alerts on file events.
 
         The job and its executions stay, and an execution that is running goes on.
 
@@ -1841,20 +1893,23 @@ class DatasetApi:
         Raises:
             ValueError: If the program was not started by a callback.
             ModuleNotFoundError: If `confluent-kafka` is not installed.
+            RuntimeError: If the program logs in to another project while it reads the events.
         """
         batch = file_event_engine._CallbackEventReader._batch()
-        return file_event_engine._CallbackEventReader(
-            file_event.FileEventRule(
-                name=batch["rule"],
-                path=batch["path"],
-                topic=batch["topic"],
-                events=[],
-                suffix=batch.get("suffix"),
-            ),
-            client._get_instance()._project_name,
-            self._get_kafka_config(),
-            self._walk,
-        )._events(batch["topic"], batch["ranges"])
+        return self._until_another_login(
+            file_event_engine._CallbackEventReader(
+                file_event.FileEventRule(
+                    name=batch["rule"],
+                    path=batch["path"],
+                    topic=batch["topic"],
+                    events=[],
+                    suffix=batch.get("suffix"),
+                ),
+                client._get_instance()._project_name,
+                self._get_kafka_config(),
+                self._walk,
+            )._events(batch["topic"], batch["ranges"])
+        )
 
     def _walk(self, path: str) -> Iterator[inode.Inode]:
         """What is below a directory, or nothing when it does not exist anymore."""
