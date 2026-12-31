@@ -478,8 +478,8 @@ class FeatureGroupBase:
         self.ttl = ttl
         self._ttl_enabled = ttl_enabled if ttl_enabled is not None else ttl is not None
         self._sink_enabled = sink_enabled
-        # Whether a sink was asked for on a source that cannot be one.
-        self._sink_dropped = False
+        # Why the sink that was asked for was dropped, or None when it was not.
+        self._dropped_sink_reason: str | None = None
         self._missing_mandatory_tags = missing_mandatory_tags or []
 
         self._online_config = (
@@ -3746,9 +3746,15 @@ class FeatureGroup(FeatureGroupBase):
         else:
             requested_sink = self._sink_enabled
             self._resolve_sink_enabled()
-            # Not raised here: with a dataframe or a feature list the group is saved without the
-            # sink. save() names the reason when it gets neither.
-            self._sink_dropped = bool(requested_sink and not self._sink_enabled)
+            if requested_sink and not self._sink_enabled:
+                # Not raised here: with a dataframe or a feature list the group is saved without the
+                # sink. save() raises when it gets neither.
+                self._dropped_sink_reason = self._why_no_sink()
+                warnings.warn(
+                    f"{self._dropped_sink_reason} The feature group is created without a sink.",
+                    util.FeatureGroupWarning,
+                    stacklevel=1,
+                )
             # Set time travel format and streaming based on engine type and sink configuration
             self._init_time_travel_and_stream(
                 stream,
@@ -3938,12 +3944,10 @@ class FeatureGroup(FeatureGroupBase):
             ]
         ) or supported_sql_connector
 
-    def _check_sink_supported(self):
-        """Raise an error that names the reason when the data source cannot have a sink."""
+    def _why_no_sink(self) -> str | None:
+        """Why the data source cannot have a sink, or None when it can."""
         if self._data_source is None or self._data_source.storage_connector is None:
-            raise FeatureStoreException(
-                "Sink cannot be enabled for the feature group when the data source has no storage connector."
-            )
+            return "Sink cannot be enabled for the feature group when the data source has no storage connector."
 
         if not self._supports_sink():
             connector_type = (
@@ -3951,12 +3955,13 @@ class FeatureGroup(FeatureGroupBase):
                 if self.storage_connector is not None
                 else "UNKNOWN"
             )
-            raise FeatureStoreException(
+            return (
                 f"Sink cannot be enabled for storage connector type '{connector_type}'. "
                 "Supported connector types: CRM, GOOGLE_SHEETS, REST, SNOWFLAKE, REDSHIFT, "
                 "BIGQUERY, MONGODB, HOPSWORKS, SAP_HANA, and SQL connectors with database_type "
                 "MYSQL, POSTGRESQL, ORACLE, CLICKHOUSE, TERADATA, or SQLSERVER."
             )
+        return None
 
     def _resolve_sink_enabled(self, validate_requested_sink: bool = False):
         """Resolve sink enabled based on storage connector type.
@@ -3966,8 +3971,12 @@ class FeatureGroup(FeatureGroupBase):
         type supports sink.
         """
         requested_sink = self._sink_enabled
-        if validate_requested_sink and requested_sink:
-            self._check_sink_supported()
+        if (
+            validate_requested_sink
+            and requested_sink
+            and (reason := self._why_no_sink())
+        ):
+            raise FeatureStoreException(reason)
 
         # CRM/Google Sheets/REST connectors always have sink enabled.
         if self.storage_connector is not None and self.storage_connector.type in [
@@ -4618,13 +4627,13 @@ class FeatureGroup(FeatureGroupBase):
             return None, None
 
         if features is None:
-            if self._sink_dropped:
-                # The sink would have brought the schema, so name why there is none.
-                self._check_sink_supported()
-            raise FeatureStoreException(
+            error = (
                 "Feature list not provided in the create_feature_group or get_or_create_feature_group invokations."
                 " Please provide a list of features or a Dataframe"
             )
+            if self._dropped_sink_reason:
+                error = f"{self._dropped_sink_reason} {error}"
+            raise FeatureStoreException(error)
 
         feature_dataframe = engine._get_instance()._convert_to_default_dataframe(
             features
