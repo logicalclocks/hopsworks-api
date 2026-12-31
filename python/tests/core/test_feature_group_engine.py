@@ -1314,6 +1314,63 @@ class TestFeatureGroupEngine:
         # Assert
         assert mock_fg_api.return_value._save.call_count == 0
 
+    @pytest.mark.parametrize("declared_format", ["HUDI", "NONE"])
+    @pytest.mark.parametrize("backend_format", ["DELTA", "HUDI"])
+    def test_the_first_insert_into_a_sink_goes_by_the_format_it_was_created_with(
+        self, mocker, declared_format, backend_format
+    ):
+        # Arrange
+        mock_engine_get_instance = mocker.patch("hsfs.engine._get_instance")
+        mocker.patch("hsfs.engine._get_type", return_value="python")
+        mocker.patch("hsfs.core.feature_group_api.FeatureGroupApi")
+        mocker.patch("hsfs.core.great_expectation_engine.GreatExpectationEngine")
+        fg = feature_group.FeatureGroup(
+            name="test",
+            version=1,
+            featurestore_id=99,
+            primary_key=[],
+            foreign_key=[],
+            partition_key=[],
+            time_travel_format=declared_format,
+            sink_enabled=True,
+            data_source=DataSource(
+                storage_connector=SnowflakeConnector(
+                    id=1, name="snowflake", featurestore_id=99
+                )
+            ),
+        )
+
+        def create(feature_group, *_):
+            feature_group._id = 10
+            feature_group._time_travel_format = backend_format
+
+        mocker.patch(
+            "hsfs.core.feature_group_engine.FeatureGroupEngine._save_feature_group_metadata",
+            side_effect=create,
+        )
+
+        def insert():
+            feature_group_engine.FeatureGroupEngine(feature_store_id=99)._insert(
+                feature_group=fg,
+                feature_dataframe=None,
+                overwrite=False,
+                operation=None,
+                storage=None,
+                write_options={},
+                validation_options={"schema_validation": False},
+            )
+
+        # Act
+        if backend_format == "DELTA":
+            insert()
+        else:
+            with pytest.raises(exceptions.FeatureStoreException, match="from Spark"):
+                insert()
+
+        # Assert
+        save_dataframe = mock_engine_get_instance.return_value._save_dataframe
+        assert save_dataframe.call_count == (1 if backend_format == "DELTA" else 0)
+
     def test_insert_transformation_functions(self, mocker):
         # Arrange
         feature_store_id = 99

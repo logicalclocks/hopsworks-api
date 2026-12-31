@@ -287,7 +287,9 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
         transform: bool = True,
         n_processes: int | None = None,
     ):
-        self._check_python_can_write(feature_group, storage)
+        # The backend creates every sink feature group as DELTA, so the format of a new one is only known below.
+        if feature_group._id or not feature_group.sink_enabled:
+            self._check_python_can_write(feature_group, storage)
         feature_dataframe = self._widen_embedding_integer_arrays(
             feature_group, feature_dataframe
         )
@@ -347,6 +349,7 @@ class FeatureGroupEngine(feature_group_base_engine.FeatureGroupBaseEngine):
                 dataframe_features,
                 write_options,
             )
+            self._check_python_can_write(feature_group, storage)
         else:
             # else, just verify that feature group schema matches user-provided dataframe
             self._verify_schema_compatibility(
