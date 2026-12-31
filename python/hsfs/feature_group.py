@@ -478,6 +478,8 @@ class FeatureGroupBase:
         self.ttl = ttl
         self._ttl_enabled = ttl_enabled if ttl_enabled is not None else ttl is not None
         self._sink_enabled = sink_enabled
+        # Why the sink that was asked for was dropped, or None when it was not.
+        self._dropped_sink_reason: str | None = None
         self._missing_mandatory_tags = missing_mandatory_tags or []
 
         self._online_config = (
@@ -3742,7 +3744,17 @@ class FeatureGroup(FeatureGroupBase):
             self._offline_backfill_every_hr = None
 
         else:
+            requested_sink = self._sink_enabled
             self._resolve_sink_enabled()
+            if requested_sink and not self._sink_enabled:
+                # Not raised here: with a dataframe or a feature list the group is saved without the
+                # sink. save() raises when it gets neither.
+                self._dropped_sink_reason = self._why_no_sink()
+                warnings.warn(
+                    f"{self._dropped_sink_reason} The feature group is created without a sink.",
+                    util.FeatureGroupWarning,
+                    stacklevel=1,
+                )
             # Set time travel format and streaming based on engine type and sink configuration
             self._init_time_travel_and_stream(
                 stream,
@@ -3901,14 +3913,8 @@ class FeatureGroup(FeatureGroupBase):
             and self.storage_connector.type == sc.StorageConnector.HOPSFS
         )
 
-    def _resolve_sink_enabled(self, validate_requested_sink: bool = False):
-        """Resolve sink enabled based on storage connector type.
-
-        If `validate_requested_sink` is True and sink was explicitly requested,
-        require that data source carries a storage connector and that connector
-        type supports sink.
-        """
-        requested_sink = self._sink_enabled
+    def _supports_sink(self) -> bool:
+        """Whether the storage connector of the data source can be ingested by a sink."""
         supported_sql_connector = (
             self.storage_connector is not None
             and self.storage_connector.type == sc.StorageConnector.SQL
@@ -3922,7 +3928,7 @@ class FeatureGroup(FeatureGroupBase):
                 sc.SqlConnector.SQLSERVER,
             ]
         )
-        supported_sink_connector = (
+        return (
             self.storage_connector is not None
             and self.storage_connector.type
             in [
@@ -3938,29 +3944,39 @@ class FeatureGroup(FeatureGroupBase):
             ]
         ) or supported_sql_connector
 
-        if (
-            validate_requested_sink
-            and requested_sink
-            and (
-                self._data_source is None or self._data_source.storage_connector is None
-            )
-        ):
-            raise FeatureStoreException(
-                "Sink cannot be enabled for the feature group when the data source has no storage connector."
-            )
+    def _why_no_sink(self) -> str | None:
+        """Why the data source cannot have a sink, or None when it can."""
+        if self._data_source is None or self._data_source.storage_connector is None:
+            return "Sink cannot be enabled for the feature group when the data source has no storage connector."
 
-        if validate_requested_sink and requested_sink and not supported_sink_connector:
+        if not self._supports_sink():
             connector_type = (
                 self.storage_connector.type
                 if self.storage_connector is not None
                 else "UNKNOWN"
             )
-            raise FeatureStoreException(
+            return (
                 f"Sink cannot be enabled for storage connector type '{connector_type}'. "
                 "Supported connector types: CRM, GOOGLE_SHEETS, REST, SNOWFLAKE, REDSHIFT, "
                 "BIGQUERY, MONGODB, HOPSWORKS, SAP_HANA, and SQL connectors with database_type "
                 "MYSQL, POSTGRESQL, ORACLE, CLICKHOUSE, TERADATA, or SQLSERVER."
             )
+        return None
+
+    def _resolve_sink_enabled(self, validate_requested_sink: bool = False):
+        """Resolve sink enabled based on storage connector type.
+
+        If `validate_requested_sink` is True and sink was explicitly requested,
+        require that data source carries a storage connector and that connector
+        type supports sink.
+        """
+        requested_sink = self._sink_enabled
+        if (
+            validate_requested_sink
+            and requested_sink
+            and (reason := self._why_no_sink())
+        ):
+            raise FeatureStoreException(reason)
 
         # CRM/Google Sheets/REST connectors always have sink enabled.
         if self.storage_connector is not None and self.storage_connector.type in [
@@ -3970,7 +3986,7 @@ class FeatureGroup(FeatureGroupBase):
         ]:
             self._sink_enabled = True
         else:
-            self._sink_enabled = requested_sink and supported_sink_connector
+            self._sink_enabled = requested_sink and self._supports_sink()
 
     def _is_hopsfs_external(self) -> bool:
         """Whether the offline storage is HopsFS accessed from an external client."""
@@ -4611,10 +4627,13 @@ class FeatureGroup(FeatureGroupBase):
             return None, None
 
         if features is None:
-            raise FeatureStoreException(
+            error = (
                 "Feature list not provided in the create_feature_group or get_or_create_feature_group invokations."
                 " Please provide a list of features or a Dataframe"
             )
+            if self._dropped_sink_reason:
+                error = f"{self._dropped_sink_reason} {error}"
+            raise FeatureStoreException(error)
 
         feature_dataframe = engine._get_instance()._convert_to_default_dataframe(
             features

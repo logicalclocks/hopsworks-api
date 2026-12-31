@@ -36,6 +36,7 @@ from hsfs import (
 )
 from hsfs.client.exceptions import FeatureStoreException, RestAPIError
 from hsfs.core.constants import GE_MAJOR, HAS_GREAT_EXPECTATIONS
+from hsfs.core.data_source import DataSource
 from hsfs.core.feature_descriptive_statistics import FeatureDescriptiveStatistics
 from hsfs.engine import python, spark
 from hsfs.transformation_function import TransformationType
@@ -950,6 +951,53 @@ class TestFeatureGroup:
         mock_save_metadata.assert_called_once_with(
             fg, None, {"delta.enableChangeDataFeed": "true"}
         )
+
+    @staticmethod
+    def _group_asking_for_a_sink_on_s3():
+        connector = mock.MagicMock()
+        connector.type = storage_connector.StorageConnector.S3
+        return feature_group.FeatureGroup(
+            name="s3_customers",
+            version=1,
+            featurestore_id=99,
+            time_travel_format="DELTA",
+            primary_key=["id"],
+            foreign_key=[],
+            partition_key=[],
+            data_source=DataSource(storage_connector=connector, table="customers"),
+            sink_enabled=True,
+        )
+
+    def test_save_names_the_source_that_cannot_have_a_sink(self):
+        with pytest.warns(util.FeatureGroupWarning):
+            fg = self._group_asking_for_a_sink_on_s3()
+
+        with pytest.raises(FeatureStoreException) as e:
+            fg.save()
+
+        assert "Sink cannot be enabled for storage connector type 'S3'" in str(e.value)
+        assert "Supported connector types" in str(e.value)
+        # A source that supports a sink needs the feature list as well.
+        assert "Please provide a list of features" in str(e.value)
+
+    def test_a_sink_the_source_cannot_have_does_not_stop_a_save_with_features(
+        self, mocker
+    ):
+        with pytest.warns(
+            util.FeatureGroupWarning,
+            match="type 'S3'.* The feature group is created without a sink",
+        ):
+            fg = self._group_asking_for_a_sink_on_s3()
+        save_metadata = mocker.patch.object(
+            fg._feature_group_engine, "_save_feature_group_metadata"
+        )
+        with pytest.raises(FeatureStoreException):
+            fg.save()
+
+        fg.save([feature.Feature("id", type="bigint")])
+
+        assert not fg.sink_enabled
+        save_metadata.assert_called_once()
 
     def test_save_exception_empty_input(self):
         fg = feature_group.FeatureGroup(
