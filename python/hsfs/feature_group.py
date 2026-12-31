@@ -603,7 +603,7 @@ class FeatureGroupBase:
             On Glue the location of an existing catalog table wins over the path, so the same database and table name reach it.
             Another table name starts empty only with no `path` or an unused one, since a `path` you pass is used when the catalog has no table of that name.
             Hopsworks commit history, statistics and online data are not restored: `commit_details()` starts empty, and `as_of` and incremental reads fail until an insert registers a commit.
-            `insert()` upserts into the kept table, and `insert(overwrite=True)` deletes it with its history.
+            `insert()` upserts into the kept table, and `insert(overwrite=True)` replaces its rows. Where that empties the feature group first, the history goes too.
 
         Parameters:
             force: When True, delete the feature group even if feature views depend on it, leaving those feature views in place (degraded) rather than failing.
@@ -4733,12 +4733,22 @@ class FeatureGroup(FeatureGroupBase):
         Parameters:
             features: Features to be saved.
             overwrite:
-                Drop all data in the feature group before inserting new data.
+                Replace all data in the feature group with `features`.
                 This does not affect metadata.
+                A Delta feature group without a stream keeps its old rows until the new ones are in.
+                Its offline table changes in one commit, and its online table holds the old or the new row of each key meanwhile.
+                When the program ends in between, or a row cannot be encoded for the online store, some online keys can still be old.
+                When another program writes to the feature group at the same time, a row of it can be left in one store alone. The next overwrite sets both right.
+                An overwrite of an online table first reads its keys by SQL. A program that cannot reach the online store that way is refused, and nothing is changed.
+                The earlier versions of its table stay and count in the storage quota of the project, until `delta_vacuum` deletes their files.
+                From Spark, an overwrite of an online table first writes its rows to a temporary folder beside the table. It is refused in Spark Connect mode.
+                Any other feature group is emptied first and written afterwards. A program that ends in between leaves it empty.
             operation: Apache Hudi operation type `"insert"` or `"upsert"`.
             storage:
                 Overwrite default behaviour, write to offline storage only with `"offline"` or online only with `"online"`.
                 On a stream feature group the records reach both stores through the same Kafka topic, so the choice travels with them and selects which store ingests them: `"online"` does not start the offline materialization job, and `"offline"` does not run an online ingestion.
+                With `overwrite`, `"offline"` deletes the online rows too.
+                `"online"` leaves the offline rows as they are, and is refused for a feature group that is emptied first.
             write_options:
                 Additional write options as key-value pairs.
 
@@ -4934,10 +4944,21 @@ class FeatureGroup(FeatureGroupBase):
         Parameters:
             features: Features to be saved.
             overwrite:
-                Drop all data in the feature group before inserting new data.
+                Replace all data in the feature group with `features`.
                 This does not affect metadata.
+                A Delta feature group without a stream keeps its old rows until the new ones are in.
+                Its offline table changes in one commit, and its online table holds the old or the new row of each key meanwhile.
+                When the program ends in between, or a row cannot be encoded for the online store, some online keys can still be old.
+                When another program writes to the feature group at the same time, a row of it can be left in one store alone. The next overwrite sets both right.
+                An overwrite of an online table first reads its keys by SQL. A program that cannot reach the online store that way is refused, and nothing is changed.
+                The earlier versions of its table stay and count in the storage quota of the project, until `delta_vacuum` deletes their files.
+                From Spark, an overwrite of an online table first writes its rows to a temporary folder beside the table. It is refused in Spark Connect mode.
+                Any other feature group is emptied first and written afterwards. A program that ends in between leaves it empty.
             operation: Apache Hudi operation type `"insert"` or `"upsert"`.
-            storage: Overwrite default behaviour, write to offline storage only with `"offline"` or online only with `"online"`.
+            storage:
+                Overwrite default behaviour, write to offline storage only with `"offline"` or online only with `"online"`.
+                With `overwrite`, `"offline"` deletes the online rows too.
+                `"online"` leaves the offline rows as they are, and is refused for a feature group that is emptied first.
             write_options:
                 Additional write options as key-value pairs.
 

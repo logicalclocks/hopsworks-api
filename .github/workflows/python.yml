@@ -203,6 +203,14 @@ jobs:
       - name: Run Pytest suite
         run: pytest -n logical --dist worksteal python/tests
 
+      # Delta's own Spark writes, in one job only, which then fails rather than skips the cases that need its jar.
+      - name: Run the tests that need Delta in Spark
+        if: matrix.python-version == '3.13'
+        env:
+          HOPSWORKS_REQUIRE_DELTA_SPARK: "1"
+          PYSPARK_SUBMIT_ARGS: --packages org.apache.spark:spark-avro_2.13:4.1.1,io.delta:delta-spark_4.1_2.13:4.3.1 pyspark-shell
+        run: pytest python/tests/core/test_spark_overwrite.py
+
   native:
     name: Native Kafka encoder
     needs: lint_stylecheck

@@ -572,7 +572,11 @@ class VectorDbClient:
         return response
 
     @staticmethod
-    def _check_complete(response: dict[str, Any], index_name: str) -> None:
+    def _check_complete(
+        response: dict[str, Any],
+        index_name: str,
+        purpose: str = "tell the true nearest neighbors",
+    ) -> None:
         """Raise when a search response covers only some of the index, which OpenSearch reports without an error."""
         shards = response.get("_shards") or {}
         total = shards.get("total", 0)
@@ -585,7 +589,7 @@ class VectorDbClient:
                     if response.get("timed_out")
                     else f"reached {shards.get('successful')} of {total} shards"
                 )
-                + ", so it cannot tell the true nearest neighbors. "
+                + f", so it cannot {purpose}. "
                 "Retry when the index is healthy, or with a longer timeout in options."
             )
 
@@ -878,6 +882,7 @@ class VectorDbClient:
 
     # The subfield holding a string feature's whole value, which the backend maps beside its words.
     _EXACT_SUBFIELD = "keyword"
+    _KEYS_A_PAGE = 10_000
     # Each phrase is a clause of its own, and OpenSearch refuses a query of more than 1024 clauses.
     _MAX_PHRASES = 256
 
@@ -1216,6 +1221,54 @@ class VectorDbClient:
                 VectorDbClient._row(result, feature_group.columns) for result in results
             ]
         raise FeatureStoreException("Feature group does not have embedding.")
+
+    @staticmethod
+    def _key_pages(feature_group: hsfs.feature_group.FeatureGroup):
+        """The primary keys in the feature group's index, as Arrow tables of one page each.
+
+        A search answers with no more documents than the result window of the index, 10,000 by default, and says nothing of the others.
+        The pages of a composite aggregation go past it.
+        A string is grouped by its `keyword` subfield, so a key without one, indexed before the subfield existed or longer than it takes, is not in the pages.
+        """
+        import pyarrow as pa
+
+        index = feature_group.embedding_index
+        sources, dates = [], set()
+        for name in feature_group.primary_key:
+            field, kind = index.col_prefix + name, feature_group.get_feature(name).type
+            if kind.startswith(("string", "varchar", "char")):
+                field = f"{field}.{VectorDbClient._EXACT_SUBFIELD}"
+            elif kind in ("timestamp", "date"):
+                dates.add(name)
+            sources.append({name: {"terms": {"field": field}}})
+        composite = {"size": VectorDbClient._KEYS_A_PAGE, "sources": sources}
+        search = OpenSearchClientSingleton(
+            feature_store_id=feature_group.feature_store_id
+        )._search
+        while True:
+            answer = search(
+                body={
+                    "size": 0,
+                    "aggs": {"keys": {"composite": composite}},
+                },
+                index=index.index_name,
+            )
+            VectorDbClient._check_complete(
+                answer, index.index_name, "tell which keys are gone"
+            )
+            answer = answer["aggregations"]["keys"]
+            if not answer["buckets"]:
+                return
+            rows = [bucket["key"] for bucket in answer["buckets"]]
+            yield pa.table(
+                {
+                    name: pa.array([row[name] for row in rows]).cast(pa.timestamp("ms"))
+                    if name in dates
+                    else pa.array([row[name] for row in rows])
+                    for name in feature_group.primary_key
+                }
+            )
+            composite = {**composite, "after": answer["after_key"]}
 
     @staticmethod
     def _row(result: dict, features) -> list:

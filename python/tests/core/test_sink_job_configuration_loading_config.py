@@ -211,3 +211,20 @@ class TestLoadingConfig:
                 "initialValue": "100",
             },
         }
+
+    def test_what_a_full_load_may_leave_empty_goes_both_ways(self):
+        full = {"allowEmpty": True, "allowEmptyColumns": False}
+        read = sink_job_configuration.LoadingConfig.from_response_json(
+            {"loadingStrategy": "FULL_LOAD", "fullLoadConfig": full}
+        )
+        assert (read.allow_empty, read.allow_empty_columns) == (True, False)
+        assert full.items() <= read.to_dict()["fullLoadConfig"].items()
+        assert (
+            sink_job_configuration.LoadingConfig().to_dict()["fullLoadConfig"] is None
+        )
+        for given in full:
+            name = "allow_empty_columns" if "Columns" in given else "allow_empty"
+            with pytest.raises(ValueError, match="FULL_LOAD loading strategy only"):
+                sink_job_configuration.LoadingConfig(
+                    loading_strategy="INCREMENTAL_ID", **{name: True}
+                )

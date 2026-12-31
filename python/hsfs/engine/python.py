@@ -1519,6 +1519,18 @@ class Engine:
                 storage,
             )
 
+        stage = (offline_write_options or {}).get("stage")
+        if stage:
+            # One batch of a replace: FeatureGroupEngine._publish_replace writes them all to both stores.
+            delta_engine.DeltaEngine(
+                feature_store_id=feature_group.feature_store_id,
+                feature_store_name=feature_group.feature_store_name,
+                feature_group=feature_group,
+                spark_context=None,
+                spark_session=None,
+            )._stage_batch(dataframe, stage)
+            return None
+
         inserted = False
         if (
             storage in [None, "offline"]
@@ -2413,7 +2425,7 @@ class Engine:
         dataframe: pd.DataFrame | pl.DataFrame,
         offline_write_options: dict[str, Any],
         storage: str | None,
-    ) -> None:
+    ) -> dict[str, bytes]:
         """Produce `dataframe` to the online topic of `feature_group`.
 
         `storage` is the destination of the records: `"online"` when only OnlineFS is
@@ -2421,6 +2433,7 @@ class Engine:
         `None` when both are.
         It travels with every record as the Kafka storage header, except that a row the
         online store has no use for is marked `"offline"` individually.
+        Returns the headers, by which `_wait_for_online_ingestion` finds this write.
         """
         # Compute per-row online flags before building the Avro schema so the
         # marker never enters the writer and avoids column name mangling.
@@ -2534,14 +2547,15 @@ class Engine:
         kafka_engine._wait_for_online_ingestion(
             feature_group, headers, offline_write_options
         )
+        return headers
 
     def _delete_dataframe_kafka(
         self,
         feature_group: FeatureGroup | ExternalFeatureGroup,
         dataframe: pd.DataFrame | pl.DataFrame,
         offline_write_options: dict[str, Any],
-    ) -> None:
-        # Produce an online delete tombstone for every row in `dataframe`.
+    ) -> dict[str, bytes]:
+        # Produce an online delete tombstone for every row in `dataframe`, and return the headers as a write does.
         # Each message carries the row encoded against the feature group Avro
         # schema plus an `operation: delete` header; OnlineFS deletes the row by
         # primary key and ignores the values. `dataframe` needs to carry only the
@@ -2628,6 +2642,7 @@ class Engine:
         kafka_engine._wait_for_online_ingestion(
             feature_group, headers, offline_write_options
         )
+        return headers
 
     def _run_materialization_job(
         self,
