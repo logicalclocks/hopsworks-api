@@ -581,6 +581,27 @@ class TestExternalClient:
         assert fetch.call_count == 1
         assert (tmp_path / "certs" / "client_key.pem").read_text() == "key"
 
+    def test_a_key_that_was_written_in_part_is_fetched_again(self, mocker, tmp_path):
+        client = self._create_client(str(tmp_path / "certs"), mocker)
+        mocker.patch.object(client, "_get_credentials", return_value=self.CREDENTIALS)
+        write = client._write_pem_file
+        full = [True]
+
+        def write_pem_file(content, path, **mode):
+            cut_short = full[0] and path.endswith("client_key.pem")
+            write(content[:1] if cut_short else content, path, **mode)
+            if cut_short:
+                raise OSError("no space left")
+
+        mocker.patch.object(client, "_write_pem_file", side_effect=write_pem_file)
+
+        with pytest.raises(OSError, match="no space left"):
+            client._ensure_pem_files()
+        full[0] = False
+        client._ensure_pem_files()
+
+        assert (tmp_path / "certs" / "client_key.pem").read_text() == "key"
+
     def test_pem_files_next_to_the_key_stores_that_spark_was_started_with(
         self, mocker, tmp_path
     ):

@@ -179,7 +179,8 @@ class _FileEventEngine(_FileEventReader):
         self._ends: dict[int, int] = {}
         # Since when no event of the rule has come: None until Kafka lets this consumer read, which can take seconds.
         self._waiting_since: float | None = None
-        self._heard = 0.0
+        # How long Kafka has been asked since it returned a record of those before the ends.
+        self._silence = 0.0
 
     def _refresh(self) -> None:
         try:
@@ -195,7 +196,9 @@ class _FileEventEngine(_FileEventReader):
             consumer.subscribe([self._rule.topic], on_assign=self._on_assign)
             asked = time.monotonic()
             while True:
+                polled = time.monotonic()
                 message = consumer.poll(1.0 if timeout is None else min(1.0, timeout))
+                self._silence += time.monotonic() - polled
                 if message is not None and message.error():
                     if not message.error().retriable():
                         raise confluent_kafka.KafkaException(message.error())
@@ -206,11 +209,20 @@ class _FileEventEngine(_FileEventReader):
                         self._gap = True
                         self._forget(message.partition())
                     self._next[message.partition()] = message.offset() + 1
+                    if message.offset() < self._ends.get(message.partition(), 0):
+                        self._silence = 0.0
                 if self._gap:
                     self._gap = False
                     yield self._overflow()
                     self._waiting_since = time.time()
-                    self._heard = time.monotonic()
+                if (
+                    timeout is not None
+                    and self._silence > _SILENCE_S
+                    and self._has_unread()
+                ):
+                    raise TimeoutError(
+                        f"Kafka did not return the events in {self._rule.topic} for {_SILENCE_S} seconds."
+                    )
                 if message is None:
                     if timeout is None:
                         continue
@@ -219,12 +231,10 @@ class _FileEventEngine(_FileEventReader):
                             raise TimeoutError(
                                 f"Kafka did not let this program read {self._rule.topic}."
                             )
-                    elif self._has_unread():
-                        if time.monotonic() - self._heard > _SILENCE_S:
-                            raise TimeoutError(
-                                f"Kafka did not return the events in {self._rule.topic} for {_SILENCE_S} seconds."
-                            )
-                    elif time.time() - self._waiting_since >= timeout:
+                    elif (
+                        not self._has_unread()
+                        and time.time() - self._waiting_since >= timeout
+                    ):
                         return
                     continue
                 found = False
@@ -234,7 +244,6 @@ class _FileEventEngine(_FileEventReader):
                 # Another consumer of the group has the partition when the caller took too long, and reads the event again.
                 with contextlib.suppress(confluent_kafka.KafkaException):
                     consumer.store_offsets(message)
-                self._heard = time.monotonic()
                 if found:
                     self._waiting_since = time.time()
                 elif (
@@ -258,7 +267,7 @@ class _FileEventEngine(_FileEventReader):
             self._gap |= first > read
             self._next[partition.partition] = max(first, read)
             self._ends[partition.partition] = end
-        self._heard = time.monotonic()
+        self._silence = 0.0
         if self._waiting_since is None:
             self._waiting_since = time.time()
 

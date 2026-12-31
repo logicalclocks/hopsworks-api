@@ -227,7 +227,12 @@ class Client(base.Client):
     def _write_pem_files(self, credentials: dict) -> None:
         self._write_pem_file(credentials["caChain"], self._get_ca_chain_path())
         self._write_pem_file(credentials["clientCert"], self._get_client_cert_path())
-        self._write_pem_file(credentials["clientKey"], self._get_client_key_path())
+        try:
+            self._write_pem_file(credentials["clientKey"], self._get_client_key_path())
+        except OSError:
+            # Its presence tells _ensure_pem_files that all three are complete.
+            self._cleanup_file(self._get_client_key_path())
+            raise
 
     def _ensure_pem_files(self) -> None:
         """Fetches the certificates as PEM files unless they are there, also when several threads call it."""

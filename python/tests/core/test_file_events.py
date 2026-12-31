@@ -402,6 +402,31 @@ class TestWatch:
                 list(events)
         assert consumer.closed
 
+    def test_a_silent_partition_is_noticed_next_to_a_busy_one(self, mocker):
+        clock = [1000.0]
+        for name in ("time", "monotonic"):
+            mocker.patch.object(
+                file_event_engine.time, name, side_effect=lambda: clock[0]
+            )
+        others = [
+            _Message(_event(i, 1, rules=["other"]), partition=1, seconds=1000)
+            for i in range(50)
+        ]
+        events, consumer, _ = _watch(mocker, others, timeout=1)
+        # Partition 0 has a record that never comes.
+        consumer.get_watermark_offsets = lambda partition, timeout: (0, 1)
+        poll = consumer.poll
+
+        def slow_poll(timeout):
+            clock[0] += 10
+            return poll(timeout)
+
+        consumer.poll = slow_poll
+
+        with pytest.raises(TimeoutError, match="did not return"):
+            list(events)
+        assert len(consumer.stored) == 12
+
     def test_does_not_wait_for_a_partition_that_another_consumer_got(self, mocker):
         events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)])
         next(events)
@@ -607,7 +632,7 @@ class TestRules:
         engine.return_value._events.assert_called_once_with(3)
 
     @pytest.mark.parametrize(
-        "other", [{"_project_id": 120}, {"_host": "another.cluster"}]
+        "other", [{"_project_id": 120}, {"_host": "another.cluster"}, {"_port": 8443}]
     )
     def test_watch_ends_with_a_login_to_another_project(self, mocker, client, other):
         mocker.patch.object(DatasetApi, "_get_kafka_config", return_value={})
@@ -633,6 +658,19 @@ class TestRules:
         with pytest.raises(RuntimeError, match="demo"):
             next(watch)
         assert (walked, closed) == ([1], [1, 1])
+
+    def test_watch_ends_with_a_login_while_it_waits(self, mocker, client):
+        mocker.patch.object(DatasetApi, "_get_kafka_config", return_value={})
+
+        def events(timeout):
+            client._project_id = 120
+            yield "listed in the other project"
+
+        engine = mocker.patch.object(file_event_engine, "_FileEventEngine")
+        engine.return_value._events = events
+
+        with pytest.raises(RuntimeError, match="demo"):
+            next(DatasetApi().watch("pdfs"))
 
     @pytest.mark.parametrize("external", [True, False])
     def test_watch_outside_the_cluster_gets_the_certificates_first(

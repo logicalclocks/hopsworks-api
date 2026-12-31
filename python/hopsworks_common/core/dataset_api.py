@@ -1625,22 +1625,25 @@ class DatasetApi:
 
         def login() -> tuple[Any, ...]:
             _client = client._get_instance()
-            return _client._host, _client._project_id
+            return _client._host, _client._port, _client._project_id
 
         project = client._get_instance()._project_name
         first = login()
 
+        def check() -> None:
+            if login() != first:
+                raise RuntimeError(
+                    f"The program has logged in to another project since it began to read the events of {project}."
+                )
+
         def checked() -> Iterator[file_event.FileEvent]:
             with contextlib.closing(events):
-                while True:
-                    if login() != first:
-                        raise RuntimeError(
-                            f"The program has logged in to another project since it began to read the events of {project}."
-                        )
-                    event = next(events, None)
-                    if event is None:
-                        return
+                check()
+                for event in events:
+                    # Another thread can have logged in while this one waited for the event.
+                    check()
                     yield event
+                    check()
 
         return checked()
 
@@ -1714,7 +1717,7 @@ class DatasetApi:
         A job that writes into the directory of its own rule starts itself again and again, so let it write to another one.
 
         An alert says how many files were created, deleted and so on, and names the first ten.
-        The first one is sent within a few seconds of an event, and after an alert the callback waits a minute, so that the next one covers all that came in the meantime, up to 10000 events.
+        The first one is sent within a few seconds of an event, and after an alert the callback waits a minute, so that the next one covers all that came in the meantime.
 
         Example:
             ```python
@@ -1894,6 +1897,7 @@ class DatasetApi:
             ValueError: If the program was not started by a callback.
             ModuleNotFoundError: If `confluent-kafka` is not installed.
             RuntimeError: If the program logs in to another project while it reads the events.
+            TimeoutError: If Kafka does not return the events.
         """
         batch = file_event_engine._CallbackEventReader._batch()
         return self._until_another_login(
