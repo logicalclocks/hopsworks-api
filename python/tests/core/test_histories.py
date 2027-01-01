@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 
 import pandas as pd
 import pytest
@@ -185,6 +186,11 @@ class TestHelpers:
 @pytest.fixture(scope="module")
 def spark():
     sql = pytest.importorskip("pyspark.sql")
+    if os.name == "nt" or tuple(int(part) for part in pd.__version__.split(".")[:2]) < (
+        2,
+        2,
+    ):
+        pytest.skip("PySpark 4.1 needs pandas 2.2, and Spark tests skip Windows")
     session = sql.SparkSession.builder.master("local[2]").getOrCreate()
     session.conf.set("spark.sql.shuffle.partitions", "2")
     return session
