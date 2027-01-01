@@ -1976,7 +1976,11 @@ class TestNestedInferenceHelpers:
             ],
             {0: [{"r_name": "emea", "r_other": 1}]},
         )
-        server._inference_helper_col_name = ["tier", "r_name"]
+        server._inference_helper_col_name = ["tier", "r_name", "seen"]
+        server._feature_to_handle_if_rest = {"seen"}
+        server._return_feature_value_handlers = {
+            "seen": server._handle_timestamp_based_on_dtype
+        }
         server._untransformed_feature_vector_col_name = []
         server._which_client_and_ensure_initialised = lambda *args: "rest"
 
@@ -1984,13 +1988,17 @@ class TestNestedInferenceHelpers:
             RETURN_TYPE_FEATURE_VALUE_DICT = "dict"
 
             def _get_single_feature_vector(self, *args, **kwargs):
-                return {"tier": "gold", "r_name": None}
+                return {"tier": "gold", "r_name": None, "seen": "2026-01-02 03:04:05"}
 
             def _get_batch_feature_vectors(self, entries, **kwargs):
-                return [{"tier": "gold", "r_name": None} for _ in entries]
+                return [self._get_single_feature_vector() for _ in entries]
 
         server._rest_client_engine = _Engine()
-        expected = {"tier": "gold", "r_name": "emea"}
+        expected = {
+            "tier": "gold",
+            "r_name": "emea",
+            "seen": datetime(2026, 1, 2, 3, 4, 5),
+        }
         if batch:
             entries = [{"user_id": 1}, {"user_id": 2}]
             helpers = server._get_inference_helpers(entries, "dict", True, False)

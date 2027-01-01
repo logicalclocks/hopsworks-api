@@ -169,16 +169,6 @@ def _deadline(timeout: float | None) -> float | None:
     return None if timeout is None else time.monotonic() + timeout
 
 
-def _time_left(deadline: float | None) -> float | None:
-    """Seconds left before `deadline`, raising `TimeoutError` once it has passed."""
-    if deadline is None:
-        return None
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise TimeoutError("Online feature read took longer than its timeout")
-    return left
-
-
 def _close_sql_client_off_thread(
     sql_client: online_store_sql_engine.OnlineStoreSqlClient,
 ) -> None:
@@ -2334,7 +2324,10 @@ class VectorServer:
             return serving_vector
         try:
             outcomes = [
-                (spec, future.result(timeout=_time_left(deadline)))
+                (
+                    spec,
+                    future.result(timeout=online_store_sql_engine._time_left(deadline)),
+                )
                 for spec, future in pairs
             ]
         except concurrent.futures.TimeoutError:
@@ -2409,13 +2402,10 @@ class VectorServer:
     def _history_keys(
         self, statement, names: dict[str, str], entry: dict[str, Any]
     ) -> dict[str, Any]:
-        types = {
-            param.name: getattr(param, "type", None)
-            for param in statement.prepared_statement_parameters
-        }
         return {
             name: entity_key._feature_value(
-                self._entry_value(entry, key, statement), types.get(key)
+                self._entry_value(entry, key, statement),
+                self._ronsql_feature_type(statement, key),
             )
             for name, key in names.items()
         }
@@ -2718,7 +2708,9 @@ class VectorServer:
             statement, entry, template=template, now=now
         )
         return online_store_rest_client_api.OnlineStoreRestClientApi()._execute_ronsql(
-            query, statement.ronsql_database, timeout=_time_left(deadline)
+            query,
+            statement.ronsql_database,
+            timeout=online_store_sql_engine._time_left(deadline),
         )
 
     def _overlay_ronsql_collect_batch(
@@ -3024,7 +3016,9 @@ class VectorServer:
             statement, template, ", ".join(chunk), now=now
         )
         return online_store_rest_client_api.OnlineStoreRestClientApi()._execute_ronsql(
-            query, statement.ronsql_database, timeout=_time_left(deadline)
+            query,
+            statement.ronsql_database,
+            timeout=online_store_sql_engine._time_left(deadline),
         )
 
     @classmethod
@@ -3534,11 +3528,14 @@ class VectorServer:
             # iteration after a wait or an admission that ran out of time.
             while inflight or (failure is None and next_index < len(items)):
                 if not inflight:
-                    submit_while_possible(blocking=True, timeout=_time_left(deadline))
+                    submit_while_possible(
+                        blocking=True,
+                        timeout=online_store_sql_engine._time_left(deadline),
+                    )
                     continue
                 done, _ = concurrent.futures.wait(
                     inflight,
-                    timeout=_time_left(deadline),
+                    timeout=online_store_sql_engine._time_left(deadline),
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
                 for future in done:
@@ -3549,7 +3546,10 @@ class VectorServer:
                         if failure is None or index < failure[0]:
                             failure = (index, error)
                 if failure is None and done:
-                    submit_while_possible(blocking=True, timeout=_time_left(deadline))
+                    submit_while_possible(
+                        blocking=True,
+                        timeout=online_store_sql_engine._time_left(deadline),
+                    )
             if failure is not None:
                 raise failure[1]
             return results
@@ -3699,8 +3699,11 @@ class VectorServer:
                 return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
                 inference_helpers_only=True,
             )
+            helpers = self._overlay_nested_helpers([helpers], [entry])[0]
+            if helpers is not None:
+                self._apply_return_value_handlers(helpers, client=default_client)
             return self._handle_feature_vector_return_type(
-                self._overlay_nested_helpers([helpers], [entry])[0],
+                helpers,
                 batch=False,
                 inference_helper=True,
                 return_type=return_type,
@@ -3750,6 +3753,9 @@ class VectorServer:
                 inference_helpers_only=True,
             )
             batch_results = self._overlay_nested_helpers(batch_results, entries)
+            for helpers in batch_results:
+                if helpers is not None:
+                    self._apply_return_value_handlers(helpers, client=default_client)
         else:
             batch_results, serving_keys = (
                 self.sql_client._get_batch_inference_helper_vectors(entries)
@@ -4585,9 +4591,7 @@ class VectorServer:
                         f.type == "timestamp"
                         or (f.feature_group.id in self._skip_fg_ids and f.is_complex())
                     )
-                    and not (
-                        f.label or f.training_helper_column or f.inference_helper_column
-                    )
+                    and not (f.label or f.training_helper_column)
                 )
             }
         return self._feature_to_handle_if_rest
@@ -4600,12 +4604,7 @@ class VectorServer:
             self._feature_to_handle_if_sql = {
                 f.name
                 for f in self._features
-                if (
-                    f.is_complex()
-                    and not (
-                        f.label or f.training_helper_column or f.inference_helper_column
-                    )
-                )
+                if (f.is_complex() and not (f.label or f.training_helper_column))
             }
         return self._feature_to_handle_if_sql
 

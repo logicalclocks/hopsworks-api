@@ -106,6 +106,16 @@ def _utc_naive(value: Any) -> Any:
     return value
 
 
+def _time_left(deadline: float | None) -> float | None:
+    """Seconds left before `deadline`, raising `TimeoutError` once it has passed."""
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Online feature read took longer than its timeout")
+    return left
+
+
 async def _gather_or_cancel(*coroutines, timeout: float | None = None) -> list[Any]:
     """`asyncio.gather` that leaves nothing running when one of the reads fails or the timeout passes.
 
@@ -1141,11 +1151,18 @@ class OnlineStoreSqlClient:
             for name, sk in serving_keys.items()
         }
 
+    def _window_reference(self) -> datetime | None:
+        """The time the aggregation windows of a read end at, or None without any."""
+        if not self._aggregate_window_by_serving_index:
+            return None
+        return datetime.now(timezone.utc).replace(tzinfo=None)
+
     def _batch_statements(
         self,
         entries: list[dict[str, Any]],
         prepared_statement_objects: dict[int, sql.text],
         scan_statements: dict[int, sql.text] | None = None,
+        window_reference: datetime | None = None,
     ):
         """Bind the entries to the prepared statements this batch needs.
 
@@ -1170,11 +1187,8 @@ class OnlineStoreSqlClient:
         scan_executions = {}
         # one UTC reference for every aggregation window in this read, shared with
         # what the RonSQL path would substitute (naive UTC, microseconds preserved)
-        window_reference = (
-            datetime.now(timezone.utc).replace(tzinfo=None)
-            if self._aggregate_window_by_serving_index
-            else None
-        )
+        if window_reference is None:
+            window_reference = self._window_reference()
         # construct the list of entry values for binding to query
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(f"Parametrize prepared statements for {len(entries)} entries")
@@ -1526,11 +1540,17 @@ class OnlineStoreSqlClient:
         prepared_statement_objects: dict[int, sql.text],
         timeout: float | None = None,
         scan_statements: dict[int, sql.text] | None = None,
+        window_reference: datetime | None = None,
     ):
         """Execute prepared statements in parallel using aiomysql engine."""
         deadline = None if timeout is None else time.monotonic() + timeout
+        # shared with the entries that are asked for again
+        window_reference = window_reference or self._window_reference()
         batch_results, entry_values, prepared, scan_executions = self._batch_statements(
-            entries, prepared_statement_objects, scan_statements=scan_statements
+            entries,
+            prepared_statement_objects,
+            scan_statements=scan_statements,
+            window_reference=window_reference,
         )
         parallel_results, scan_results = (
             self._async_task_thread._submit(
@@ -1540,7 +1560,7 @@ class OnlineStoreSqlClient:
                     requires_connection_pool=True,
                     retry_on_connection_error=True,
                 ),
-                timeout=timeout,
+                timeout=_time_left(deadline),
             )
             if prepared or scan_executions
             else ({}, {})
@@ -1561,9 +1581,8 @@ class OnlineStoreSqlClient:
             again, _ = self._batch_vector_results(
                 [entries[i] for i in positions],
                 {index: prepared_statement_objects[index]},
-                timeout=None
-                if deadline is None
-                else max(deadline - time.monotonic(), 0),
+                timeout=_time_left(deadline),
+                window_reference=window_reference,
             )
             for i, vector in zip(positions, again, strict=True):
                 vectors[i].update(vector)
@@ -1574,6 +1593,7 @@ class OnlineStoreSqlClient:
         entries: list[dict[str, Any]],
         prepared_statement_objects: dict[int, sql.text],
         scan_statements: dict[int, sql.text] | None = None,
+        window_reference: datetime | None = None,
     ):
         """The same batch, awaited on the caller's own event loop.
 
@@ -1583,8 +1603,13 @@ class OnlineStoreSqlClient:
         not need that bridge: it awaits the statements itself, against a pool of its own,
         and several lookups are then genuinely in flight at once.
         """
+        # shared with the entries that are asked for again
+        window_reference = window_reference or self._window_reference()
         batch_results, entry_values, prepared, scan_executions = self._batch_statements(
-            entries, prepared_statement_objects, scan_statements=scan_statements
+            entries,
+            prepared_statement_objects,
+            scan_statements=scan_statements,
+            window_reference=window_reference,
         )
         parallel_results, scan_results = {}, {}
         if prepared or scan_executions:
@@ -1610,6 +1635,7 @@ class OnlineStoreSqlClient:
             again, _ = await self._batch_vector_results_async(
                 [entries[i] for i in positions],
                 {index: prepared_statement_objects[index]},
+                window_reference=window_reference,
             )
             for i, vector in zip(positions, again, strict=True):
                 vectors[i].update(vector)

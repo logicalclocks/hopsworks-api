@@ -16,13 +16,14 @@
 import asyncio
 import gc
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 from hsfs.client.exceptions import FeatureStoreException
 from hsfs.constructor.serving_prepared_statement import ServingPreparedStatement
+from hsfs.core import entity_key, online_store_sql_engine
 from hsfs.core.online_store_sql_engine import OnlineStoreSqlClient
 
 
@@ -920,6 +921,54 @@ class TestUnprefixedHistoryKey:
         assert engine._history_keys(
             0, engine._history_serving_keys(0), {"cc_num": 7}
         ) == ({"card_id": 7} if served else {})
+
+
+class TestWindowOfARepeatedRead:
+    def test_both_reads_have_the_same_window(self):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {0: [_ServingKey("k")]}
+        engine._key_types_by_serving_index = {0: {"k": "string"}}
+        engine._prefix_by_serving_index = {0: None}
+        engine._aggregate_names_by_serving_index = {0: ["count"]}
+        engine._aggregate_window_by_serving_index = {0: 60}
+        engine._async_task_thread = _FakeTaskThread({0: [{"k": "x", "count": 1}]})
+        engine._batch_vector_results([{"k": "x"}, {"k": "X"}], {0: "stmt"})
+
+        first, second = (
+            call[1][0][engine.WINDOW_BOUND_PARAM]
+            for call in engine._async_task_thread.calls
+        )
+        assert first == second
+
+
+class TestDeadlineOfARead:
+    def test_without_a_timeout(self):
+        assert online_store_sql_engine._time_left(None) is None
+
+    def test_what_is_left(self, monkeypatch):
+        monkeypatch.setattr(online_store_sql_engine.time, "monotonic", lambda: 3.0)
+        assert online_store_sql_engine._time_left(5.0) == 2.0
+        with pytest.raises(TimeoutError):
+            online_store_sql_engine._time_left(3.0)
+
+
+@pytest.mark.parametrize(
+    ("value", "feature_type", "expected"),
+    [
+        ("7", "bigint", 7),
+        ("2026-01-02 03:04:05", "timestamp", datetime(2026, 1, 2, 3, 4, 5)),
+        ("2026-01-02", "date", date(2026, 1, 2)),
+        (date(2026, 1, 2), "date", date(2026, 1, 2)),
+        ("2026-1-2", "date", "2026-1-2"),
+        ("x", "bigint", "x"),
+        (None, "bigint", None),
+        ("7", None, "7"),
+    ],
+)
+def test_an_entry_value_as_the_store_returns_it(value, feature_type, expected):
+    actual = entity_key._feature_value(value, feature_type)
+    assert actual == expected
+    assert type(actual) is type(expected)
 
 
 class TestHistoryKeyType:

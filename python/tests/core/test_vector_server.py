@@ -1444,3 +1444,13 @@ class TestBatchLoggingMetaData:
         meta = captured["meta"]
         assert meta.request_parameters == [{"now": 5}, {"now": 5}]
         assert len(meta.request_parameters) == len(meta.serving_keys) == len(entries)
+
+
+def test_rest_decodes_the_timestamp_of_an_inference_helper():
+    feature = TrainingDatasetFeature(name="seen", type="timestamp")
+    feature.inference_helper_column = True
+    server = VectorServer.__new__(VectorServer)
+    server._features = [feature]
+    server._skip_fg_ids = set()
+    server._feature_to_handle_if_rest = None
+    assert server.feature_to_handle_if_rest == {"seen"}

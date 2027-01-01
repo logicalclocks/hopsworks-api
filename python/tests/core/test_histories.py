@@ -116,6 +116,17 @@ class TestCollectedFeature:
             EXPECTED[0] if i == row else EXPECTED[i % 2] for i in range(4)
         ]
 
+    @pytest.mark.parametrize(
+        "missing", [None, float("nan"), np.float32("nan"), pd.NaT, pd.NA]
+    )
+    def test_a_missing_cell_does_not_stop_the_conversion(self, function, missing):
+        column = _histories._to_pandas(TABLE)["c"]
+        column = pd.concat([pd.Series([missing], dtype=object), column])
+
+        cells = _histories._hopsworks_list_histories(column).tolist()
+
+        assert [type(cell) for cell in cells[1:]] == [list, list]
+
     @pytest.mark.skipif(not HAS_POLARS, reason="polars is not installed")
     def test_polars(self, function):
         import polars as pl

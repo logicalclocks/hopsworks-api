@@ -104,7 +104,13 @@ def _feature_value(value: Any, feature_type: str | None) -> Any:
     """An entry's value for a key as the online store returns it: 7 for the "7" that selects a BIGINT of 7."""
     if value is None:
         return None
-    with contextlib.suppress(FeatureStoreException):
+    base_type = (feature_type or "").split("(")[0].strip().lower()
+    with contextlib.suppress(FeatureStoreException, ValueError):
+        if base_type in ("timestamp", "datetime"):
+            return _entity_key(value, feature_type)
+        if base_type == "date":
+            key = _entity_key(value, feature_type)
+            return key.date() if isinstance(key, datetime) else value
         return _coerce_for_feature_type(value, feature_type)
     return value
 

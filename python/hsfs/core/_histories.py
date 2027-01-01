@@ -41,6 +41,11 @@ def _hopsworks_list_histories(column):
             if type(cell).__name__ == "ndarray" and cell.dtype == object:
                 arrays = True
             elif type(cell) is not list:
+                # a missing value: pandas.NA, or a NaN or NaT, which differs from itself
+                if type(cell).__name__ == "NAType" or (
+                    not hasattr(cell, "__len__") and cell != cell
+                ):
+                    continue
                 return column
             if len(cell) and not isinstance(cell[0], dict):
                 return column
