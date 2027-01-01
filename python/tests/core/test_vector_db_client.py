@@ -20,6 +20,7 @@ import math
 import time
 import weakref
 from datetime import datetime
+from enum import Enum
 from unittest import mock
 from unittest.mock import MagicMock
 
@@ -30,6 +31,7 @@ from hopsworks_common.core.opensearch import (
 )
 from hopsworks_common.util import _convert_event_time_to_timestamp
 from hsfs.client.exceptions import FeatureStoreException, VectorDatabaseException
+from hsfs.constructor.filter import Filter
 from hsfs.core import vector_db_client
 from hsfs.embedding import EmbeddingIndex
 from hsfs.feature import Feature
@@ -866,6 +868,55 @@ class TestVectorDbClient:
         }
 
     @pytest.mark.parametrize(
+        ("engine", "filtered", "exact", "warned"),
+        [
+            ("nmslib", True, False, True),
+            ("nmslib", False, False, False),
+            ("nmslib", True, True, False),
+            ("faiss", True, False, False),
+        ],
+    )
+    def test_find_neighbors_warns_when_a_filter_can_hide_rows(
+        self, caplog, engine, filtered, exact, warned
+    ):
+        self.mock_os_wrapper._get_field_mapping.return_value = self._field_mapping(
+            "f2", engine
+        )
+
+        with caplog.at_level("WARNING"):
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0],
+                feature=self.f2,
+                k=5,
+                filter=self.f3 > 10 if filtered else None,
+                exact=exact,
+            )
+
+        assert ("Use exact=True" in caplog.text) == warned
+
+    @pytest.mark.parametrize(
+        ("answer", "warning"),
+        [
+            ({"timed_out": True}, "timed out"),
+            (
+                {"_shards": {"total": 3, "successful": 2, "failed": 1}},
+                "reached 2 of 3 shards",
+            ),
+            ({"_shards": {"total": 3, "successful": 3, "failed": 0}}, None),
+        ],
+    )
+    def test_find_neighbors_warns_when_part_of_the_index_is_missing(
+        self, caplog, answer, warning
+    ):
+        self.mock_os_wrapper._search.side_effect = None
+        self.mock_os_wrapper._search.return_value = {"hits": {"hits": []}, **answer}
+
+        with caplog.at_level("WARNING"):
+            assert self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2) == []
+
+        assert (warning in caplog.text) if warning else not caplog.text
+
+    @pytest.mark.parametrize(
         "lookup, mapping_reads",
         [
             # Refused or missing, which the wrapper answers with None: remembered, so the mapping is read once.
@@ -920,6 +971,62 @@ class TestVectorDbClient:
         assert self.target._supports_knn_filter(
             self.mock_os_wrapper, 99, index, "11_emb"
         )
+
+    def test_find_neighbors_reads_the_engine_again_after_a_while(self):
+        index = "2249__embedding_default_embedding"
+        self.mock_os_wrapper._get_field_mapping.side_effect = [
+            self._field_mapping("f2", "nmslib"),
+            # The index was rebuilt.
+            self._field_mapping("f2", "faiss"),
+        ]
+
+        def search():
+            self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+            return self._knn_shape(
+                self.mock_os_wrapper._search.call_args.kwargs["body"]
+            )[0]
+
+        assert [search(), search()] == ["outside", "outside"]
+        vector_db_client.VectorDbClient._knn_filter_refused_until[self.mock_os_wrapper][
+            99, index, "f2"
+        ] = time.monotonic() - 1
+        assert [search(), search()] == ["inside", "inside"]
+        assert self.mock_os_wrapper._get_field_mapping.call_count == 2
+        # Or a search that finds few would still warn that the filter is applied after it.
+        assert not vector_db_client.VectorDbClient._knn_filter_refused_until[
+            self.mock_os_wrapper
+        ]
+
+    @pytest.mark.parametrize(
+        ("answer", "reads"),
+        [
+            # A mapping that the user may not read is not asked for again in the next minutes.
+            (None, 2),
+            (TransportError(503, "unavailable"), 3),
+            ({}, 3),
+        ],
+    )
+    def test_find_neighbors_keeps_the_filter_outside_while_the_mapping_cannot_be_read(
+        self, answer, reads
+    ):
+        self.mock_os_wrapper._get_field_mapping.side_effect = [
+            self._field_mapping("f2", "nmslib"),
+            answer,
+            answer,
+        ]
+
+        def search():
+            self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+            return self._knn_shape(
+                self.mock_os_wrapper._search.call_args.kwargs["body"]
+            )[0]
+
+        assert search() == "outside"
+        vector_db_client.VectorDbClient._knn_filter_refused_until[self.mock_os_wrapper][
+            99, "2249__embedding_default_embedding", "f2"
+        ] = time.monotonic() - 1
+        assert [search(), search()] == ["outside", "outside"]
+        assert self.mock_os_wrapper._get_field_mapping.call_count == reads
 
     @pytest.mark.parametrize("engines", [("nmslib", "faiss"), ("faiss", "nmslib")])
     def test_find_neighbors_mapping_cache_is_scoped_to_client(self, mocker, engines):
@@ -1304,7 +1411,10 @@ class TestVectorDbClient:
             self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
 
         assert client.search.call_count == 1
-        assert vector_db_client.VectorDbClient._knn_filter_refused_until == {}
+        # The engine alone keeps the filter outside.
+        assert bool(vector_db_client.VectorDbClient._knn_filter_refused_until) is (
+            engine == "nmslib"
+        )
 
     def test_convert_to_pandas_type_timestamp_keeps_milliseconds(self):
         # OpenSearch stores timestamps as epoch ms; sub-second precision must
@@ -1799,6 +1909,8 @@ class TestBatchedEmbeddingReads:
     sequential reads before the online store was touched at all.
     """
 
+    schema = [Feature("col", type="string")]
+
     def _client(self, mocker, hits_per_entry):
         client = vector_db_client.VectorDbClient.__new__(
             vector_db_client.VectorDbClient
@@ -1827,39 +1939,87 @@ class TestBatchedEmbeddingReads:
     def test_one_request_carries_every_entry(self, mocker):
         client, opensearch, searches = self._client(
             mocker,
-            [[{"_source": {"vdb_col": 1}}], [{"_source": {"vdb_col": 2}}]],
+            [[{"_source": {"vdb_col": "a"}}], [{"_source": {"vdb_col": "b"}}]],
         )
 
         results = client._read_many(
-            1, ["col"], [{"col": "a"}, {"col": "b"}], index_name="idx"
+            1, self.schema, [{"col": "a"}, {"col": "b"}], index_name="idx"
         )
 
-        assert results == [[{"col": 1}], [{"col": 2}]]
+        assert results == [[{"col": "a"}], [{"col": "b"}]]
         assert opensearch._multi_search.call_count == 1
-        # a header and a body per entry, and the query is the same match query
+        # a header and a body per entry
         assert len(searches["body"]) == 4
         assert searches["body"][0] == {"index": "idx"}
         assert searches["body"][1]["query"] == {
-            "bool": {"must": [{"match": {"vdb_col": "a"}}]}
+            "bool": {
+                "must": [
+                    client._convert_string_filter("vdb_col", Filter.EQ, "a"),
+                ]
+            }
         }
 
-    def test_an_entry_that_matched_nothing_keeps_its_place(self, mocker):
-        client, _, _ = self._client(mocker, [[], [{"_source": {"vdb_col": 2}}]])
-
-        results = client._read_many(
-            1, ["col"], [{"col": "a"}, {"col": "b"}], index_name="idx"
+    def test_a_longer_key_with_the_same_words_is_not_the_row_asked_for(self, mocker):
+        # What an index without the `keyword` subfield answers for the key `customer`.
+        client, _, _ = self._client(
+            mocker,
+            [
+                [
+                    {"_source": {"vdb_col": "customer west"}},
+                    {"_source": {"vdb_col": "customer"}},
+                ],
+                [{"_source": {"vdb_col": "Customer"}}],
+            ],
         )
 
-        assert results == [[], [{"col": 2}]]
+        results = client._read_many(
+            1,
+            self.schema,
+            [{"col": "customer"}, {"col": "customer"}],
+            index_name="idx",
+        )
+
+        assert results == [[{"col": "customer"}], []]
+
+    def test_a_number_given_for_a_string_key_is_compared_as_text(self, mocker):
+        client, _, _ = self._client(
+            mocker,
+            [[{"_source": {"vdb_col": "123-west"}}, {"_source": {"vdb_col": "123"}}]],
+        )
+
+        results = client._read_many(1, self.schema, [{"col": 123}], index_name="idx")
+
+        assert results == [[{"col": "123"}]]
+
+    def test_a_string_enum_is_compared_by_its_value(self, mocker):
+        class Region(str, Enum):
+            WEST = "west"
+
+        client, _, _ = self._client(mocker, [[{"_source": {"vdb_col": "west"}}]])
+
+        results = client._read_many(
+            1, self.schema, [{"col": Region.WEST}], index_name="idx"
+        )
+
+        assert results == [[{"col": "west"}]]
+
+    def test_an_entry_that_matched_nothing_keeps_its_place(self, mocker):
+        client, _, _ = self._client(mocker, [[], [{"_source": {"vdb_col": "b"}}]])
+
+        results = client._read_many(
+            1, self.schema, [{"col": "a"}, {"col": "b"}], index_name="idx"
+        )
+
+        assert results == [[], [{"col": "b"}]]
 
     def test_no_entries_is_no_request(self, mocker):
         client, opensearch, _ = self._client(mocker, [])
 
-        assert client._read_many(1, ["col"], [], index_name="idx") == []
+        assert client._read_many(1, self.schema, [], index_name="idx") == []
         opensearch._multi_search.assert_not_called()
 
     def test_a_feature_group_without_an_embedding_is_refused(self, mocker):
         client, _, _ = self._client(mocker, [])
 
         with pytest.raises(FeatureStoreException, match="does not have embedding"):
-            client._read_many(99, ["col"], [{"col": "a"}], index_name="idx")
+            client._read_many(99, self.schema, [{"col": "a"}], index_name="idx")

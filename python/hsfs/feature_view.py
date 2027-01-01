@@ -1112,10 +1112,14 @@ class FeatureView:
 
         Example:
             ```python
-            vector = await feature_view.get_feature_vector_async(entry={"id": 1})
+            vector = await feature_view.get_feature_vector_async(serving_keys={"id": 1})
             ```
         """
-        entry = kwargs.pop("entry", None)
+        entry = self._resolve_serving_keys(
+            kwargs.pop("serving_keys", None),
+            kwargs.pop("entry", None),
+            "get_feature_vector_async",
+        )
         external = kwargs.pop("external", None)
         force_rest_client = kwargs.get("force_rest_client", False)
         if not self._vector_server._serving_initialized:
@@ -1148,10 +1152,14 @@ class FeatureView:
 
         Example:
             ```python
-            vectors = await feature_view.get_feature_vectors_async(entry=[{"id": 1}, {"id": 2}])
+            vectors = await feature_view.get_feature_vectors_async(serving_keys=[{"id": 1}, {"id": 2}])
             ```
         """
-        entry = kwargs.pop("entry", None)
+        entry = self._resolve_serving_keys(
+            kwargs.pop("serving_keys", None),
+            kwargs.pop("entry", None),
+            "get_feature_vectors_async",
+        )
         external = kwargs.pop("external", None)
         force_rest_client = kwargs.get("force_rest_client", False)
         if not self._vector_server._serving_initialized:

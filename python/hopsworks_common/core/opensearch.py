@@ -395,6 +395,14 @@ class ProjectOpenSearchClient:
             current = self._opensearch_client
             if failed_client is not None and current is not failed_client:
                 return None
+            instance = OpenSearchClientSingleton._get_instance()
+            if failed_client is not None and instance is not None:
+                # The connector can have another host or password by now.
+                # Before another thread can create the next client from what was cached.
+                with instance._cache_lock:
+                    instance._federated_connector_cache.pop(
+                        f"fs_{self._feature_store_id}", None
+                    )
             self._opensearch_client = None
             return current
 
@@ -527,17 +535,24 @@ class OpenSearchClientSingleton:
     DEFAULT_CLUSTER_CACHE_KEY = "default"
 
     def __new__(cls, feature_store_id: int = None):
-        if not cls._instance:
-            with cls._cache_lock if hasattr(cls, "_cache_lock") else threading.RLock():
-                if not cls._instance:  # Double-check locking
-                    cls._instance = super().__new__(cls)
-                    cls._instance._cache_lock = threading.RLock()
-                    cls._instance._default_opensearch_client = None
-                    cls._instance._federated_connector_cache = {}
-                    cls._instance._opensearch_api = OpenSearchApi()
+        # A logout in another thread can take cls._instance away at any time.
+        instance = cls._instance
+        if instance is None:
+            with cls._cache_lock:
+                instance = cls._instance
+                if instance is None:
+                    instance = super().__new__(cls)
+                    instance._cache_lock = threading.RLock()
+                    instance._default_opensearch_client = None
+                    instance._federated_connector_cache = {}
+                    # Not shared, or a lookup that a logout overtakes gets the client of the next login.
+                    instance._wrapper_cache = {}
+                    instance._opensearch_api = OpenSearchApi()
+                    # Last: other threads use it from here on without the lock.
+                    cls._instance = instance
 
         # Return a ProjectOpenSearchClient wrapper for the requested feature_store_id
-        return cls._instance._get_client_wrapper(feature_store_id)
+        return instance._get_client_wrapper(feature_store_id)
 
     def _get_client_wrapper(self, feature_store_id: int = None):
         """Get or create a ProjectOpenSearchClient wrapper for the given feature_store_id."""

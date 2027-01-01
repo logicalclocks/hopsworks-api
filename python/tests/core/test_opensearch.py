@@ -15,6 +15,7 @@
 #
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -619,6 +620,75 @@ class TestClientLifecycle:
         assert self.opensearch_cls.call_count == 1
         assert all(client is clients[0] for client in clients)
 
+    def test_concurrent_first_use_gets_a_complete_instance(self, mocker):
+        OpenSearchClientSingleton._instance = None
+
+        class SlowOpenSearchApi:
+            def __init__(self):
+                time.sleep(0.05)
+
+            def get_default_py_config(self):
+                return {}
+
+            def _get_authorization_token(self, feature_store_id):
+                return "token"
+
+        mocker.patch(
+            "hopsworks_common.core.opensearch.OpenSearchApi", SlowOpenSearchApi
+        )
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._get",
+            return_value=None,
+        )
+
+        with ThreadPoolExecutor(8) as threads:
+            wrappers = list(threads.map(OpenSearchClientSingleton, [7] * 8))
+
+        assert all(wrapper is wrappers[0] for wrapper in wrappers)
+
+    def test_refresh_reads_the_connector_again(self, mocker, instance):
+        from hsfs.storage_connector import OpenSearchConnector
+
+        connector = MagicMock(spec=OpenSearchConnector)
+        connector.connector_options.side_effect = [{"hosts": "old"}, {"hosts": "new"}]
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._get",
+            return_value=connector,
+        )
+        target = OpenSearchClientSingleton(7)
+        failed = target._opensearch_client
+
+        target._refresh_opensearch_connection(failed)
+        # A request that failed on the same client, finishing later.
+        target._refresh_opensearch_connection(failed)
+
+        assert [c.kwargs["hosts"] for c in self.opensearch_cls.call_args_list] == [
+            "old",
+            "new",
+        ]
+
+    def test_refresh_forgets_the_connector_before_the_client(self, mocker, instance):
+        # Another thread can create the next client as soon as the failed one is gone.
+        mocker.patch(
+            "hsfs.core.storage_connector_api.StorageConnectorApi._get",
+            return_value=None,
+        )
+        target = OpenSearchClientSingleton(7)
+        target._is_cluster_client = False
+        instance._federated_connector_cache["fs_7"] = "old"
+        seen = []
+
+        class Watched(type(target)):
+            def __setattr__(self, name, value):
+                if name == "_opensearch_client" and value is None:
+                    seen.append("fs_7" in instance._federated_connector_cache)
+                super().__setattr__(name, value)
+
+        target.__class__ = Watched
+        target._detach_client(target._opensearch_client)
+
+        assert seen == [False]
+
     def test_second_refresh_of_the_cluster_client_keeps_its_replacement(
         self, mocker, instance
     ):
@@ -807,6 +877,24 @@ class TestClientLifecycle:
             target._get_opensearch_client()
 
         create.assert_not_called()
+
+    def test_lookup_that_a_logout_overtakes_gets_no_client_of_the_next_login(
+        self, mocker
+    ):
+        mocker.patch.object(
+            OpenSearchClientSingleton,
+            "_get_or_create_opensearch_client",
+            return_value=(False, MagicMock(name="client")),
+        )
+        OpenSearchClientSingleton._instance = None
+        OpenSearchClientSingleton(feature_store_id=7)
+        before = OpenSearchClientSingleton._instance
+
+        OpenSearchClientSingleton._close_all()
+        OpenSearchClientSingleton(feature_store_id=7)
+
+        with pytest.raises(FeatureStoreException, match="closed"):
+            before._get_client_wrapper(7)
 
     def test_lookup_while_logout_closes_a_client_creates_nothing(
         self, mocker, instance
