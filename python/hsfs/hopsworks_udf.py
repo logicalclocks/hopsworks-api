@@ -980,7 +980,7 @@ class HopsworksUdf:
 {convert_timstamp_function}
 {_histories._LIST_HISTORIES_SOURCE}
 def renaming_wrapper(*{self._arguments}):
-    {self._arguments} = tuple(_hopsworks_list_histories(a) for a in {self._arguments})
+    {self._arguments} = tuple(_hopsworks_list_histories(a, i in _history_arguments) for i, a in enumerate({self._arguments}))
     context = _transformation_context()
     {self._formatted_function_source}
     df = {self.function_name}(*{self._arguments})
@@ -1000,7 +1000,7 @@ def renaming_wrapper(*{self._arguments}):
 {convert_timstamp_function}
 {_histories._LIST_HISTORIES_SOURCE}
 def renaming_wrapper(*{self._arguments}):
-    {self._arguments} = tuple(_hopsworks_list_histories(a) for a in {self._arguments})
+    {self._arguments} = tuple(_hopsworks_list_histories(a, i in _history_arguments) for i, a in enumerate({self._arguments}))
     context = _transformation_context()
     {self._formatted_function_source}
     df = {self.function_name}(*{self._arguments})
@@ -1016,7 +1016,8 @@ def renaming_wrapper(*{self._arguments}):
 
         # Inject required parameter to scope
         scope = self._prepare_transformation_function_scope(
-            _date_time_output_columns=date_time_output_columns
+            _date_time_output_columns=date_time_output_columns,
+            _history_arguments=(),
         )
 
         exec(code, scope)
@@ -1211,7 +1212,10 @@ def arrow_wrapper(*{self._arguments}):
         self._return_types_tuple = None
 
     def _get_udf(
-        self, online: bool = False, engine_type: str | None = None
+        self,
+        online: bool = False,
+        engine_type: str | None = None,
+        history_arguments: tuple[int, ...] = (),
     ) -> Callable:
         """Return a callable wrapper matching the current engine and execution mode.
 
@@ -1256,6 +1260,7 @@ def arrow_wrapper(*{self._arguments}):
             engine_type: Override the engine type instead of auto-detecting it.
                 Accepted values are `"spark"`, `"python"`, and `"training"`.
                 When `None`, the engine type is resolved via `engine._get_type()`.
+            history_arguments: The positions of the arguments that are arrays of structs, for a Spark pandas UDF.
 
         Returns:
             A callable that applies this UDF to a dataframe or row input,
@@ -1309,6 +1314,7 @@ def arrow_wrapper(*{self._arguments}):
             from pyspark.sql.functions import pandas_udf
 
             wrapper_fn, scope = self._pandas_udf_wrapper()
+            scope["_history_arguments"] = history_arguments
             scope["_transformation_context"] = _fixed_context(
                 self.transformation_context
             )

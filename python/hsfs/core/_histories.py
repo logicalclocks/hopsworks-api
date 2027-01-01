@@ -27,8 +27,11 @@ if TYPE_CHECKING:
 
 
 # The source of these two goes into the wrappers Spark ships to its workers, where hsfs may be missing, so they use nothing from this module, not even annotations.
-def _hopsworks_list_histories(column):
-    """The pandas Series `column` with every array of structs as a list of dictionaries; any other Series unchanged."""
+def _hopsworks_list_histories(column, history=False):
+    """The pandas Series `column` with every array of structs as a list of dictionaries; any other Series unchanged.
+
+    Spark passes an empty array of structs as an empty array of floats, so a column of only empty arrays is converted when `history` says that it holds structs.
+    """
     dtype = str(getattr(column, "dtype", None))
     if dtype.startswith(("list<", "large_list<")) and "struct<" in dtype:
         cells = column.array.__arrow_array__().to_pylist()
@@ -38,8 +41,10 @@ def _hopsworks_list_histories(column):
         for cell in column:
             if cell is None:
                 continue
-            if type(cell).__name__ == "ndarray" and cell.dtype == object:
-                arrays = True
+            if type(cell).__name__ == "ndarray" and (
+                cell.dtype == object or not len(cell)
+            ):
+                arrays = arrays or history or cell.dtype == object
             elif type(cell) is not list:
                 # a missing value: pandas.NA, or a NaN or NaT, which differs from itself
                 if type(cell).__name__ == "NAType" or (

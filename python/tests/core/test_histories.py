@@ -154,6 +154,45 @@ class TestHelpers:
         assert _histories._hopsworks_row_dicts([1.0]) == [1.0]
 
 
+@pytest.fixture(scope="module")
+def spark():
+    sql = pytest.importorskip("pyspark.sql")
+    session = sql.SparkSession.builder.master("local[2]").getOrCreate()
+    session.conf.set("spark.sql.shuffle.partitions", "2")
+    return session
+
+
+@pytest.mark.parametrize("function", [describe, describe_pandas])
+@pytest.mark.parametrize("partitions", [1, 2])
+def test_spark(spark, function, partitions):
+    # with two partitions, one batch has only the empty history
+    from hsfs.engine import spark as spark_engine
+
+    data = spark.createDataFrame(
+        [(0, [(BIG, True)]), (1, [])],
+        "id int, c array<struct<cnt:bigint,flag:boolean>>",
+    ).repartitionByRange(partitions, "id")
+    engine._set_instance(engine=spark_engine.Engine(), engine_type="spark")
+
+    result = _run(function, data)
+
+    rows = sorted(result.select("out").collect())
+    assert sorted(row["out"] for row in rows) == sorted(EXPECTED)
+
+
+def test_empty_arrays_of_numbers_on_spark(spark):
+    from hsfs.engine import spark as spark_engine
+
+    @udf(str, mode="pandas")
+    def kind(c):
+        return c.apply(lambda v: type(v).__name__)
+
+    data = spark.createDataFrame([([],)], "c array<double>")
+    engine._set_instance(engine=spark_engine.Engine(), engine_type="spark")
+
+    assert _run(kind, data).first()["out"] == "ndarray"
+
+
 def test_a_boolean_input_is_a_boolean_online():
     @udf(str, mode="python")
     def text(f):
