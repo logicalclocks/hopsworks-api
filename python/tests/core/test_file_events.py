@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import confluent_kafka
 import pytest
+import requests
 from hopsworks_common import file_event
 from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core import file_event_engine
@@ -95,6 +96,10 @@ class _Message:
         return self._error
 
 
+def _error(code):
+    return confluent_kafka.KafkaError(code)
+
+
 class _Consumer:
     """A consumer that is given one partition with the messages, and then nothing more."""
 
@@ -122,7 +127,7 @@ class _Consumer:
 
     def committed(self, partitions, timeout):
         return [
-            SimpleNamespace(partition=p.partition, offset=self._committed)
+            SimpleNamespace(partition=p.partition, offset=self._committed, error=None)
             for p in partitions
         ]
 
@@ -136,7 +141,10 @@ class _Consumer:
             [self._first, self._committed, *(o + 1 for o in offsets)]
         )
 
-    def store_offsets(self, message):
+    def store_offsets(self, message=None, offsets=None):
+        if offsets is not None:
+            self.stored.append({o.partition: o.offset for o in offsets})
+            return
         value = message._value
         self.stored.append(value["id"] if isinstance(value, dict) else value)
 
@@ -165,10 +173,15 @@ def _watch(mocker, messages, suffix=".pdf", tree=(), timeout=0, now=None, **cons
     return engine._events(timeout=timeout), fake, walk
 
 
-def _rest_error(mocker, status):
-    response = mocker.Mock(status_code=status, reason="", content=b"{}")
-    response.json.return_value = {"errorCode": 110008}
+def _rest_error(mocker, status, body=b'{"errorCode": 110008}'):
+    response = mocker.Mock(status_code=status, reason="", content=body)
+    response.json.side_effect = lambda: json.loads(body)
     return RestAPIError("url", response)
+
+
+def _gone(mocker, code):
+    """What Hopsworks answers for something that does not exist, or with another code for a request it cannot do."""
+    return _rest_error(mocker, 400, json.dumps({"errorCode": code}).encode())
 
 
 class TestWatch:
@@ -195,10 +208,11 @@ class TestWatch:
                 return self._value
 
         others = [Other(v) for v in (None, b"", b"\x00\x01", b"7", b'{"id": 1}')]
-        events, consumer, _ = _watch(mocker, [*others, _event(1, 1)])
+        no_path = _event(2, 1, type="moved_to", is_dir=True, path=None)
+        events, consumer, _ = _watch(mocker, [*others, no_path, _event(1, 1)])
 
         assert [e.id for e in events] == ["1-1"]
-        assert len(consumer.stored) == 6
+        assert len(consumer.stored) == 7
 
     def test_event_is_read_when_the_next_one_is_asked_for(self, mocker):
         events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)])
@@ -219,6 +233,18 @@ class TestWatch:
 
         assert [e.id for e in events] == ["1-3", "1-4", "1-5", "1-6", "2-1"]
         assert len(consumer.stored) == 7
+
+    def test_an_event_that_was_held_up_comes_after_the_next_ones(self, mocker):
+        events, _, _ = _watch(mocker, [_event(1, s) for s in (3, 5, 4, 5, 4, 3)])
+
+        assert [e.id for e in events] == ["1-3", "1-5", "1-4"]
+
+    def test_remembers_the_last_changes_of_a_file(self, mocker):
+        mocker.patch.object(file_event_engine, "_REMEMBERED_CHANGES", 2)
+        events, _, _ = _watch(mocker, [_event(1, s) for s in (3, 4, 6, 3, 5, 5, 4)])
+
+        # Older than those it remembers: rather twice than not at all.
+        assert [e.id for e in events] == ["1-3", "1-4", "1-6", "1-3", "1-5", "1-4"]
 
     def test_remembers_the_files_seen_last(self, mocker):
         mocker.patch.object(file_event_engine, "_REMEMBERED_FILES", 2)
@@ -246,6 +272,16 @@ class TestWatch:
         assert [e.id for e in got] == ["1-5", "o1", "1-5"]
         assert (got[1].path, got[1].is_dir) == ("/Projects/demo/Resources/in", True)
 
+    def test_overflows_whose_copies_alternate_come_once(self, mocker):
+        copies = [
+            _Message(_overflow(ident), partition=partition)
+            for partition in (0, 1)
+            for ident in ("o1", "o2")
+        ]
+        events, _, _ = _watch(mocker, copies)
+
+        assert [e.id for e in events] == ["o1", "o2"]
+
     def test_each_copy_of_an_overflow_forgets_the_sequences_of_its_partition(
         self, mocker
     ):
@@ -257,7 +293,7 @@ class TestWatch:
             [
                 *of(0, (0, _event(1, 5)), (1, _overflow("o1"))),
                 *of(1, (0, _event(2, 8)), (1, _overflow("o1")), (2, _event(2, 3))),
-                *of(0, (2, _event(1, 5)), (3, _event(1, 4))),
+                *of(0, (2, _event(1, 5)), (3, _event(1, 5))),
             ],
         )
 
@@ -290,7 +326,7 @@ class TestWatch:
         events, _, _ = _watch(
             mocker,
             [_overflow("o1"), _overflow("o2"), _overflow("o3")],
-            now=mocker.Mock(side_effect=[*rules, _rest_error(mocker, 404)]),
+            now=mocker.Mock(side_effect=[*rules, _gone(mocker, 110063)]),
         )
 
         assert [e.path for e in events] == [
@@ -303,12 +339,46 @@ class TestWatch:
         events, consumer, _ = _watch(
             mocker,
             [_overflow("o1")],
-            now=mocker.Mock(side_effect=_rest_error(mocker, 500)),
+            now=mocker.Mock(
+                side_effect=_rest_error(mocker, 403, b'{"errorCode": 110000}')
+            ),
         )
 
         with pytest.raises(RestAPIError):
             next(events)
         assert consumer.stored == []
+
+    def test_waits_for_hopsworks_to_come_back(self, mocker):
+        sleep = mocker.patch.object(file_event_engine.time, "sleep")
+        rule = FileEventRule.from_response_json({**RULE, "path": "/Resources/two"})
+        events, _, _ = _watch(
+            mocker,
+            [_overflow("o1")],
+            now=mocker.Mock(
+                side_effect=[
+                    _rest_error(mocker, 503),
+                    requests.exceptions.ConnectionError(),
+                    _rest_error(mocker, 429),
+                    requests.exceptions.ReadTimeout(),
+                    rule,
+                ]
+            ),
+        )
+
+        assert [e.path for e in events] == ["/Projects/demo/Resources/two"]
+        assert [c.args[0] for c in sleep.call_args_list] == [1, 2, 4, 8]
+
+    def test_does_not_wait_for_hopsworks_for_ever(self, mocker):
+        clock = itertools.count(0, 200)
+        mocker.patch.object(file_event_engine.time, "sleep")
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
+        )
+        request = mocker.Mock(side_effect=_rest_error(mocker, 503))
+
+        with pytest.raises(RestAPIError):
+            file_event_engine._ask_hopsworks(request)
+        assert request.call_count == 4
 
     @pytest.mark.parametrize(
         ("committed", "first", "missing"),
@@ -325,7 +395,23 @@ class TestWatch:
 
         assert [e.type for e in got] == ["overflow"] * missing + ["created"]
         assert got[0].path.startswith("/Projects/demo/Resources/in")
-        assert consumer.stored == ["1-1"]
+        assert consumer.stored == [{0: first}] * missing + ["1-1"]
+
+    def test_tells_a_gap_once_when_no_event_follows(self, mocker):
+        events, consumer, _ = _watch(mocker, [], first=10)
+
+        assert [e.type for e in events] == ["overflow"]
+        assert consumer.stored == [{0: 10}]
+
+        events, _, _ = _watch(mocker, [], committed=10, first=10)
+        assert list(events) == []
+
+    def test_a_gap_is_not_stored_before_the_caller_had_it(self, mocker):
+        events, consumer, _ = _watch(mocker, [], first=10)
+
+        next(events)
+        events.close()
+        assert consumer.stored == []
 
     def test_tells_when_kafka_deletes_events_before_the_first_is_read(self, mocker):
         events, _, _ = _watch(
@@ -459,19 +545,227 @@ class TestWatch:
         assert [e.id for e in events] == ["2-1"]
         assert len(consumer.stored) == 5
 
-    def test_errors(self, mocker):
-        def error(code, retriable):
-            return mocker.Mock(retriable=lambda: retriable, code=lambda: code)
+    @pytest.mark.parametrize(
+        "code",
+        [
+            confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART,
+            confluent_kafka.KafkaError.NOT_LEADER_FOR_PARTITION,
+            confluent_kafka.KafkaError._TRANSPORT,
+            confluent_kafka.KafkaError._MAX_POLL_EXCEEDED,
+        ],
+    )
+    def test_reads_on_after_an_error(self, mocker, code):
+        events, _, _ = _watch(mocker, [_Message(None, _error(code)), _event(1, 1)])
 
-        events, _, _ = _watch(
-            mocker, [_Message(None, error(1, True)), _event(1, 1)], timeout=0.05
-        )
         assert [e.id for e in events] == ["1-1"]
 
-        events, consumer, _ = _watch(mocker, [_Message(None, error(2, False))])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            _error(confluent_kafka.KafkaError.TOPIC_AUTHORIZATION_FAILED),
+            _error(confluent_kafka.KafkaError.GROUP_AUTHORIZATION_FAILED),
+            _error(confluent_kafka.KafkaError._AUTHENTICATION),
+            confluent_kafka.KafkaError(
+                confluent_kafka.KafkaError._FATAL, "fenced", True
+            ),
+        ],
+    )
+    def test_ends_when_kafka_refuses_it(self, mocker, error):
+        events, consumer, _ = _watch(mocker, [_Message(None, error)])
+
         with pytest.raises(confluent_kafka.KafkaException):
             list(events)
         assert consumer.closed
+
+    @pytest.mark.parametrize(
+        ("now", "exists"),
+        [
+            (None, True),
+            (confluent_kafka.KafkaError.LEADER_NOT_AVAILABLE, True),
+            (confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART, False),
+        ],
+    )
+    def test_an_error_that_lasts(self, mocker, now, exists):
+        clock = itertools.count(1000, 50)
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
+        )
+        unknown = _error(confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART)
+        events, consumer, _ = _watch(mocker, [_Message(None, unknown)], timeout=None)
+        # Kafka tells the error once, and has a record only much later.
+        silence = [None] * 10
+        poll = consumer.poll
+        consumer.poll = lambda timeout: (
+            poll(timeout) if consumer._messages else silence.pop() if silence else late
+        )
+        late = _Message(_event(1, 1), offset=0)
+        consumer.list_topics = mocker.Mock(
+            return_value=SimpleNamespace(
+                topics={
+                    "demo_file_events": SimpleNamespace(
+                        error=None if now is None else _error(now)
+                    )
+                }
+            )
+        )
+
+        if exists:
+            assert next(events).id == "1-1"
+        else:
+            with pytest.raises(confluent_kafka.KafkaException, match="UNKNOWN_TOPIC"):
+                next(events)
+        assert consumer.list_topics.called
+
+    @pytest.mark.parametrize(
+        ("timeout", "code", "waits"),
+        [
+            (None, confluent_kafka.KafkaError._TIMED_OUT, True),
+            (None, confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART, False),
+            (None, confluent_kafka.KafkaError._UNKNOWN_PARTITION, False),
+            (0, confluent_kafka.KafkaError._TIMED_OUT, False),
+        ],
+    )
+    def test_waits_for_kafka_as_long_as_the_caller_does(
+        self, mocker, timeout, code, waits
+    ):
+        clock = itertools.count(0, 50)
+        mocker.patch.object(file_event_engine.time, "sleep")
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
+        )
+        events, consumer, _ = _watch(mocker, [_event(1, 1)], timeout=timeout)
+        answer = consumer.committed([SimpleNamespace(partition=0)], 1)
+        consumer.committed = mocker.Mock(
+            side_effect=[*[confluent_kafka.KafkaException(_error(code))] * 9, answer]
+        )
+
+        if waits:
+            assert next(events).id == "1-1"
+        else:
+            with pytest.raises(confluent_kafka.KafkaException):
+                next(events)
+            assert consumer.committed.call_count < 9
+
+    def test_a_topic_that_a_starting_broker_misses_for_a_moment(self, mocker):
+        clock = itertools.count(0, 50)
+        mocker.patch.object(file_event_engine.time, "sleep")
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
+        )
+        events, consumer, _ = _watch(mocker, [_event(1, 1)], timeout=None)
+        answer = consumer.committed([SimpleNamespace(partition=0)], 1)
+        away = confluent_kafka.KafkaException(
+            _error(confluent_kafka.KafkaError._TIMED_OUT)
+        )
+        missing = confluent_kafka.KafkaException(
+            _error(confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART)
+        )
+        consumer.committed = mocker.Mock(
+            side_effect=[away, away, away, missing, away, missing, missing, answer]
+        )
+
+        assert next(events).id == "1-1"
+
+    @pytest.mark.parametrize("again", [True, False])
+    def test_a_topic_is_missing_when_kafka_says_so_twice(self, mocker, again):
+        clock = itertools.count(1000, 50)
+        mocker.patch.object(
+            file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
+        )
+        away = _error(confluent_kafka.KafkaError._TRANSPORT)
+        missing = _error(confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART)
+        events, consumer, _ = _watch(mocker, [_Message(None, away)], timeout=None)
+        silence = [None] * 20
+        poll = consumer.poll
+        consumer.poll = lambda timeout: (
+            poll(timeout) if consumer._messages else silence.pop() if silence else late
+        )
+        late = _Message(_event(1, 1), offset=0)
+        consumer.list_topics = mocker.Mock(
+            side_effect=[
+                SimpleNamespace(topics={"demo_file_events": SimpleNamespace(error=e)})
+                for e in (missing, missing if again else None)
+            ]
+        )
+
+        if again:
+            with pytest.raises(confluent_kafka.KafkaException, match="UNKNOWN_TOPIC"):
+                next(events)
+        else:
+            assert next(events).id == "1-1"
+        assert consumer.list_topics.call_count == 2
+
+    @pytest.mark.parametrize("busy", [True, False])
+    def test_ends_when_the_rule_is_deleted(self, mocker, busy):
+        clock = [1000.0]
+        mocker.patch.object(
+            file_event_engine.time, "time", side_effect=lambda: clock[0]
+        )
+        rule = FileEventRule.from_response_json(RULE)
+        now = mocker.Mock(
+            side_effect=[
+                rule,
+                _rest_error(mocker, 503, b"{}"),
+                requests.exceptions.ConnectionError(),
+                _gone(mocker, 110063),
+            ]
+        )
+        events, consumer, _ = _watch(
+            mocker, [_event(1, 1)], suffix=None, timeout=None, now=now
+        )
+        poll = consumer.poll
+        numbers = itertools.count(2)
+
+        def slow_poll(timeout):
+            clock[0] += 200
+            message = poll(timeout)
+            if message is None and busy:
+                n = next(numbers)
+                # The last event of the rule, published before it was deleted.
+                rules = ["pdfs"] if n == 9 else ["other"]
+                return _Message(
+                    _event(n, 1, rules=rules), offset=n - 1, seconds=clock[0]
+                )
+            return message
+
+        consumer.poll = slow_poll
+
+        got = []
+        with pytest.raises(RestAPIError) as e:
+            for event in events:
+                got.append(event.id)
+        assert e.value.error_code == 110063
+        assert got == (["1-1", "9-1"] if busy else ["1-1"])
+        assert now.call_count == 4
+        assert consumer.closed
+
+    def test_asks_again_what_there_is_to_read(self, mocker):
+        mocker.patch.object(file_event_engine.time, "sleep")
+        events, consumer, _ = _watch(mocker, [_event(1, 1)], committed=3, first=3)
+        committed, offsets = consumer.committed, consumer.get_watermark_offsets
+        away = confluent_kafka.KafkaException(
+            _error(confluent_kafka.KafkaError._TRANSPORT)
+        )
+        in_answer = [
+            SimpleNamespace(
+                partition=0,
+                offset=-1001,
+                error=_error(confluent_kafka.KafkaError.COORDINATOR_LOAD_IN_PROGRESS),
+            )
+        ]
+        consumer.committed = mocker.Mock(
+            side_effect=[
+                away,
+                in_answer,
+                *[committed([SimpleNamespace(partition=0)], 1)] * 2,
+            ]
+        )
+        consumer.get_watermark_offsets = mocker.Mock(
+            side_effect=[away, offsets(SimpleNamespace(partition=0), 1)]
+        )
+
+        # Without the offset that the group has read up to, it would tell a gap here.
+        assert [e.type for e in events] == ["created"]
 
     def test_partition_lost_to_another_consumer(self, mocker):
         events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)])
@@ -689,59 +983,147 @@ class TestRules:
 
 
 class TestWalk:
-    def test_lists_a_directory_before_it_hands_it_out(self, mocker):
-        directory = Inode({"path": "/d/sub", "dir": True})
-        pages = {
-            ("/d", 0): [Inode({"path": f"/d/{i}"}) for i in range(1000)],
-            ("/d", 1000): [directory],
-            ("/d/sub", 0): [Inode({"path": "/d/sub/x"})],
-        }
-        api = DatasetApi()
-        listing = mocker.patch.object(
-            api, "_list_entries", side_effect=lambda p, offset, limit: pages[p, offset]
-        )
+    @staticmethod
+    def _api(mocker, files, change=lambda request: None):
+        """Lists the files with these ids, which `change` can edit after each request."""
+        requests = itertools.count()
 
-        walk = api._walk("/d")
-        next(walk)
-        # Twice, to see that nothing changed while the pages were read.
-        assert listing.call_count == 4
-        assert [i.path for i in walk][-2:] == ["/d/sub", "/d/sub/x"]
-
-    def test_a_file_deleted_while_the_pages_are_read_hides_no_other(self, mocker):
-        files = [Inode({"path": f"/d/{i}"}) for i in range(1500)]
-
-        def list_entries(path, offset, limit):
-            page = files[offset : offset + limit]
-            if len(files) == 1500:
-                del files[0]
+        def list_entries(path, offset, limit, timeout):
+            page = [
+                Inode({"id": i, "path": f"/d/{i}"})
+                for i in sorted(files)[offset : offset + limit]
+            ]
+            change(next(requests))
             return page
 
         api = DatasetApi()
-        mocker.patch.object(api, "_list_entries", side_effect=list_entries)
+        return api, mocker.patch.object(api, "_list_entries", side_effect=list_entries)
 
-        # 1000 was on the second page, and then the last of the first.
-        assert {i.path for i in api._walk("/d")} >= {f"/d/{i}" for i in range(1, 1500)}
-
-    def test_a_directory_that_never_stops_changing(self, mocker):
-        numbers = itertools.count()
+    def test_lists_a_directory_before_it_hands_it_out(self, mocker):
+        pages = {
+            ("/d", 0): [Inode({"id": i, "path": f"/d/{i}"}) for i in range(1000)],
+            ("/d", 900): [
+                *(Inode({"id": i, "path": f"/d/{i}"}) for i in range(900, 1000)),
+                Inode({"id": 1000, "path": "/d/sub", "dir": True}),
+            ],
+            ("/d/sub", 0): [Inode({"id": 1001, "path": "/d/sub/x"})],
+        }
         api = DatasetApi()
         listing = mocker.patch.object(
-            api,
-            "_list_entries",
-            side_effect=lambda path, offset, limit: [
-                Inode({"path": f"/d/{next(numbers)}"})
-                for _ in range(limit if offset == 0 else 1)
-            ],
+            api, "_list_entries", side_effect=lambda p, offset, **_: pages[p, offset]
         )
 
-        assert len(list(api._walk("/d"))) == 5 * 1001
-        assert listing.call_count == 10
+        walk = api._walk("/d", lambda: None)
+        next(walk)
+        assert listing.call_count == 2
+        rest = [i.path for i in walk]
+        assert len(rest) == 1001
+        assert rest[-3:] == ["/d/999", "/d/sub", "/d/sub/x"]
+
+    @pytest.mark.parametrize("count", [0, 1, 999, 1000, 1001, 1999, 2000, 3500])
+    def test_lists_every_entry_once(self, mocker, count):
+        api, _ = self._api(mocker, set(range(count)))
+
+        assert [i._id for i in api._walk("/d", lambda: None)] == list(range(count))
+
+    @pytest.mark.parametrize(
+        "deleted",
+        [
+            {0: [0]},
+            {0: [999]},
+            {0: range(1000)},
+            # What is left moves to the first page, twice.
+            {1: range(1000), 3: [1000]},
+            {n: range(300 * n, 300 * n + 300) for n in range(8)},
+        ],
+    )
+    def test_files_deleted_meanwhile_hide_no_other(self, mocker, deleted):
+        files = set(range(2501))
+        api, _ = self._api(
+            mocker, files, lambda n: files.difference_update(deleted.get(n, ()))
+        )
+
+        found = [i._id for i in api._walk("/d", lambda: None)]
+
+        assert len(found) == len(set(found))
+        assert files <= set(found)
+
+    def test_a_directory_that_never_stops_changing(self, mocker):
+        files = set(range(3000))
+
+        def change(n):
+            files.discard(min(files))
+            files.add(3000 + n)
+
+        api, listing = self._api(mocker, files, change)
+
+        assert set(range(500, 3000)) <= {i._id for i in api._walk("/d", lambda: None)}
+        assert listing.call_count < 10
 
     def test_directory_that_is_gone(self, mocker):
         api = DatasetApi()
-        mocker.patch.object(api, "_list_entries", side_effect=_rest_error(mocker, 404))
+        listing = mocker.patch.object(
+            api, "_list_entries", side_effect=_gone(mocker, 110018)
+        )
 
-        assert list(api._walk("/d")) == []
+        assert list(api._walk("/d", lambda: None)) == []
+        # Or a server that does not answer stops the program without a word.
+        assert listing.call_args.kwargs["timeout"] == file_event_engine._ANSWER_S
+
+    def test_another_refusal_does_not_say_gone(self, mocker):
+        api = DatasetApi()
+        mocker.patch.object(api, "_list_entries", side_effect=_gone(mocker, 110001))
+
+        with pytest.raises(RestAPIError):
+            list(api._walk("/d", lambda: None))
+
+    def test_waits_for_hopsworks_to_come_back(self, mocker):
+        mocker.patch.object(file_event_engine.time, "sleep")
+        api = DatasetApi()
+        mocker.patch.object(
+            api,
+            "_list_entries",
+            side_effect=[
+                _rest_error(mocker, 502),
+                [Inode({"id": 1, "path": "/d/a"})],
+            ],
+        )
+
+        assert [i.path for i in api._walk("/d", lambda: None)] == ["/d/a"]
+
+    @pytest.mark.parametrize("body", [b"<html>Not Found</html>", b"{}"])
+    def test_a_404_of_the_server_that_starts_hopsworks_does_not_say_gone(
+        self, mocker, body
+    ):
+        mocker.patch.object(file_event_engine.time, "sleep")
+        api = DatasetApi()
+        mocker.patch.object(
+            api,
+            "_list_entries",
+            side_effect=[
+                _rest_error(mocker, 404, body),
+                [Inode({"id": 1, "path": "/d/a"})],
+            ],
+        )
+
+        assert [i.path for i in api._walk("/d", lambda: None)] == ["/d/a"]
+
+    @pytest.mark.parametrize("gone", [True, False])
+    def test_an_answer_of_another_project_is_not_used(self, mocker, gone):
+        client = mocker.patch("hopsworks_common.client._get_instance").return_value
+        client._project_id = 119
+        api = DatasetApi()
+
+        def list_entries(path, **_):
+            client._project_id = 120
+            if gone:
+                raise _gone(mocker, 110018)
+            return [Inode({"id": 1, "path": "/d/a"})]
+
+        mocker.patch.object(api, "_list_entries", side_effect=list_entries)
+
+        with pytest.raises(RuntimeError, match="another project"):
+            list(api._walk("/d", api._login_check()))
 
 
 class _Broker:
@@ -770,10 +1152,7 @@ class _Broker:
         if offset - self._first >= len(records):
             return _Message(
                 None,
-                SimpleNamespace(
-                    retriable=lambda: False,
-                    code=lambda: confluent_kafka.KafkaError._PARTITION_EOF,
-                ),
+                _error(confluent_kafka.KafkaError._PARTITION_EOF),
             )
         self._assigned.offset = offset + 1
         return _Message(
@@ -904,6 +1283,27 @@ class TestCallbackEvents:
         )
 
         assert run([[0, 0, 1]], [[moved]]) == ["moved_to"]
+
+    def test_read_on_after_an_error(self, run, mocker):
+        poll = _Broker.poll
+        errors = [_error(confluent_kafka.KafkaError.NOT_LEADER_FOR_PARTITION)]
+        mocker.patch.object(
+            _Broker,
+            "poll",
+            lambda self, timeout: (
+                _Message(None, errors.pop()) if errors else poll(self, timeout)
+            ),
+        )
+
+        assert run([[0, 0, 1]], [[_event(1, 0)]]) == ["1-0"]
+        assert errors == []
+
+    def test_end_when_kafka_refuses_them(self, run, mocker):
+        refusal = _error(confluent_kafka.KafkaError.TOPIC_AUTHORIZATION_FAILED)
+        mocker.patch.object(_Broker, "poll", return_value=_Message(None, refusal))
+
+        with pytest.raises(confluent_kafka.KafkaException):
+            run([[0, 0, 1]], [[_event(1, 0)]])
 
     def test_silence_is_an_error(self, run, mocker):
         mocker.patch.object(_Broker, "poll", return_value=None)

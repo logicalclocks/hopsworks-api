@@ -45,7 +45,7 @@ from tqdm.auto import tqdm
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     import pandas as pd
     from hopsworks_common.job import Job
@@ -1001,7 +1001,11 @@ class DatasetApi:
         ]
 
     def _list_entries(
-        self, path: str, offset: int = 0, limit: int = 1000
+        self,
+        path: str,
+        offset: int = 0,
+        limit: int = 1000,
+        timeout: float | None = None,
     ) -> list[dataset.Dataset] | list[inode.Inode]:
         """The entries of a directory: the datasets of the project root, or the files and directories below it.
 
@@ -1009,6 +1013,7 @@ class DatasetApi:
             path: Path in Hopsworks filesystem to the directory.
             offset: The number of entities to skip.
             limit: Max number of the returned entities.
+            timeout: How long to wait for each part of the answer, in seconds, or `None` to wait for ever.
 
         Returns:
             The datasets when `path` is the project root, otherwise the inodes in `path`.
@@ -1017,10 +1022,12 @@ class DatasetApi:
         # A Hopsworks path is POSIX on every client OS; os.path would turn / into \ on Windows.
         normalized_path = posixpath.normpath(path)
         if normalized_path == "/":
-            _, items = self._list_dataset_path("", dataset.Dataset, offset, limit)
+            _, items = self._list_dataset_path(
+                "", dataset.Dataset, offset, limit, timeout=timeout
+            )
         else:
             _, items = self._list_dataset_path(
-                normalized_path, inode.Inode, offset, limit
+                normalized_path, inode.Inode, offset, limit, timeout=timeout
             )
         return items
 
@@ -1032,6 +1039,7 @@ class DatasetApi:
         offset: int = 0,
         limit: int = 1000,
         sort_by: str = "ID:asc",
+        timeout: float | None = None,
     ) -> tuple[int, tuple[int, list[inode.Inode]] | tuple[int, list[dataset.Dataset]]]:
         """List contents of a directory in the Hopsworks Filesystem.
 
@@ -1039,6 +1047,8 @@ class DatasetApi:
             path: Path to the directory to list the contents of.
             offset: The number of Inodes to skip.
             limit: Max number of the returned Inodes.
+            sort_by: The order of the entries.
+            timeout: How long to wait for each part of the answer, in seconds, or `None` to wait for ever.
 
         Returns:
             Count of Dataset or Inodes and objects.
@@ -1058,7 +1068,7 @@ class DatasetApi:
             "expand": "inodes",
         }
 
-        items = _client._send_request("GET", path_params, query_params)
+        items = _client._send_request("GET", path_params, query_params, timeout=timeout)
 
         return items["count"], cls.from_response_json(items)
 
@@ -1392,6 +1402,8 @@ class DatasetApi:
     def _send_event_request(self, method: str, *path: str, **kwargs):
         _client = client._get_instance()
         path_params = ["project", _client._project_id, "fsevents", *path]
+        if method == "GET":
+            kwargs["timeout"] = file_event_engine._ANSWER_S
         return _client._send_request(method, path_params, **kwargs)
 
     def _write_event_rule(
@@ -1562,7 +1574,7 @@ class DatasetApi:
 
         An event counts as read when the loop asks for the next one.
         A program that stops in the middle of an event gets it again when it runs the next time, so handling an event twice must do no harm.
-        The events of one file come in order.
+        The events of one file come in order, except after a failure of a database node: an event that was held up then comes after newer ones, with a lower `sequence`.
 
         To have Hopsworks start a job when there are events, use [`DatasetApi.create_event_callback`][hopsworks.core.dataset_api.DatasetApi.create_event_callback] instead.
 
@@ -1596,32 +1608,39 @@ class DatasetApi:
             The events, one at a time.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
+            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or is deleted while the program waits for more of its events.
             ModuleNotFoundError: If `confluent-kafka` is not installed.
             RuntimeError: If the program logs in to another project while it reads the events.
             TimeoutError: If there is a `timeout` and Kafka does not answer, or does not return the events that are in the topic.
+            confluent_kafka.KafkaException: If Kafka refuses the program, or has no topic for the rule for two minutes.
         """
+        check = self._login_check()
         project = client._get_instance()._project_name
         config = self._get_kafka_config()
         # Projects share the names of groups in Kafka. No rule has a dot in its name.
         config["group.id"] = f"{project}__fsevents__{rule}" + (
             f".{group}" if group else ""
         )
+
+        def get_rule() -> file_event.FileEventRule:
+            found = self.get_event_rule(rule)
+            check()
+            return found
+
         return self._until_another_login(
             file_event_engine._FileEventEngine(
-                self.get_event_rule(rule),
+                get_rule(),
                 project,
                 config,
-                self._walk,
-                lambda: self.get_event_rule(rule),
-            )._events(timeout)
+                lambda path: self._walk(path, check),
+                get_rule,
+            )._events(timeout),
+            check,
         )
 
     @staticmethod
-    def _until_another_login(
-        events: Iterator[file_event.FileEvent],
-    ) -> Iterator[file_event.FileEvent]:
-        """The events, or an error once the program is logged in to a project in which their directories are not listed."""
+    def _login_check() -> Callable[[], None]:
+        """What raises an error once the program is logged in to another project than now, in which the directories of this one's events are not listed."""
 
         def login() -> tuple[Any, ...]:
             _client = client._get_instance()
@@ -1636,16 +1655,19 @@ class DatasetApi:
                     f"The program has logged in to another project since it began to read the events of {project}."
                 )
 
-        def checked() -> Iterator[file_event.FileEvent]:
-            with contextlib.closing(events):
-                check()
-                for event in events:
-                    # Another thread can have logged in while this one waited for the event.
-                    check()
-                    yield event
-                    check()
+        return check
 
-        return checked()
+    @staticmethod
+    def _until_another_login(
+        events: Iterator[file_event.FileEvent], check: Callable[[], None]
+    ) -> Iterator[file_event.FileEvent]:
+        with contextlib.closing(events):
+            check()
+            for event in events:
+                # Another thread can have logged in while this one waited for the event.
+                check()
+                yield event
+                check()
 
     @staticmethod
     def _get_kafka_config() -> dict[str, Any]:
@@ -1902,6 +1924,7 @@ class DatasetApi:
             TimeoutError: If Kafka does not return the events.
         """
         batch = file_event_engine._CallbackEventReader._batch()
+        check = self._login_check()
         return self._until_another_login(
             file_event_engine._CallbackEventReader(
                 file_event.FileEventRule(
@@ -1913,43 +1936,57 @@ class DatasetApi:
                 ),
                 client._get_instance()._project_name,
                 self._get_kafka_config(),
-                self._walk,
-            )._events(batch["topic"], batch["ranges"])
+                lambda path: self._walk(path, check),
+            )._events(batch["topic"], batch["ranges"]),
+            check,
         )
 
-    def _walk(self, path: str) -> Iterator[inode.Inode]:
-        """What is below a directory, or nothing when it does not exist anymore."""
+    def _walk(self, path: str, check: Callable[[], None]) -> Iterator[inode.Inode]:
+        """What is below a directory, or nothing when it does not exist anymore.
+
+        Each answer of Hopsworks is checked before it is used.
+        """
+
         # All of a directory before the first entry: a caller that moves the files it is given would shift the pages.
+        def list_all() -> list[inode.Inode]:
+            try:
+                return self._list_all(path)
+            finally:
+                check()
+
         try:
-            entries = self._list_all(path)
+            entries = file_event_engine._ask_hopsworks(list_all)
         except RestAPIError as e:
-            if e.response.status_code in (
-                RestAPIError.STATUS_CODE_BAD_REQUEST,
-                RestAPIError.STATUS_CODE_NOT_FOUND,
-            ):
+            if file_event_engine._is_gone(e):
                 return
             raise
         for entry in entries:
             yield entry
             if entry.dir:
-                yield from self._walk(entry.path)
+                yield from self._walk(entry.path, check)
 
     def _list_all(self, path: str) -> list[inode.Inode]:
+        """All entries of a directory, in the order of their ids, also when others are deleted while its pages are read."""
         limit = 1000
-        entries: dict[str, inode.Inode] = {}
-        # A directory in which files come and go never lists the same twice. A file that comes now has an event itself.
-        for _ in range(5):
-            known = len(entries)
-            offset = 0
-            while offset % limit == 0:
-                page = self._list_entries(path, offset=offset, limit=limit)
-                if not page:
-                    break
-                entries.update((entry.path, entry) for entry in page)
-                offset += len(page)
-            # A file that is deleted while the pages are read shifts another one to a page that was read before.
-            if offset < limit or len(entries) == known:
-                break
-        return list(entries.values())
+        overlap = 100
+        entries: list[inode.Inode] = []
+        offset = 0
+        while True:
+            page = self._list_entries(
+                path,
+                offset=offset,
+                limit=limit,
+                timeout=file_event_engine._ANSWER_S,
+            )
+            last = entries[-1]._id if entries else -1
+            if offset > 0 and (not page or page[0]._id > last):
+                # Entries before this page were deleted, and some that are not known yet have moved up to their places.
+                offset = max(0, offset - limit // 2)
+                continue
+            entries += [entry for entry in page if entry._id > last]
+            if len(page) < limit:
+                return entries
+            # Some of this page again: the next one has to begin with an entry that is known.
+            offset += limit - overlap
 
     # endregion

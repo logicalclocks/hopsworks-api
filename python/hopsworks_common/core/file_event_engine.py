@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
+import requests
 from hopsworks_common import file_event
 from hopsworks_common.client.exceptions import RestAPIError
 from hopsworks_common.core.constants import HAS_CONFLUENT_KAFKA
@@ -41,11 +43,91 @@ if TYPE_CHECKING:
     from hopsworks_common.file_event import FileEventRule
 
 
-# Files whose last sequence number a consumer remembers, to skip events that are published twice.
+# Files whose last changes a consumer remembers, to skip events that are published twice, and how many of each.
 _REMEMBERED_FILES = 100_000
+_REMEMBERED_CHANGES = 100
 
 # So long without an answer from Kafka to a program that does not want to wait for ever is a failure.
 _SILENCE_S = 120
+
+# Longer than Hopsworks takes to start again.
+_HOPSWORKS_AWAY_S = 600
+
+# How often a program that waits without an end for events asks whether the rule still exists.
+_RULE_CHECK_S = 300
+
+# How many overflows a consumer remembers, each of which comes once in every partition.
+_REMEMBERED_OVERFLOWS = 100
+
+# How long a request waits for the next part of its answer.
+_ANSWER_S = 60
+
+# The error codes of Hopsworks for a file, dataset, directory or rule that does not exist, or for a file in the place of a directory.
+_GONE = (110008, 110011, 110018, 110019, 110039, 110063)
+
+_T = TypeVar("_T")
+
+_logger = logging.getLogger(__name__)
+
+
+def _is_refused(error: RestAPIError) -> bool:
+    """Whether Hopsworks refused the request itself.
+
+    While it starts, the server or proxy in front of it answers 404 as well, without an error code of Hopsworks.
+    """
+    status = error.response.status_code
+    return status in (401, 403) or (
+        # Too many requests, for longer than the client has sent this one again.
+        status < 500 and status != 429 and bool(getattr(error, "error_code", None))
+    )
+
+
+def _is_gone(error: RestAPIError) -> bool:
+    return getattr(error, "error_code", None) in _GONE
+
+
+def _ask_hopsworks(request: Callable[[], _T]) -> _T:
+    """The answer to a request that changes nothing, which is sent again while Hopsworks is away."""
+    first = time.monotonic()
+    wait = 1
+    while True:
+        try:
+            return request()
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            RestAPIError,
+        ) as e:
+            if (
+                isinstance(e, RestAPIError) and _is_refused(e)
+            ) or time.monotonic() - first > _HOPSWORKS_AWAY_S:
+                raise
+            _logger.warning(
+                "Hopsworks did not answer, asking again in %s s: %s", wait, e
+            )
+        time.sleep(wait)
+        wait = min(2 * wait, 30)
+
+
+def _is_permanent(error: confluent_kafka.KafkaError) -> bool:
+    """Whether waiting does not help. `KafkaError.retriable` is only set for transactions of a producer."""
+    return error.fatal() or error.code() in (
+        confluent_kafka.KafkaError._AUTHENTICATION,
+        confluent_kafka.KafkaError.SASL_AUTHENTICATION_FAILED,
+        confluent_kafka.KafkaError.TOPIC_AUTHORIZATION_FAILED,
+        confluent_kafka.KafkaError.GROUP_AUTHORIZATION_FAILED,
+        confluent_kafka.KafkaError.CLUSTER_AUTHORIZATION_FAILED,
+    )
+
+
+def _is_without_topic(error: confluent_kafka.KafkaError) -> bool:
+    return error.code() in (
+        confluent_kafka.KafkaError._UNKNOWN_TOPIC,
+        # A topic that was created again can have fewer partitions.
+        confluent_kafka.KafkaError._UNKNOWN_PARTITION,
+        confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART,
+    )
 
 
 class _FileEventReader:
@@ -63,9 +145,9 @@ class _FileEventReader:
         self._project = project
         self._config = {**config, "auto.offset.reset": "earliest"}
         self._walk = walk
-        # By partition and inode: only the events of one partition come in order.
-        self._sequences: OrderedDict[tuple[int, int], int] = OrderedDict()
-        self._last_overflow: str | None = None
+        # By partition and inode, the sequences of the last changes.
+        self._sequences: OrderedDict[tuple[int, int], set[int]] = OrderedDict()
+        self._overflows: deque[str] = deque(maxlen=_REMEMBERED_OVERFLOWS)
 
     @property
     def _path(self) -> str:
@@ -101,15 +183,19 @@ class _FileEventReader:
         if event.type == file_event.OVERFLOW:
             # Each partition has a copy of it, after which the sequences in that partition can start again.
             self._forget(partition)
-            if event.id == self._last_overflow:
+            if event.id in self._overflows:
                 return False
-            self._last_overflow = event.id
+            self._overflows.append(event.id)
             return True
         key = (partition, event.inode)
-        if event.sequence <= self._sequences.get(key, -1):
-            return False
-        self._sequences[key] = event.sequence
+        seen = self._sequences.setdefault(key, set())
         self._sequences.move_to_end(key)
+        # A lower sequence alone does not tell: an event that was held up comes after the next ones of its file.
+        if event.sequence in seen:
+            return False
+        seen.add(event.sequence)
+        if len(seen) > _REMEMBERED_CHANGES:
+            seen.remove(min(seen))
         if len(self._sequences) > _REMEMBERED_FILES:
             self._sequences.popitem(last=False)
         return True
@@ -172,7 +258,12 @@ class _FileEventEngine(_FileEventReader):
                 "max.poll.interval.ms": 86_400_000,
             }
         )
-        self._gap = False
+        # By partition in which Kafka has deleted events that were not read, the offset of the first one after them.
+        self._gaps: dict[int, int] = {}
+        # Since when Kafka returns errors and no records, and the first of these errors.
+        self._failing: tuple[float, confluent_kafka.KafkaError] | None = None
+        # Whether Kafka said that the topic does not exist when it was last asked.
+        self._missing = False
         # By partition, the offset that the next record has unless Kafka deleted it.
         self._next: dict[int, int] = {}
         # By partition, the offset after the last record when Kafka let this consumer read.
@@ -181,17 +272,42 @@ class _FileEventEngine(_FileEventReader):
         self._waiting_since: float | None = None
         # How long Kafka has been asked since it returned a record of those before the ends.
         self._silence = 0.0
+        # Whether the caller wants to wait for as long as Kafka is away.
+        self._patient = True
+        # When Hopsworks was last asked for the rule, and since when it is known to be deleted, with its answer.
+        self._rule_checked = time.time()
+        self._deleted: tuple[float, RestAPIError] | None = None
 
     def _refresh(self) -> None:
         try:
-            self._rule = self._get_rule()
+            self._rule = _ask_hopsworks(self._get_rule)
         except RestAPIError as e:
             # Deleted, with events of it still in the topic: they are about what it covered last.
-            if e.response.status_code != RestAPIError.STATUS_CODE_NOT_FOUND:
+            if not _is_gone(e):
                 raise
+
+    def _check_rule(self, message) -> None:
+        """Fails when the rule is deleted and its events have been read.
+
+        Hopsworks keeps the topic, which belongs to the project, so Kafka does not tell.
+        """
+        now = time.time()
+        if self._deleted is not None:
+            if message is None or message.timestamp()[1] / 1000 > self._deleted[0]:
+                raise self._deleted[1]
+        elif now - self._rule_checked > _RULE_CHECK_S:
+            self._rule_checked = now
+            try:
+                self._rule = self._get_rule()
+            except RestAPIError as e:
+                if _is_gone(e):
+                    self._deleted = now, e
+            except requests.exceptions.RequestException as e:
+                _logger.debug("Hopsworks did not answer: %s", e)
 
     def _events(self, timeout: float | None) -> Iterator[FileEvent]:
         consumer = confluent_kafka.Consumer(self._config)
+        self._patient = timeout is None
         try:
             consumer.subscribe([self._rule.topic], on_assign=self._on_assign)
             asked = time.monotonic()
@@ -200,20 +316,22 @@ class _FileEventEngine(_FileEventReader):
                 message = consumer.poll(1.0 if timeout is None else min(1.0, timeout))
                 self._silence += time.monotonic() - polled
                 if message is not None and message.error():
-                    if not message.error().retriable():
-                        raise confluent_kafka.KafkaException(message.error())
+                    self._failed(message.error())
                     message = None
+                self._check_topic(consumer)
                 if message is not None:
+                    self._failing = None
+                    self._missing = False
                     expected = self._next.get(message.partition(), message.offset())
                     if message.offset() > expected:
-                        self._gap = True
+                        self._gaps[message.partition()] = message.offset()
                         self._forget(message.partition())
                     self._next[message.partition()] = message.offset() + 1
                     if message.offset() < self._ends.get(message.partition(), 0):
                         self._silence = 0.0
-                if self._gap:
-                    self._gap = False
+                if self._gaps:
                     yield self._overflow()
+                    self._skip_gaps(consumer)
                     self._waiting_since = time.time()
                 if (
                     timeout is not None
@@ -225,6 +343,8 @@ class _FileEventEngine(_FileEventReader):
                     )
                 if message is None:
                     if timeout is None:
+                        if self._failing is None and not self._has_unread():
+                            self._check_rule(None)
                         continue
                     if self._waiting_since is None:
                         if time.monotonic() - asked > max(timeout, _SILENCE_S):
@@ -246,9 +366,10 @@ class _FileEventEngine(_FileEventReader):
                     consumer.store_offsets(message)
                 if found:
                     self._waiting_since = time.time()
+                elif timeout is None:
+                    self._check_rule(message)
                 elif (
-                    timeout is not None
-                    and not self._has_unread()
+                    not self._has_unread()
                     and message.timestamp()[1] / 1000 - self._waiting_since > timeout
                 ):
                     # The topic has gone on for that long without an event of the rule.
@@ -256,20 +377,98 @@ class _FileEventEngine(_FileEventReader):
         finally:
             consumer.close()
 
+    def _failed(self, error: confluent_kafka.KafkaError) -> None:
+        if _is_permanent(error):
+            raise confluent_kafka.KafkaException(error)
+        if self._failing is None:
+            self._failing = time.monotonic(), error
+            _logger.warning(
+                "Kafka returned an error for %s, reading on: %s",
+                self._rule.topic,
+                error,
+            )
+
+    def _check_topic(self, consumer) -> None:
+        """Fails when an error lasts because the topic does not exist, which Kafka tells only once."""
+        if self._failing is None or time.monotonic() - self._failing[0] <= _SILENCE_S:
+            return
+        error = self._failing[1]
+        self._failing = None
+        try:
+            topic = consumer.list_topics(self._rule.topic, timeout=10).topics[
+                self._rule.topic
+            ]
+        except confluent_kafka.KafkaException as e:
+            self._failed(e.args[0])
+            return
+        missing = topic.error is not None and _is_without_topic(topic.error)
+        # A broker that starts again can miss a topic for a moment.
+        if missing and (self._missing or _is_without_topic(error)):
+            raise confluent_kafka.KafkaException(topic.error)
+        self._missing = missing
+        if topic.error is not None:
+            self._failed(topic.error)
+
+    def _skip_gaps(self, consumer) -> None:
+        """Stores that the caller knows about the gaps, or each start of it would tell them until a record follows."""
+        offsets = [
+            confluent_kafka.TopicPartition(self._rule.topic, partition, offset)
+            for partition, offset in self._gaps.items()
+        ]
+        self._gaps = {}
+        with contextlib.suppress(confluent_kafka.KafkaException):
+            consumer.store_offsets(offsets=offsets)
+
     def _on_assign(self, consumer, partitions) -> None:
         """Notes what there is to read, and when Kafka has deleted events that this group has not read."""
         self._ends = {}
-        for partition in consumer.committed(partitions, timeout=30):
+        self._gaps = {}
+        for partition, first, end in self._positions(consumer, partitions):
             # Another consumer can have read on in it.
             self._forget(partition.partition)
-            first, end = consumer.get_watermark_offsets(partition, timeout=30)
             read = max(partition.offset, 0)
-            self._gap |= first > read
+            if first > read:
+                self._gaps[partition.partition] = first
             self._next[partition.partition] = max(first, read)
             self._ends[partition.partition] = end
+        self._failing = None
         self._silence = 0.0
         if self._waiting_since is None:
             self._waiting_since = time.time()
+
+    def _positions(self, consumer, partitions) -> list[tuple[Any, int, int]]:
+        """Each partition with the offset that the group has read up to, and the offsets of its first and next record."""
+        asked = time.monotonic()
+        missing_since = None
+        while True:
+            try:
+                committed = consumer.committed(partitions, timeout=30)
+                for partition in committed:
+                    if partition.error is not None:
+                        raise confluent_kafka.KafkaException(partition.error)
+                return [
+                    (partition, *consumer.get_watermark_offsets(partition, timeout=30))
+                    for partition in committed
+                ]
+            except confluent_kafka.KafkaException as e:
+                now = time.monotonic()
+                if not _is_without_topic(e.args[0]):
+                    missing_since = None
+                elif missing_since is None:
+                    missing_since = now
+                # Any other error can come from a broker that starts again.
+                if (
+                    _is_permanent(e.args[0])
+                    or (not self._patient and now - asked > _SILENCE_S)
+                    or (missing_since is not None and now - missing_since > _SILENCE_S)
+                ):
+                    raise
+                _logger.warning(
+                    "Kafka did not tell what there is to read in %s, asking again: %s",
+                    self._rule.topic,
+                    e,
+                )
+            time.sleep(1)
 
     def _has_unread(self) -> bool:
         return any(self._next[partition] < end for partition, end in self._ends.items())
@@ -332,14 +531,20 @@ class _CallbackEventReader(_FileEventReader):
     def _next_message(self, consumer, topic: str):
         """The next record, or None at the end of the partition."""
         asked = time.monotonic()
+        failed = None
         while True:
             message = consumer.poll(1.0)
-            if message is not None and not message.error():
+            error = message.error() if message is not None else None
+            if message is not None and error is None:
                 return message
-            if message is not None and not message.error().retriable():
-                if message.error().code() == confluent_kafka.KafkaError._PARTITION_EOF:
+            if error is not None:
+                if error.code() == confluent_kafka.KafkaError._PARTITION_EOF:
                     return None
-                raise confluent_kafka.KafkaException(message.error())
+                failed = error
+            if failed is not None and (
+                _is_permanent(failed) or time.monotonic() - asked > _SILENCE_S
+            ):
+                raise confluent_kafka.KafkaException(failed)
             if time.monotonic() - asked > _SILENCE_S:
                 raise TimeoutError(
                     f"Kafka did not return the events in {topic} for {_SILENCE_S} seconds."

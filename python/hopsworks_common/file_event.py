@@ -212,8 +212,10 @@ class FileEvent:
 
     @classmethod
     def _from_record(cls, item: dict[str, Any], rule_path: str) -> FileEvent:
-        if item["type"] != OVERFLOW and not all(
-            isinstance(item[key], int) for key in ("inode", "sequence")
+        if item["type"] != OVERFLOW and not (
+            isinstance(item["path"], str)
+            and isinstance(item["inode"], int)
+            and isinstance(item["sequence"], int)
         ):
             raise TypeError("not a change of a file")
         time = item.get("time")
