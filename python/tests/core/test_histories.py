@@ -106,6 +106,16 @@ class TestCollectedFeature:
 
         assert result["out"].tolist() == EXPECTED
 
+    @pytest.mark.parametrize("row", [0, 1])
+    def test_pandas_with_a_list_among_the_arrays(self, function, row):
+        data = pd.concat([_histories._to_pandas(TABLE)] * 2, ignore_index=True)
+        data.at[row, "c"] = HISTORY
+        result = _run(function, data)
+
+        assert result["out"].tolist() == [
+            EXPECTED[0] if i == row else EXPECTED[i % 2] for i in range(4)
+        ]
+
     @pytest.mark.skipif(not HAS_POLARS, reason="polars is not installed")
     def test_polars(self, function):
         import polars as pl

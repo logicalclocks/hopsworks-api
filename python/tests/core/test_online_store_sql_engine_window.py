@@ -864,8 +864,24 @@ class TestBatchKeySpelling:
         vectors, _ = engine._batch_vector_results(
             [{"k": "abc"}, {"k": "x"}, {"k": "X"}], {0: "stmt"}
         )
-        # the row of `x` is claimed, so `X` is taken to be another entity
-        assert [vector["count"] for vector in vectors] == [3, 1, 0]
+        # `X` is asked for again without `x`, and the store answers with the row of `x`
+        assert [vector["count"] for vector in vectors] == [3, 1, 1]
+        assert len(engine._async_task_thread.calls) == 2
+
+    def test_a_case_sensitive_collation_keeps_spellings_apart(self):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {0: [_ServingKey("k")]}
+        engine._key_types_by_serving_index = {0: {"k": "string"}}
+        engine._prefix_by_serving_index = {0: None}
+        engine._aggregate_names_by_serving_index = {0: ["count"]}
+        rows = iter([{0: [{"k": "x", "count": 1}]}, {0: []}])
+        engine._async_task_thread = SimpleNamespace(
+            _submit=lambda task, timeout=None: (next(rows), {})
+        )
+        vectors, _ = engine._batch_vector_results(
+            [{"k": "x"}, {"k": "X"}], {0: "stmt"}, timeout=5
+        )
+        assert [vector["count"] for vector in vectors] == [1, 0]
 
     def test_the_types_come_from_the_statement_parameters(self):
         statement = ServingPreparedStatement.from_response_json(
@@ -901,9 +917,21 @@ class TestUnprefixedHistoryKey:
                 name="card_id", feature_group=SimpleNamespace(id=feature_group_id)
             )
         ]
-        assert engine._history_keys(engine._history_serving_keys(0), {"cc_num": 7}) == (
-            {"card_id": 7} if served else {}
-        )
+        assert engine._history_keys(
+            0, engine._history_serving_keys(0), {"cc_num": 7}
+        ) == ({"card_id": 7} if served else {})
+
+
+class TestHistoryKeyType:
+    def test_the_key_has_the_type_of_its_column(self):
+        engine = make_engine()
+        engine._serving_key_by_serving_index = {0: [_ServingKey("k")]}
+        engine._key_types_by_serving_index = {0: {"k": "bigint"}}
+        engine._prefix_by_serving_index = {0: "a_"}
+        engine._aggregate_names_by_serving_index = {0: ["a_count"]}
+        engine._async_task_thread = _FakeTaskThread({0: []})
+        vectors, _ = engine._batch_vector_results([{"k": "7"}], {0: "stmt"})
+        assert vectors == [{"a_k": 7, "a_count": 0}]
 
 
 class TestHistoryWithoutItsKey:

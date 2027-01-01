@@ -52,6 +52,7 @@ def make_statement(**overrides):
 
 def make_server():
     server = VectorServer.__new__(VectorServer)
+    server._fetch_inference_helpers_for_transformations = False
     server._serving_keys = []
     return server
 
@@ -167,6 +168,7 @@ class TestCollectStructDecode:
             type = "array<struct<ts:timestamp,amount:decimal(10,2),tag:string>>"
 
         server = VectorServer.__new__(VectorServer)
+        server._fetch_inference_helpers_for_transformations = False
         server._features = [_Feature()]
         assert server._collect_struct_field_types("t_collect") == {
             "ts": "timestamp",
@@ -369,6 +371,25 @@ class TestOverlaidRestReads:
         server._read_rest_vectors([{"user_id": 7}], allow_missing, None, None, False)
 
         assert [read["drop_missing"] for read in reads] == [drop_missing] * 2
+
+    @pytest.mark.parametrize(
+        "for_transformations, logging_data, helpers",
+        [(False, False, False), (True, False, True), (False, True, True)],
+    )
+    def test_inference_helpers_are_read_when_something_needs_them(
+        self, for_transformations, logging_data, helpers
+    ):
+        server, reads = self._server()
+        server._fetch_inference_helpers_for_transformations = for_transformations
+
+        server._read_rest_vector(
+            {"user_id": 7}, False, None, None, logging_data=logging_data
+        )
+        server._read_rest_vectors(
+            [{"user_id": 7}], False, None, None, False, logging_data=logging_data
+        )
+
+        assert [read["with_inference_helpers"] for read in reads] == [helpers] * 2
 
     @pytest.mark.parametrize(
         "others, point_read_is_empty",

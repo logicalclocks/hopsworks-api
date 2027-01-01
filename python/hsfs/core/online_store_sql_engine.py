@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import weakref
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -898,7 +899,9 @@ class OnlineStoreSqlClient:
                 continue
             serving_vector.update(
                 self._history_keys(
-                    self._history_serving_keys(prepared_statement_index), entry
+                    prepared_statement_index,
+                    self._history_serving_keys(prepared_statement_index),
+                    entry,
                 )
             )
             window = self._aggregate_window_by_serving_index.get(
@@ -1124,14 +1127,17 @@ class OnlineStoreSqlClient:
         }
 
     def _history_keys(
-        self, serving_keys: dict[str, ServingKey], entry: dict[str, Any]
+        self, index: int, serving_keys: dict[str, ServingKey], entry: dict[str, Any]
     ) -> dict[str, Any]:
         """The entity keys of a history for one entry.
 
         An aggregate returns its outputs only, and a collect without rows returns nothing.
         """
+        types = self._key_types_by_serving_index.get(index, {})
         return {
-            name: self._entry_serving_key_value(entry, sk)
+            name: entity_key._feature_value(
+                self._entry_serving_key_value(entry, sk), types.get(sk.feature_name)
+            )
             for name, sk in serving_keys.items()
         }
 
@@ -1274,8 +1280,13 @@ class OnlineStoreSqlClient:
         parallel_results,
         scan_executions,
         scan_results,
+        unmatched: dict[int, list[int]] | None = None,
     ):
-        """Assemble the rows the statements and the per-entry scans returned into one vector per entry."""
+        """Assemble the rows the statements and the per-entry scans returned into one vector per entry.
+
+        `unmatched` receives, by statement, the positions of the entries whose key differs only in case from that of a row another entry asked for.
+        Only the online store knows whether that row is theirs too.
+        """
         serving_keys_all_fg = []
         if _logger.isEnabledFor(logging.DEBUG):
             _logger.debug(
@@ -1358,10 +1369,16 @@ class OnlineStoreSqlClient:
                 for key, row in statement_results.items()
                 if key not in claimed
             }
+            shared: set[tuple] | None = None
             for i, key in enumerate(entry_keys):
                 row = statement_results.get(key)
-                if row is None and unclaimed:
-                    row = unclaimed.get(entity_key._case_folded(key))
+                if row is None and statement_results:
+                    folded_key = entity_key._case_folded(key)
+                    row = unclaimed.get(folded_key)
+                    if row is None and shared is None:
+                        shared = {entity_key._case_folded(k) for k in statement_results}
+                    if row is None and unmatched is not None and folded_key in shared:
+                        unmatched.setdefault(prepared_statement_index, []).append(i)
                 batch_results[i].update(row or {})
         for prepared_statement_index, (
             _,
@@ -1419,7 +1436,7 @@ class OnlineStoreSqlClient:
             for entry, entry_result in zip(entries, batch_results, strict=True):
                 if self._has_serving_keys(index, entry):
                     entry_result.setdefault(collect_name, [])
-                    entry_result.update(self._history_keys(history_keys, entry))
+                    entry_result.update(self._history_keys(index, history_keys, entry))
         for index, output_names in self._aggregate_names_by_serving_index.items():
             if (
                 index not in prepared_statement_objects
@@ -1431,7 +1448,7 @@ class OnlineStoreSqlClient:
             for entry, entry_result in zip(entries, batch_results, strict=True):
                 if not self._has_serving_keys(index, entry):
                     continue
-                entry_result.update(self._history_keys(history_keys, entry))
+                entry_result.update(self._history_keys(index, history_keys, entry))
                 for name in output_names:
                     default = (
                         0
@@ -1511,6 +1528,7 @@ class OnlineStoreSqlClient:
         scan_statements: dict[int, sql.text] | None = None,
     ):
         """Execute prepared statements in parallel using aiomysql engine."""
+        deadline = None if timeout is None else time.monotonic() + timeout
         batch_results, entry_values, prepared, scan_executions = self._batch_statements(
             entries, prepared_statement_objects, scan_statements=scan_statements
         )
@@ -1527,7 +1545,8 @@ class OnlineStoreSqlClient:
             if prepared or scan_executions
             else ({}, {})
         )
-        return self._stitch_batch_results(
+        unmatched: dict[int, list[int]] = {}
+        vectors, serving_keys = self._stitch_batch_results(
             entries,
             batch_results,
             prepared_statement_objects,
@@ -1535,7 +1554,20 @@ class OnlineStoreSqlClient:
             parallel_results,
             scan_executions,
             scan_results,
+            unmatched,
         )
+        for index, positions in unmatched.items():
+            # without the entry that claimed the row, each round has fewer entries
+            again, _ = self._batch_vector_results(
+                [entries[i] for i in positions],
+                {index: prepared_statement_objects[index]},
+                timeout=None
+                if deadline is None
+                else max(deadline - time.monotonic(), 0),
+            )
+            for i, vector in zip(positions, again, strict=True):
+                vectors[i].update(vector)
+        return vectors, serving_keys
 
     async def _batch_vector_results_async(
         self,
@@ -1562,7 +1594,8 @@ class OnlineStoreSqlClient:
                 _scan_specs(scan_executions),
                 connection_pool=await self._loop_connection_pool(),
             )
-        return self._stitch_batch_results(
+        unmatched: dict[int, list[int]] = {}
+        vectors, serving_keys = self._stitch_batch_results(
             entries,
             batch_results,
             prepared_statement_objects,
@@ -1570,7 +1603,17 @@ class OnlineStoreSqlClient:
             parallel_results,
             scan_executions,
             scan_results,
+            unmatched,
         )
+        for index, positions in unmatched.items():
+            # without the entry that claimed the row, each round has fewer entries
+            again, _ = await self._batch_vector_results_async(
+                [entries[i] for i in positions],
+                {index: prepared_statement_objects[index]},
+            )
+            for i, vector in zip(positions, again, strict=True):
+                vectors[i].update(vector)
+        return vectors, serving_keys
 
     async def _loop_connection_pool(self):
         """This event loop's own connection pool, created once and kept while the loop lives.

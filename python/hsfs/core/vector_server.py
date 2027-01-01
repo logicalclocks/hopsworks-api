@@ -498,6 +498,10 @@ class VectorServer:
                     return True
         return False
 
+    def _reads_inference_helpers(self, logging_data: bool) -> bool:
+        """Whether a read returns the inference helpers with the features, as the statements of the SQL client do."""
+        return bool(logging_data or self._fetch_inference_helpers_for_transformations)
+
     def _setup_sql_client(
         self,
         entity: feature_view.FeatureView | training_dataset.TrainingDataset,
@@ -679,6 +683,7 @@ class VectorServer:
         projection: tuple[int, ...] | None,
         native_read: online_store_rest_client_engine._NativeRead | None,
         timeout: float | None = None,
+        logging_data: bool = False,
     ) -> Any:
         """One vector from the REST client, blocking; the async driver runs it on a worker thread.
 
@@ -710,6 +715,7 @@ class VectorServer:
                 return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
                 timeout=timeout,
                 projection=projection,
+                with_inference_helpers=self._reads_inference_helpers(logging_data),
             )
         except Exception:
             # the overlay results will never be applied: stop the queued work
@@ -739,7 +745,12 @@ class VectorServer:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("_get_feature_vector Online REST client")
             serving_vector = self._read_rest_vector(
-                rondb_entry, allow_missing, projection, native_read, timeout
+                rondb_entry,
+                allow_missing,
+                projection,
+                native_read,
+                timeout,
+                logging_data,
             )
         else:
             if _logger.isEnabledFor(logging.DEBUG):
@@ -775,6 +786,7 @@ class VectorServer:
                 projection,
                 native_read,
                 timeout,
+                logging_data,
             )
         else:
             serving_vector = await _bounded(
@@ -960,6 +972,7 @@ class VectorServer:
         native_read: online_store_rest_client_engine._NativeRead | None,
         arrow: bool,
         timeout: float | None = None,
+        logging_data: bool = False,
     ) -> Any:
         """The batch counterpart of [`_read_rest_vector`][].
 
@@ -990,6 +1003,7 @@ class VectorServer:
             return_type=self.rest_client_engine.RETURN_TYPE_FEATURE_VALUE_DICT,
             timeout=timeout,
             projection=projection,
+            with_inference_helpers=self._reads_inference_helpers(logging_data),
         )
         if overlay_begun is None:
             return vectors
@@ -1021,7 +1035,13 @@ class VectorServer:
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("get_batch_feature_vector Online REST client")
             batch_results = self._read_rest_vectors(
-                rondb_entries, allow_missing, projection, native_read, arrow, timeout
+                rondb_entries,
+                allow_missing,
+                projection,
+                native_read,
+                arrow,
+                timeout,
+                logging_data,
             )
         else:
             if _logger.isEnabledFor(logging.DEBUG):
@@ -1068,6 +1088,7 @@ class VectorServer:
                 native_read,
                 arrow,
                 timeout,
+                logging_data,
             )
         else:
             batch_results, _ = await _bounded(
@@ -2388,8 +2409,14 @@ class VectorServer:
     def _history_keys(
         self, statement, names: dict[str, str], entry: dict[str, Any]
     ) -> dict[str, Any]:
+        types = {
+            param.name: getattr(param, "type", None)
+            for param in statement.prepared_statement_parameters
+        }
         return {
-            name: self._entry_value(entry, key, statement)
+            name: entity_key._feature_value(
+                self._entry_value(entry, key, statement), types.get(key)
+            )
             for name, key in names.items()
         }
 

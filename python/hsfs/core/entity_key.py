@@ -100,6 +100,15 @@ def _coerce_for_feature_type(value: Any, feature_type: str | None) -> Any:
     return value
 
 
+def _feature_value(value: Any, feature_type: str | None) -> Any:
+    """An entry's value for a key as the online store returns it: 7 for the "7" that selects a BIGINT of 7."""
+    if value is None:
+        return None
+    with contextlib.suppress(FeatureStoreException):
+        return _coerce_for_feature_type(value, feature_type)
+    return value
+
+
 def _entity_key(value: Any, feature_type: str | None) -> Any:
     """The value that a request and a returned row share when they name the same entity.
 

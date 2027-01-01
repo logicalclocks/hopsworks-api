@@ -397,6 +397,7 @@ class OnlineStoreRestClientEngine:
         metadata_options: dict[str, bool] | None = None,
         drop_missing: bool = False,
         inference_helpers_only: bool = False,
+        with_inference_helpers: bool = False,
         return_type: str = RETURN_TYPE_FEATURE_VALUE_DICT,
         timeout: float | None = None,
         projection: tuple[int, ...] | None = None,
@@ -415,6 +416,7 @@ class OnlineStoreRestClientEngine:
                 Keys are "featureName" and "featureType" and values are boolean.
             drop_missing: Whether to drop missing features from the feature vector. Requires including detailed status.
             inference_helpers_only: Whether to return only the inference helper columns.
+            with_inference_helpers: Whether to return the inference helper columns with the features.
             return_type: The type of the return value. Either "feature_value_dict", "feature_value_list" or "response_json".
             timeout: Seconds to wait for the response. The configured REST default applies when unset.
             projection: Response positions to read the caller's vector from, in the caller's order.
@@ -461,6 +463,7 @@ class OnlineStoreRestClientEngine:
                 detailed_status=response.get("detailedStatus", None),
                 drop_missing=drop_missing,
                 inference_helpers_only=inference_helpers_only,
+                with_inference_helpers=with_inference_helpers,
                 return_type=return_type,
                 projection=projection,
             )
@@ -473,6 +476,7 @@ class OnlineStoreRestClientEngine:
         metadata_options: dict[str, bool] | None = None,
         drop_missing: bool = False,
         inference_helpers_only: bool = False,
+        with_inference_helpers: bool = False,
         return_type: str = RETURN_TYPE_FEATURE_VALUE_DICT,
         timeout: float | None = None,
         projection: tuple[int, ...] | None = None,
@@ -490,6 +494,7 @@ class OnlineStoreRestClientEngine:
                 Keys are "featureName" and "featureType" and values are boolean.
             drop_missing: Whether to drop missing features from the feature vector. Requires including detailed status.
             inference_helpers_only: Whether to return only the inference helper columns.
+            with_inference_helpers: Whether to return the inference helper columns with the features.
             return_type: The type of the return value. Either "feature_value_dict", "feature_value_list" or "response_json".
             timeout: Seconds to wait for the response. The configured REST default applies when unset.
             projection: Response positions to read the caller's vector from, in the caller's order.
@@ -561,6 +566,7 @@ class OnlineStoreRestClientEngine:
                     drop_missing=drop_missing,
                     return_type=return_type,
                     inference_helpers_only=inference_helpers_only,
+                    with_inference_helpers=with_inference_helpers,
                     projection=projection,
                 )
                 for row, detailed_status in itertools.zip_longest(
@@ -722,6 +728,7 @@ class OnlineStoreRestClientEngine:
         detailed_status: list[dict[str, Any]] = None,
         return_type: str = RETURN_TYPE_FEATURE_VALUE_LIST,
         inference_helpers_only: bool = False,
+        with_inference_helpers: bool = False,
         projection: tuple[int, ...] | None = None,
     ) -> list[Any] | dict[str, Any] | None:
         """Convert the response from the RonDB Rest Server Feature Store API to a feature:value dict.
@@ -736,6 +743,7 @@ class OnlineStoreRestClientEngine:
                 Keys include operationId, featureGroupId, httpStatus and message.
             return_type: The type of the return value. Either "feature_value_dict" or "feature_value_list".
             inference_helpers_only: Whether to return only the inference helper columns.
+            with_inference_helpers: Whether to return the inference helper columns with the features.
             projection: Response positions to read the caller's vector from, in the caller's order.
                 Ignored when a read failed, since the row is then not the shape it was prepared against.
 
@@ -745,6 +753,7 @@ class OnlineStoreRestClientEngine:
             A projected row is returned as a list in the projection's order instead, or as `None` for a
             null row the caller asked to have dropped.
         """
+        wanted = (True, False) if with_inference_helpers else (inference_helpers_only,)
         row_feature_values = self._decode_rdrs_feature_values(row_feature_values)
         if drop_missing and (
             detailed_status is None and row_feature_values is not None
@@ -788,7 +797,7 @@ class OnlineStoreRestClientEngine:
                 return [
                     None
                     for is_helper in self.is_inference_helpers_list
-                    if is_helper is inference_helpers_only
+                    if is_helper in wanted
                 ]
             if drop_missing:
                 if _logger.isEnabledFor(logging.DEBUG):
@@ -803,10 +812,7 @@ class OnlineStoreRestClientEngine:
                         self.is_inference_helpers_list,
                         strict=False,
                     )
-                    if (
-                        name not in failed_read_feature_names
-                        and is_helper is inference_helpers_only
-                    )
+                    if (name not in failed_read_feature_names and is_helper in wanted)
                 ]
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("Returning feature vector as list.")
@@ -817,7 +823,7 @@ class OnlineStoreRestClientEngine:
                     self.is_inference_helpers_list,
                     strict=False,
                 )
-                if is_helper is inference_helpers_only
+                if is_helper in wanted
             ]
 
         if return_type == self.RETURN_TYPE_FEATURE_VALUE_DICT:
@@ -837,7 +843,7 @@ class OnlineStoreRestClientEngine:
                         self.is_inference_helpers_list,
                         strict=False,
                     )
-                    if is_helper is inference_helpers_only
+                    if is_helper in wanted
                 }
             if drop_missing:
                 if _logger.isEnabledFor(logging.DEBUG):
@@ -852,10 +858,7 @@ class OnlineStoreRestClientEngine:
                         self.is_inference_helpers_list,
                         strict=False,
                     )
-                    if (
-                        name not in failed_read_feature_names
-                        and is_helper is inference_helpers_only
-                    )
+                    if (name not in failed_read_feature_names and is_helper in wanted)
                 }
             if _logger.isEnabledFor(logging.DEBUG):
                 _logger.debug("Returning feature vector as dict.")
@@ -867,7 +870,7 @@ class OnlineStoreRestClientEngine:
                     self.is_inference_helpers_list,
                     strict=False,
                 )
-                if is_helper is inference_helpers_only
+                if is_helper in wanted
             }
         return None
 

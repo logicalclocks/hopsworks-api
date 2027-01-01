@@ -33,19 +33,18 @@ def _hopsworks_list_histories(column):
     if dtype.startswith(("list<", "large_list<")) and "struct<" in dtype:
         cells = column.array.__arrow_array__().to_pylist()
     elif dtype == "object":
-        cells = None
+        # A request parameter can put a list among the arrays of a retrieved column, so one cell does not tell.
+        arrays = False
         for cell in column:
             if cell is None:
                 continue
-            if type(cell).__name__ != "ndarray" or cell.dtype != object:
-                break
-            if len(cell):
-                if isinstance(cell[0], dict):
-                    cells = []
-                break
-        else:
-            cells = [] if len(column) else None
-        if cells is None:
+            if type(cell).__name__ == "ndarray" and cell.dtype == object:
+                arrays = True
+            elif type(cell) is not list:
+                return column
+            if len(cell) and not isinstance(cell[0], dict):
+                return column
+        if not arrays and any(cell is not None for cell in column):
             return column
         cells = [
             cell.tolist() if type(cell).__name__ == "ndarray" else cell
