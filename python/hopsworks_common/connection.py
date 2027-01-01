@@ -561,10 +561,11 @@ class Connection:
         if not self._connected:
             return  # the connection is already closed
 
+        client._stop()
+        # After the client has stopped, or another thread could create an OpenSearch client for this login once more.
         opensearch = sys.modules.get("hopsworks_common.core.opensearch")
         if opensearch is not None and opensearch.OpenSearchClientSingleton._instance:
             opensearch.OpenSearchClientSingleton._close_all()
-        client._stop()
         # Nothing to stop unless hsfs was actually used on this connection.
         if "hsfs.engine" in sys.modules:
             from hsfs import engine

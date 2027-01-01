@@ -104,8 +104,8 @@ class VectorDbClient:
     _knn_filter_engines = ("faiss", "lucene")
     # Token refresh keeps its wrapper; logout and connector invalidation replace it.
     _field_knn_filter = weakref.WeakKeyDictionary()
-    # Fields whose OpenSearch refused a filter inside the knn clause, and until when (time.monotonic()) to keep the filter outside it.
-    # Bounded so that a field is tried again once its OpenSearch is upgraded in place.
+    # Fields that take no filter inside the knn clause, by their engine or as OpenSearch refused it, and until when (time.monotonic()) to keep the filter outside it.
+    # Bounded so that a field is tried again once its index is rebuilt or its OpenSearch is upgraded in place.
     _knn_filter_refused_until = weakref.WeakKeyDictionary()
     _knn_filter_refused_seconds = 300
 
@@ -322,6 +322,30 @@ class VectorDbClient:
             results = search(
                 min(VectorDbClient._index_result_limit_k.get(index_name, k), 3 * k)
             )
+
+        if not exact:
+            self._warn_when_incomplete(results, index_name)
+            found = len(results["hits"]["hits"])
+            filtered_after_search = (
+                embedding_feature.feature_group.feature_store_id,
+                index_name,
+                col_name,
+            ) in VectorDbClient._knn_filter_refused_until.get(opensearch_client, {})
+            if (
+                filter is not None
+                and not radial
+                and found < k
+                and filtered_after_search
+            ):
+                _logger.warning(
+                    "Found %s of %s neighbors in %s. "
+                    "The index of %s applies a filter only to the nearest neighbors it has found, so more rows can match. "
+                    "Use exact=True to get them all.",
+                    found,
+                    k,
+                    index_name,
+                    col_name,
+                )
 
         # https://opensearch.org/docs/latest/search-plugins/knn/approximate-knn/#spaces
         return [
@@ -573,21 +597,35 @@ class VectorDbClient:
 
     @staticmethod
     def _check_complete(response: dict[str, Any], index_name: str) -> None:
-        """Raise when a search response covers only some of the index, which OpenSearch reports without an error."""
+        """Raise when an exact search covers only some of the index."""
+        reason = VectorDbClient._incomplete_reason(response)
+        if reason:
+            raise FeatureStoreException(
+                f"The exact search of {index_name} {reason}, so it cannot tell the true nearest neighbors. "
+                "Retry when the index is healthy, or with a longer timeout in options."
+            )
+
+    @staticmethod
+    def _warn_when_incomplete(response: dict[str, Any], index_name: str) -> None:
+        reason = VectorDbClient._incomplete_reason(response)
+        if reason:
+            _logger.warning(
+                "The search of %s %s, so nearer neighbors can be missing.",
+                index_name,
+                reason,
+            )
+
+    @staticmethod
+    def _incomplete_reason(response: dict[str, Any]) -> str | None:
+        """How a search covers only some of the index, which OpenSearch reports without an error."""
+        if response.get("timed_out"):
+            return "timed out"
         shards = response.get("_shards") or {}
         total = shards.get("total", 0)
         # Skipped shards are counted as successful.
-        if response.get("timed_out") or shards.get("successful", total) < total:
-            raise FeatureStoreException(
-                f"The exact search of {index_name} "
-                + (
-                    "timed out"
-                    if response.get("timed_out")
-                    else f"reached {shards.get('successful')} of {total} shards"
-                )
-                + ", so it cannot tell the true nearest neighbors. "
-                "Retry when the index is healthy, or with a longer timeout in options."
-            )
+        if shards.get("successful", total) < total:
+            return f"reached {shards.get('successful')} of {total} shards"
+        return None
 
     @staticmethod
     def _opensearch_reason(error: TransportError) -> str:
@@ -627,7 +665,7 @@ class VectorDbClient:
             opensearch_client, feature_store_id, index_name, col_name
         )
         try:
-            return opensearch_client._search(
+            results = opensearch_client._search(
                 body={
                     **body,
                     "query": self._knn_query(
@@ -637,6 +675,9 @@ class VectorDbClient:
                 index=index_name,
                 options=options,
             )
+            if filter_inside:
+                refused_fields.pop(key, None)
+            return results
         except VectorDatabaseException as e:
             if not filter_inside or not self._is_knn_filter_refusal(e):
                 raise
@@ -645,12 +686,7 @@ class VectorDbClient:
             col_name,
             index_name,
         )
-        refused_fields = VectorDbClient._knn_filter_refused_until.setdefault(
-            opensearch_client, {}
-        )
-        refused_fields[key] = (
-            time.monotonic() + VectorDbClient._knn_filter_refused_seconds
-        )
+        VectorDbClient._keep_knn_filter_outside(opensearch_client, key)
         return opensearch_client._search(
             body={
                 **body,
@@ -698,12 +734,16 @@ class VectorDbClient:
 
         Decided per field, not per index: a default project index created before Hopsworks 5.1 keeps its nmslib fields and gets faiss fields from feature groups created since.
         A field without `method` was created by Hopsworks 3.7 and is on nmslib too.
-        When the mapping cannot be read or does not show the field, the filter stays inside the knn clause, as for every field created since 5.1.
+        When the mapping cannot be read or does not show the field, the filter stays where it was, which at first is inside the knn clause, as for every field created since 5.1.
         A refused or missing mapping is remembered, so it is not read again for every search; other failures are not.
+        An engine without support is remembered for some minutes, in `_knn_filter_refused_until`.
         """
         key = (feature_store_id, index_name, col_name)
         fields = VectorDbClient._field_knn_filter.setdefault(opensearch_client, {})
         if key not in fields:
+            was_outside = key in VectorDbClient._knn_filter_refused_until.get(
+                opensearch_client, {}
+            )
             try:
                 response = opensearch_client._get_field_mapping(
                     index=index_name, field=col_name
@@ -712,9 +752,12 @@ class VectorDbClient:
                 _logger.debug(
                     "Could not read the mapping of %s in %s", col_name, index_name
                 )
-                return True
+                return not was_outside
             if response is None:
                 _logger.debug("No readable mapping of %s in %s", col_name, index_name)
+                if was_outside:
+                    VectorDbClient._keep_knn_filter_outside(opensearch_client, key)
+                    return False
                 fields[key] = True
                 return True
             mapping = next(
@@ -726,11 +769,20 @@ class VectorDbClient:
                 None,
             )
             if mapping is None:
-                return True
-            fields[key] = (
-                mapping.get("method", {}).get("engine") in self._knn_filter_engines
-            )
+                return not was_outside
+            if mapping.get("method", {}).get("engine") not in self._knn_filter_engines:
+                VectorDbClient._keep_knn_filter_outside(opensearch_client, key)
+                return False
+            fields[key] = True
         return fields[key]
+
+    @classmethod
+    def _keep_knn_filter_outside(
+        cls, opensearch_client: ProjectOpenSearchClient, key: tuple[int, str, str]
+    ) -> None:
+        cls._knn_filter_refused_until.setdefault(opensearch_client, {})[key] = (
+            time.monotonic() + cls._knn_filter_refused_seconds
+        )
 
     def _convert_to_pandas_type(self, schema, result):
         for feature in schema:

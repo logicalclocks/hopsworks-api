@@ -137,8 +137,18 @@ class TestConnection:
     def test_connect(self, mocker):
         pass
 
-    def test_close(self, mocker):
-        pass
+    def test_close_closes_opensearch_after_the_client(self, mocker):
+        # Another thread can create an OpenSearch client until the client has stopped.
+        from hopsworks_common.core import opensearch
+
+        calls = mocker.Mock()
+        mocker.patch("hopsworks_common.connection.client._stop", calls.stop)
+        singleton = mocker.patch.object(opensearch, "OpenSearchClientSingleton")
+        singleton._close_all = calls.close_all
+
+        Connection._close(MagicMock(_connected=True))
+
+        assert [c[0] for c in calls.mock_calls] == ["stop", "close_all"]
 
     def test_connection(self, mocker):
         pass

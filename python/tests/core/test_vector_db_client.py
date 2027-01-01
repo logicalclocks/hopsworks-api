@@ -868,6 +868,55 @@ class TestVectorDbClient:
         }
 
     @pytest.mark.parametrize(
+        ("engine", "filtered", "exact", "warned"),
+        [
+            ("nmslib", True, False, True),
+            ("nmslib", False, False, False),
+            ("nmslib", True, True, False),
+            ("faiss", True, False, False),
+        ],
+    )
+    def test_find_neighbors_warns_when_a_filter_can_hide_rows(
+        self, caplog, engine, filtered, exact, warned
+    ):
+        self.mock_os_wrapper._get_field_mapping.return_value = self._field_mapping(
+            "f2", engine
+        )
+
+        with caplog.at_level("WARNING"):
+            self.target._find_neighbors(
+                [1.0, 2.0, 3.0],
+                feature=self.f2,
+                k=5,
+                filter=self.f3 > 10 if filtered else None,
+                exact=exact,
+            )
+
+        assert ("Use exact=True" in caplog.text) == warned
+
+    @pytest.mark.parametrize(
+        ("answer", "warning"),
+        [
+            ({"timed_out": True}, "timed out"),
+            (
+                {"_shards": {"total": 3, "successful": 2, "failed": 1}},
+                "reached 2 of 3 shards",
+            ),
+            ({"_shards": {"total": 3, "successful": 3, "failed": 0}}, None),
+        ],
+    )
+    def test_find_neighbors_warns_when_part_of_the_index_is_missing(
+        self, caplog, answer, warning
+    ):
+        self.mock_os_wrapper._search.side_effect = None
+        self.mock_os_wrapper._search.return_value = {"hits": {"hits": []}, **answer}
+
+        with caplog.at_level("WARNING"):
+            assert self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2) == []
+
+        assert (warning in caplog.text) if warning else not caplog.text
+
+    @pytest.mark.parametrize(
         "lookup, mapping_reads",
         [
             # Refused or missing, which the wrapper answers with None: remembered, so the mapping is read once.
@@ -922,6 +971,62 @@ class TestVectorDbClient:
         assert self.target._supports_knn_filter(
             self.mock_os_wrapper, 99, index, "11_emb"
         )
+
+    def test_find_neighbors_reads_the_engine_again_after_a_while(self):
+        index = "2249__embedding_default_embedding"
+        self.mock_os_wrapper._get_field_mapping.side_effect = [
+            self._field_mapping("f2", "nmslib"),
+            # The index was rebuilt.
+            self._field_mapping("f2", "faiss"),
+        ]
+
+        def search():
+            self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+            return self._knn_shape(
+                self.mock_os_wrapper._search.call_args.kwargs["body"]
+            )[0]
+
+        assert [search(), search()] == ["outside", "outside"]
+        vector_db_client.VectorDbClient._knn_filter_refused_until[self.mock_os_wrapper][
+            99, index, "f2"
+        ] = time.monotonic() - 1
+        assert [search(), search()] == ["inside", "inside"]
+        assert self.mock_os_wrapper._get_field_mapping.call_count == 2
+        # Or a search that finds few would still warn that the filter is applied after it.
+        assert not vector_db_client.VectorDbClient._knn_filter_refused_until[
+            self.mock_os_wrapper
+        ]
+
+    @pytest.mark.parametrize(
+        ("answer", "reads"),
+        [
+            # A mapping that the user may not read is not asked for again in the next minutes.
+            (None, 2),
+            (TransportError(503, "unavailable"), 3),
+            ({}, 3),
+        ],
+    )
+    def test_find_neighbors_keeps_the_filter_outside_while_the_mapping_cannot_be_read(
+        self, answer, reads
+    ):
+        self.mock_os_wrapper._get_field_mapping.side_effect = [
+            self._field_mapping("f2", "nmslib"),
+            answer,
+            answer,
+        ]
+
+        def search():
+            self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
+            return self._knn_shape(
+                self.mock_os_wrapper._search.call_args.kwargs["body"]
+            )[0]
+
+        assert search() == "outside"
+        vector_db_client.VectorDbClient._knn_filter_refused_until[self.mock_os_wrapper][
+            99, "2249__embedding_default_embedding", "f2"
+        ] = time.monotonic() - 1
+        assert [search(), search()] == ["outside", "outside"]
+        assert self.mock_os_wrapper._get_field_mapping.call_count == reads
 
     @pytest.mark.parametrize("engines", [("nmslib", "faiss"), ("faiss", "nmslib")])
     def test_find_neighbors_mapping_cache_is_scoped_to_client(self, mocker, engines):
@@ -1306,7 +1411,10 @@ class TestVectorDbClient:
             self.target._find_neighbors([1.0, 2.0, 3.0], feature=self.f2, k=2)
 
         assert client.search.call_count == 1
-        assert vector_db_client.VectorDbClient._knn_filter_refused_until == {}
+        # The engine alone keeps the filter outside.
+        assert bool(vector_db_client.VectorDbClient._knn_filter_refused_until) is (
+            engine == "nmslib"
+        )
 
     def test_convert_to_pandas_type_timestamp_keeps_milliseconds(self):
         # OpenSearch stores timestamps as epoch ms; sub-second precision must
