@@ -68,7 +68,17 @@ def _hopsworks_list_histories(column, history=False):
 def _hopsworks_row_dicts(value):
     """`value` with the rows of a Spark array of structs as dictionaries."""
     if type(value) is list and value and hasattr(value[0], "asDict"):
-        return [row.asDict(recursive=True) for row in value]
+        # asDict is slow, and only a row with nested values needs it
+        names = value[0].__fields__
+        rows = []
+        for row in value:
+            for cell in row:
+                if isinstance(cell, (tuple, list, dict)):
+                    rows.append(row.asDict(recursive=True))
+                    break
+            else:
+                rows.append(dict(zip(names, row)))  # noqa: B905
+        return rows
     return value
 
 
@@ -83,16 +93,25 @@ def _to_pandas(table: pa.Table, **options: Any) -> pd.DataFrame:
     """
     import pyarrow as pa
 
-    frame = table.to_pandas(**options)
-    for name, dtype in zip(table.schema.names, table.schema.types, strict=True):
-        if (
-            (pa.types.is_list(dtype) or pa.types.is_large_list(dtype))
-            and pa.types.is_struct(dtype.value_type)
-            and any(pa.types.is_integer(field.type) for field in dtype.value_type)
-            and name in frame.columns
-            and frame[name].dtype == object
-        ):
-            frame[name] = (
-                table[name].to_pandas(integer_object_nulls=True).set_axis(frame.index)
-            )
+    types_mapper = options.get("types_mapper")
+    histories = [
+        i
+        for i, dtype in enumerate(table.schema.types)
+        if (pa.types.is_list(dtype) or pa.types.is_large_list(dtype))
+        and pa.types.is_struct(dtype.value_type)
+        and any(pa.types.is_integer(field.type) for field in dtype.value_type)
+        and (types_mapper is None or types_mapper(dtype) is None)
+    ]
+    # Converting a history is the expensive part, so the first conversion gets nulls in its place.
+    rest = table
+    for i in histories:
+        rest = rest.set_column(i, table.schema.names[i], pa.nulls(table.num_rows))
+    frame = rest.to_pandas(**options)
+    for i in histories:
+        name = table.schema.names[i]
+        if name not in frame.columns:
+            return table.to_pandas(**options)
+        frame[name] = (
+            table[i].to_pandas(integer_object_nulls=True).set_axis(frame.index)
+        )
     return frame

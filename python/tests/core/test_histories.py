@@ -141,6 +141,29 @@ class TestCollectedFeature:
         assert [row["out"] for row in result] == EXPECTED
 
 
+class TestToPandas:
+    def test_keeps_the_order_and_the_index(self):
+        frame = pd.DataFrame({"a": [1, 2], "z": ["x", "y"]}, index=[7, 9])
+        table = pa.Table.from_pandas(frame)
+        table = table.add_column(1, TABLE.schema.field("c"), TABLE["c"])
+
+        result = _histories._to_pandas(table)
+
+        assert list(result.columns) == ["a", "c", "z"]
+        assert result.index.tolist() == [7, 9]
+        pd.testing.assert_frame_equal(result[["a", "z"]], frame)
+        assert [row["cnt"] for row in result["c"].iloc[0]] == [BIG, None]
+        assert len(result["c"].iloc[1]) == 0
+
+    def test_a_mapped_type_is_kept(self):
+        result = _histories._to_pandas(TABLE, types_mapper=pd.ArrowDtype)
+
+        assert result.dtypes.equals(TABLE.to_pandas(types_mapper=pd.ArrowDtype).dtypes)
+
+    def test_without_rows(self):
+        assert _histories._to_pandas(TABLE.slice(0, 0)).columns.tolist() == ["c"]
+
+
 class TestHelpers:
     def test_numeric_arrays_are_left_alone(self):
         column = pd.Series([np.array([1.0, 2.0]), np.array([])])
@@ -148,9 +171,14 @@ class TestHelpers:
         assert _histories._hopsworks_list_histories(column) is column
 
     def test_rows_become_dictionaries(self):
-        row = pytest.importorskip("pyspark.sql").Row(a=1)
+        Row = pytest.importorskip("pyspark.sql").Row
+        rows = [Row(a=1, b=None), Row(a=2, b=[Row(c=3)]), Row(a=4, b=Row(c=5))]
 
-        assert _histories._hopsworks_row_dicts([row]) == [{"a": 1}]
+        assert _histories._hopsworks_row_dicts(rows) == [
+            {"a": 1, "b": None},
+            {"a": 2, "b": [{"c": 3}]},
+            {"a": 4, "b": {"c": 5}},
+        ]
         assert _histories._hopsworks_row_dicts([1.0]) == [1.0]
 
 
