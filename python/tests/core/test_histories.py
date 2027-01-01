@@ -1,0 +1,156 @@
+#
+#   Copyright 2026 Hopsworks AB
+#
+#   Licensed under the Apache License, Version 2.0 (the "License");
+#   you may not use this file except in compliance with the License.
+#   You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+#   Unless required by applicable law or agreed to in writing, software
+#   distributed under the License is distributed on an "AS IS" BASIS,
+#   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#   See the License for the specific language governing permissions and
+#   limitations under the License.
+#
+"""Python and pandas UDFs get a collected feature in one form, whichever engine or store it came from."""
+
+from __future__ import annotations
+
+import datetime
+
+import pandas as pd
+import pytest
+from hopsworks_common.core.constants import HAS_POLARS, HAS_PYARROW
+
+
+if not HAS_PYARROW:
+    pytest.skip("Arrow data needs pyarrow", allow_module_level=True)
+
+import numpy as np
+import pyarrow as pa
+from hsfs import engine
+from hsfs.core import _histories
+from hsfs.core.transformation_execution_dag import TransformationExecutionDAG
+from hsfs.core.transformation_function_engine import TransformationFunctionEngine
+from hsfs.engine import python
+from hsfs.hopsworks_udf import udf
+from hsfs.transformation_function import TransformationFunction, TransformationType
+
+
+BIG = 2**53 + 1
+TYPE = "array<struct<ts:timestamp,cnt:bigint,flag:boolean>>"
+HISTORY = [
+    {"ts": datetime.datetime(2026, 12, 2), "cnt": BIG, "flag": True},
+    {"ts": datetime.datetime(2026, 12, 1), "cnt": None, "flag": None},
+]
+TABLE = pa.table(
+    {"c": [HISTORY, []]},
+    schema=pa.schema(
+        [
+            (
+                "c",
+                pa.list_(
+                    pa.struct(
+                        [
+                            ("ts", pa.timestamp("us")),
+                            ("cnt", pa.int64()),
+                            ("flag", pa.bool_()),
+                        ]
+                    )
+                ),
+            )
+        ]
+    ),
+)
+EXPECTED = [f"list {BIG} True", "empty"]
+
+
+@udf(str, mode="python")
+def describe(c):
+    return f"{type(c).__name__} {c[0]['cnt']} {c[0]['flag']}" if c else "empty"
+
+
+@udf(str, mode="pandas")
+def describe_pandas(c):
+    return c.apply(
+        lambda v: f"{type(v).__name__} {v[0]['cnt']} {v[0]['flag']}" if v else "empty"
+    )
+
+
+def _run(function, data, online=False, types=None, column="c"):
+    graph = TransformationExecutionDAG(
+        [
+            TransformationFunction(
+                1,
+                hopsworks_udf=function(column).alias("out"),
+                transformation_type=TransformationType.MODEL_DEPENDENT,
+            )
+        ],
+        feature_types=types or {"c": TYPE},
+    )
+    return TransformationFunctionEngine._apply_transformation_functions(
+        execution_graph=graph, data=data, online=online
+    )
+
+
+@pytest.fixture(autouse=True)
+def python_engine():
+    engine._set_instance(engine=python.Engine(), engine_type="python")
+
+
+@pytest.mark.parametrize("function", [describe, describe_pandas])
+class TestCollectedFeature:
+    def test_pandas(self, function):
+        result = _run(function, _histories._to_pandas(TABLE))
+
+        assert result["out"].tolist() == EXPECTED
+
+    @pytest.mark.skipif(not HAS_POLARS, reason="polars is not installed")
+    def test_polars(self, function):
+        import polars as pl
+
+        result = _run(function, pl.from_arrow(TABLE))
+
+        assert result["out"].to_list() == EXPECTED
+
+    def test_online(self, function):
+        result = _run(function, [{"c": HISTORY}, {"c": []}], online=True)
+
+        assert [row["out"] for row in result] == EXPECTED
+
+
+class TestHelpers:
+    def test_numeric_arrays_are_left_alone(self):
+        column = pd.Series([np.array([1.0, 2.0]), np.array([])])
+
+        assert _histories._hopsworks_list_histories(column) is column
+
+    def test_rows_become_dictionaries(self):
+        row = pytest.importorskip("pyspark.sql").Row(a=1)
+
+        assert _histories._hopsworks_row_dicts([row]) == [{"a": 1}]
+        assert _histories._hopsworks_row_dicts([1.0]) == [1.0]
+
+
+def test_a_boolean_input_is_a_boolean_online():
+    @udf(str, mode="python")
+    def text(f):
+        return str(f)
+
+    data = [{"f": 1}, {"f": 0}, {"f": None}]
+    result = _run(text, data, online=True, types={"f": "boolean"}, column="f")
+
+    assert [row["out"] for row in result] == ["True", "False", "None"]
+    assert [row["f"] for row in result if "f" in row] in ([], [1, 0, None])
+
+
+def test_parameters_replace_a_column_where_they_are_passed():
+    data = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+
+    result = TransformationFunctionEngine._update_request_parameter_data(
+        data, [{"a": 9}, {}]
+    )
+
+    assert sorted(result.columns) == ["a", "b"]
+    assert result["a"].tolist() == [9, 2]

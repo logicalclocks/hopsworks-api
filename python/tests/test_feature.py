@@ -14,7 +14,12 @@
 #   limitations under the License.
 #
 
+import json
+from datetime import date, datetime
+from decimal import Decimal
 
+import numpy as np
+import pytest
 from hsfs import feature, feature_group
 
 
@@ -219,3 +224,48 @@ class TestFeature:
 
         # Assert
         assert result == "test_fs_test_1_feature_name"
+
+
+class TestFilterValues:
+    @pytest.mark.parametrize(
+        "type_, value, expected",
+        [
+            (
+                "timestamp",
+                datetime(2026, 1, 1, 2, 30, 0, 500000),
+                "2026-01-01 02:30:00.5",
+            ),
+            ("timestamp", datetime(2026, 1, 1, 2, 30), "2026-01-01 02:30:00"),
+            ("timestamp", None, None),
+            ("date", datetime(2026, 1, 1, 2, 30), date(2026, 1, 1)),
+            ("bigint", 2**53 + 1, 2**53 + 1),
+        ],
+    )
+    def test_comparison(self, type_, value, expected):
+        assert (feature.Feature("f", type_) == value)._value == expected
+
+    def test_a_timestamp_compares_with_a_feature(self):
+        other = feature.Feature("g", "timestamp")
+
+        assert (feature.Feature("f", "timestamp") > other)._value is other
+
+    @pytest.mark.parametrize(
+        "type_, values, expected",
+        [
+            (
+                "timestamp",
+                [datetime(2026, 1, 1, 0, 0, 0, 250000)],
+                ["2026-01-01 00:00:00.25"],
+            ),
+            ("date", [date(2026, 1, 1), None], ["2026-01-01", None]),
+            ("decimal(10,2)", [Decimal("1.10")], ["1.10"]),
+            ("bigint", np.array([5, 6]), [5, 6]),
+            ("bigint", (5, 6), [5, 6]),
+            ("bigint", 5, [5]),
+            ("string", "ab", ["ab"]),
+        ],
+    )
+    def test_isin(self, type_, values, expected):
+        value = feature.Feature("f", type_).isin(values)._value
+
+        assert json.loads(value) == expected

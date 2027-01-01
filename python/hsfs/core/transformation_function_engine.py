@@ -43,7 +43,7 @@ from hsfs import (
     training_dataset,
     transformation_function,
 )
-from hsfs.core import arrow_udf, transformation_function_api
+from hsfs.core import _histories, arrow_udf, transformation_function_api
 from hsfs.core.transformation_execution_dag import (
     TransformationExecutionDAG,
     _dropped_feature_names,
@@ -636,17 +636,24 @@ class TransformationFunctionEngine:
             # a request parameter supplied unprefixed reaches a prefixed
             # transformation instead of materializing as a None placeholder.
             prefix = tf.hopsworks_udf.feature_name_prefix or ""
+            # The online store has the integers 0 and 1 for booleans, which training reads as booleans.
+            booleans = execution_graph._boolean_inputs(tf) if online else ()
             name_pairs = [
                 (prefix + feature, feature)
                 for feature in tf.hopsworks_udf.unprefixed_transformation_features
             ]
-            return [
+            inputs = [
                 {
                     prefixed: row[prefixed] if prefixed in row else row.get(unprefixed)
                     for prefixed, unprefixed in name_pairs
                 }
                 for row in rows
             ]
+            for name in booleans:
+                for row in inputs:
+                    if type(row.get(name)) is int:
+                        row[name] = bool(row[name])
+            return inputs
 
         def merge(tf, result):
             for row, output in zip(rows, result, strict=False):
@@ -886,6 +893,22 @@ class TransformationFunctionEngine:
     def _update_request_parameter_data(transformed_data, request_parameters):
         """Merge request parameters into the transformed data."""
         is_batch = isinstance(request_parameters, list)
+        if is_batch and not isinstance(transformed_data, (dict, list)):
+            # A parameter replaces the column of its name, as it does for one dictionary.
+            passed = {name for row in request_parameters for name in row}
+            replaced = {
+                name: list(transformed_data[name])
+                for name in transformed_data.columns
+                if name in passed
+            }
+            if replaced:
+                request_parameters = [
+                    {name: values[i] for name, values in replaced.items()} | row
+                    for i, row in enumerate(request_parameters)
+                ]
+                transformed_data = transformed_data[
+                    [name for name in transformed_data.columns if name not in replaced]
+                ]
 
         if isinstance(transformed_data, pd.DataFrame):
             if is_batch:
@@ -1085,7 +1108,7 @@ class TransformationFunctionEngine:
                 # to_pandas() copies into numpy arrays, releasing Arrow refs.
                 buf = pa.py_buffer(shm.buf[:shm_size])
                 table = ipc.open_stream(buf).read_all()
-                result = table.to_pandas()
+                result = _histories._to_pandas(table)
                 del table, buf
         finally:
             shm.close()

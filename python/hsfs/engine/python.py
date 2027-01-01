@@ -74,6 +74,7 @@ from hsfs import storage_connector as sc
 from hsfs.constructor import query
 from hsfs.constructor.fs_query import FsQuery
 from hsfs.core import (
+    _histories,
     arrow_udf,
     dataset_api,
     delta_engine,
@@ -590,12 +591,14 @@ class Engine:
 
             if isinstance(obj, StreamingBody):
                 obj = BytesIO(obj.read())
-            if _pandas_export._enabled.get():
-                import pyarrow.parquet as pq
+            import pyarrow.parquet as pq
 
-                table = pq.read_table(obj, use_pandas_metadata=True)
-                return table.to_pandas(types_mapper=_pandas_export._map_dtype)
-            return pd.read_parquet(obj)
+            table = pq.read_table(obj, use_pandas_metadata=True)
+            if _pandas_export._enabled.get():
+                return _histories._to_pandas(
+                    table, types_mapper=_pandas_export._map_dtype
+                )
+            return _histories._to_pandas(table)
         raise TypeError(
             f"{data_format} training dataset format is not supported to read as pandas dataframe."
         )
@@ -2248,7 +2251,10 @@ class Engine:
             # avoid per-row pandas overhead. .tolist() converts to native Python
             # types, avoiding numpy scalar overhead inside the UDF.
             features = hopsworks_udf.transformation_features
-            col_lists = [dataframe[f].tolist() for f in features]
+            col_lists = [
+                _histories._hopsworks_list_histories(dataframe[f]).tolist()
+                for f in features
+            ]
             results = [udf(*vals) for vals in zip(*col_lists, strict=False)]
 
             if len(hopsworks_udf.return_types) > 1:

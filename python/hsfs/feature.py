@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import hsfs
@@ -29,6 +31,15 @@ from hsfs.decorators import typechecked
 
 if TYPE_CHECKING:
     from hsfs.feature_group import FeatureGroup
+
+
+def _list_item(value: Any) -> Any:
+    """A value of an `IN` list that JSON has no type for."""
+    if isinstance(value, (date, Decimal)):
+        return str(value)
+    if hasattr(value, "item"):
+        return value.item()
+    raise TypeError(f"Cannot filter on a value of type `{type(value).__name__}`.")
 
 
 @public
@@ -330,10 +341,21 @@ class Feature:
         self._on_demand = on_demand
 
     def _get_filter_value(self, value: Any) -> Any:
+        if value is None or isinstance(value, Feature):
+            return value
         if self.type == "timestamp":
-            return datetime.fromtimestamp(
+            moment = datetime.fromtimestamp(
                 util._convert_event_time_to_timestamp(value) / 1000, tz=timezone.utc
-            ).strftime("%Y-%m-%d %H:%M:%S")
+            )
+            text = moment.strftime("%Y-%m-%d %H:%M:%S")
+            # The backend refuses a fraction that ends in a zero.
+            return (
+                f"{text}.{moment.microsecond:06d}".rstrip("0")
+                if moment.microsecond
+                else text
+            )
+        if self.type == "date" and isinstance(value, datetime):
+            return value.date()
         return value
 
     def __lt__(self, other) -> filter.Filter:
@@ -377,7 +399,12 @@ class Feature:
         Returns:
             A filter that keeps only rows where the feature value is in `other`.
         """
-        return filter.Filter(self, filter.Filter.IN, json.dumps(other))
+        if isinstance(other, str) or not isinstance(other, Iterable):
+            other = [other]
+        values = [self._get_filter_value(value) for value in other]
+        return filter.Filter(
+            self, filter.Filter.IN, json.dumps(values, default=_list_item)
+        )
 
     @public
     def like(self, other: Any) -> filter.Filter:

@@ -18,11 +18,13 @@ import json
 import logging
 import os
 from datetime import date, datetime, timedelta, timezone
+from io import BytesIO
 
 import hopsworks_common
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from hopsworks_common import constants
 from hopsworks_common.core.constants import HAS_POLARS
@@ -681,22 +683,21 @@ class TestPython:
         assert mock_pandas_read_csv.call_count == 1
         assert mock_pandas_read_parquet.call_count == 0
 
-    def test_read_pandas_parquet(self, mocker):
-        # Arrange
-        mock_pandas_read_csv = mocker.patch("pandas.read_csv")
-        mock_pandas_read_parquet = mocker.patch("pandas.read_parquet")
+    def test_read_pandas_parquet(self):
+        big = 2**53 + 1
+        history = [{"n": big}, {"n": None}]
+        buffer = BytesIO()
+        pq.write_table(
+            pa.table({"h": [history, []], "n": [1, 2], "v": [[1.0], [2.0]]}), buffer
+        )
+        buffer.seek(0)
 
-        python_engine = python.Engine()
+        frame = python.Engine()._read_pandas(data_format="parquet", obj=buffer)
 
-        mock_obj = mocker.Mock()
-        mock_obj.read.return_value = b""
-
-        # Act
-        python_engine._read_pandas(data_format="parquet", obj=mock_obj)
-
-        # Assert
-        assert mock_pandas_read_csv.call_count == 0
-        assert mock_pandas_read_parquet.call_count == 1
+        assert [list(cell) for cell in frame["h"]] == [history, []]
+        assert type(frame["h"][0][0]["n"]) is int
+        assert frame["n"].dtype == "int64"
+        assert isinstance(frame["v"][0], np.ndarray)
 
     def test_read_pandas_other(self, mocker):
         # Arrange

@@ -30,6 +30,7 @@ import weakref
 from base64 import b64decode
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from io import BytesIO
 from typing import (
     TYPE_CHECKING,
@@ -52,6 +53,7 @@ from hopsworks_common.core.constants import (
 from hopsworks_common.core.type_systems import _create_extended_type
 from hsfs.client import exceptions, online_store_rest_client
 from hsfs.core import (
+    _histories,
     entity_key,
     feature_view_api,
     online_store_rest_client_api,
@@ -98,35 +100,27 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# Spark and the online store have at most 38 digits.
+_DECIMALS = decimal.Context(prec=38, rounding=decimal.ROUND_HALF_UP)
+
 
 def _with_entry_values(
-    request_parameters: dict[str, Any] | list[dict[str, Any]] | None,
-    entries: dict[str, Any] | list[dict[str, Any]] | None,
-) -> dict[str, Any] | list[dict[str, Any]] | None:
-    """Request parameters backed by the entry's own values, in new dictionaries.
+    request_parameters: dict[str, Any] | None,
+    entry: dict[str, Any] | None,
+    row: dict[str, Any],
+) -> dict[str, Any]:
+    """Request parameters backed by the entry's own values, in a new dictionary.
 
-    The entry's values stand in for the on-demand features a retrieved vector
-    does not carry, which happens when the serving key is not in the online
-    store yet. An explicitly passed parameter always wins.
+    An entry value stands in for a feature that `row`, the retrieved vector, does not carry, which happens when the serving key is not in the online store yet.
+    A retrieved value and an explicitly passed parameter both win over it.
 
-    The result is request-local. The caller's dictionaries are read and never
-    written, so one request cannot leave its parameters behind in the next, and
-    two concurrent requests through one feature view cannot see each other's.
+    The result is request-local.
+    The caller's dictionaries are read and never written, so one request cannot leave its parameters behind in the next, and two concurrent requests through one feature view cannot see each other's.
     """
-    if not request_parameters or not entries:
-        return request_parameters
-    if isinstance(request_parameters, dict):
-        if isinstance(entries, dict):
-            return {**entries, **request_parameters}
-        if len(entries) == 1:
-            return {**entries[0], **request_parameters}
-        return request_parameters
-    if isinstance(entries, list) and len(entries) == len(request_parameters):
-        return [
-            {**entry, **parameters}
-            for entry, parameters in zip(entries, request_parameters, strict=True)
-        ]
-    return request_parameters
+    if not request_parameters or not entry:
+        return request_parameters or {}
+    absent = {name: value for name, value in entry.items() if row.get(name) is None}
+    return {**absent, **request_parameters}
 
 
 def _resume(steps, fetched):
@@ -848,8 +842,6 @@ class VectorServer:
             else {}
         )
 
-        request_parameters = _with_entry_values(request_parameters, entry)
-
         rondb_entry = self._validate_entry(
             entry=entry,
             allow_missing=allow_missing,
@@ -923,6 +915,7 @@ class VectorServer:
             logging_meta_data=logging_meta_data,
             n_processes=n_processes,
             entry=rondb_entry,
+            caller_entry=entry,
         )
         if logging_meta_data is not None:
             logging_meta_data.serving_keys.append(entry)
@@ -1164,8 +1157,6 @@ class VectorServer:
             if logging_meta_data is not None and request_parameters
             else None
         )
-        request_parameters = _with_entry_values(request_parameters, entries)
-
         online_client_choice = self._which_client_and_ensure_initialised(
             force_rest_client=force_rest_client, force_sql_client=force_sql_client
         )
@@ -1313,7 +1304,9 @@ class VectorServer:
             positions.append(len(vectors))
             vectors.append(None)
             rows.append(row)
-            row_parameters.append(request_parameter or {})
+            row_parameters.append(
+                _with_entry_values(request_parameter, entries[idx], row)
+            )
 
             if logging_meta_data is not None:
                 # These lists are parallel to the logged vectors and accumulate across calls, so a dropped entry contributes to none of them, and a view with no request parameters still contributes one empty entry per row.
@@ -1534,6 +1527,7 @@ class VectorServer:
         logging_meta_data: LoggingMetaData = None,
         n_processes: int | None = None,
         entry: dict[str, Any] | None = None,
+        caller_entry: dict[str, Any] | None = None,
     ) -> list[Any] | None:
         """Assemble a single serving vector from fetched and passed feature values.
 
@@ -1550,6 +1544,7 @@ class VectorServer:
             logging_meta_data: Metadata object for logging, if logging is enabled.
             n_processes: Number of processes for parallel transformation execution.
             entry: Serving key values the lookup was made with; a key the lookup did not return is filled from it.
+            caller_entry: The entry as the caller passed it, whose values back the request parameters.
 
         Returns:
             The assembled feature vector as a list, or None if the result was null.
@@ -1566,7 +1561,7 @@ class VectorServer:
             return None
         return self._assemble_rows(
             [row],
-            [request_parameters or {}],
+            [_with_entry_values(request_parameters, caller_entry, row)],
             transformation_context=transformation_context,
             transform=transform,
             on_demand_features=on_demand_features,
@@ -1730,6 +1725,30 @@ class VectorServer:
             ):
                 result_dict[key] = value
 
+    def _is_batch(self, feature_vectors: list[Any], on_demand_features: bool) -> bool:
+        """Whether a list holds feature vectors rather than the values of one.
+
+        When every feature of the view is an array, as in a view of only collected features, one vector is a list of lists too.
+        It is told apart by its arrays, whose elements are no lists.
+        """
+        if not feature_vectors or not all(
+            isinstance(vector, list) for vector in feature_vectors
+        ):
+            return False
+        columns = (
+            self._on_demand_feature_vector_col_name
+            if on_demand_features
+            else self._untransformed_feature_vector_col_name
+        )
+        types = {feature.name: feature.type or "" for feature in self._features}
+        if not all(types.get(name, "").startswith("array<") for name in columns):
+            return True
+        return len(feature_vectors) != len(columns) or all(
+            len(vector) == len(columns)
+            and all(value is None or isinstance(value, list) for value in vector)
+            for vector in feature_vectors
+        )
+
     def _validate_input_features(
         self,
         feature_vectors: list[Any] | list[list[Any]] | pd.DataFrame | pl.DataFrame,
@@ -1747,8 +1766,8 @@ class VectorServer:
             else set(self._on_demand_feature_vector_col_name)
         )
 
-        if isinstance(
-            feature_vectors, pd.DataFrame or isinstance(feature_vectors, pl.DataFrame)
+        if isinstance(feature_vectors, pd.DataFrame) or (
+            HAS_POLARS and isinstance(feature_vectors, pl.DataFrame)
         ):
             missing_features = required_features - set(feature_vectors.columns)
             if missing_features:
@@ -1757,10 +1776,7 @@ class VectorServer:
                 )
         else:
             if isinstance(feature_vectors, list):
-                if feature_vectors and all(
-                    isinstance(feature_vector, list)
-                    for feature_vector in feature_vectors
-                ):
+                if self._is_batch(feature_vectors, on_demand_features):
                     if any(
                         len(feature_vector) != len(required_features)
                         for feature_vector in feature_vectors
@@ -1791,16 +1807,16 @@ class VectorServer:
         """
         if isinstance(feature_vectors, pd.DataFrame):
             return_type = "pandas"
-            feature_vectors = feature_vectors.to_dict(orient="records")
+            feature_vectors = feature_vectors.apply(
+                _histories._hopsworks_list_histories
+            ).to_dict(orient="records")
 
         elif HAS_POLARS and isinstance(feature_vectors, pl.DataFrame):
             return_type = "polars"
-            feature_vectors = feature_vectors.to_pandas().to_dict(orient="records")
+            feature_vectors = feature_vectors.to_dicts()
 
         elif isinstance(feature_vectors, list):
-            if feature_vectors and all(
-                isinstance(feature_vector, list) for feature_vector in feature_vectors
-            ):
+            if self._is_batch(feature_vectors, on_demand_features):
                 return_type = "list"
                 feature_vectors = [
                     self._get_untransformed_features_map(
@@ -2338,7 +2354,10 @@ class VectorServer:
                 prefix = statement.prefix or ""
                 serving_vector.update(
                     self._decode_features(
-                        {prefix + name: value for name, value in rows[0].items()}
+                        self._divide_averages(
+                            {prefix + name: value for name, value in rows[0].items()},
+                            statement,
+                        )
                     )
                 )
         return serving_vector
@@ -2374,8 +2393,23 @@ class VectorServer:
             for name, key in names.items()
         }
 
+    @staticmethod
+    def _divide_averages(row: dict[str, Any], statement) -> dict[str, Any]:
+        """The averages of integers, which RonSQL rounds to four decimals, from the sum and the count it returns instead.
+
+        The sum has the name of the average, and the count that of the output's position.
+        """
+        prefix = statement.prefix or ""
+        for i, name in enumerate(
+            getattr(statement, "aggregate_feature_names", None) or []
+        ):
+            count = row.pop(f"{prefix}hopsworks_count_{i}", None)
+            if count:
+                row[name] = row[name] / count
+        return row
+
     def _decode_features(self, row: dict[str, Any]) -> dict[str, Any]:
-        """The dates, binaries and floats of a RonSQL row as the point read returns them.
+        """The dates, binaries, floats and decimals of a RonSQL row as the point read returns them.
 
         Timestamps are converted with those of the point read, by the return value handlers.
         """
@@ -2383,7 +2417,9 @@ class VectorServer:
             feature.name: feature.type
             for feature in getattr(self, "_features", None) or []
             if feature.name in row
-            and feature.type in ("date", "binary", "float", "double")
+            and feature.type
+            and feature.type.split("(")[0]
+            in ("date", "binary", "float", "double", "decimal")
         }
         return {
             name: self._decode_collect_field(value, types.get(name))
@@ -2490,8 +2526,17 @@ class VectorServer:
                 return datetime.fromisoformat(value.replace(" ", "T"))
             if base == "date" and isinstance(value, str):
                 return date.fromisoformat(value[:10])
+            if base == "boolean" and type(value) is int:
+                return bool(value)
             if base == "decimal" and isinstance(value, (int, float, str)):
-                return decimal.Decimal(str(value))
+                number = decimal.Decimal(str(value))
+                if "(" not in field_type:
+                    return number
+                # JSON drops the trailing zeros of the scale.
+                scale = int(field_type.rstrip(")").partition(",")[2] or 0)
+                return number.quantize(
+                    decimal.Decimal(1).scaleb(-scale), context=_DECIMALS
+                )
             if base == "binary" and isinstance(value, str):
                 return b64decode(value)
             # RonSQL prints a whole-number float without a fraction
@@ -2886,11 +2931,14 @@ class VectorServer:
                 if not indices:
                     continue
                 features = self._decode_features(
-                    {
-                        prefix + name: val
-                        for name, val in row.items()
-                        if name != key_name
-                    }
+                    self._divide_averages(
+                        {
+                            prefix + name: val
+                            for name, val in row.items()
+                            if name != key_name
+                        },
+                        statement,
+                    )
                 )
                 for idx in sorted(indices):
                     row_hits.add(idx)
@@ -4141,6 +4189,28 @@ class VectorServer:
                 self._return_feature_value_handlers[feature.name] = (
                     self._handle_timestamp_based_on_dtype
                 )
+            elif feature.name not in self._return_feature_value_handlers:
+                # A collected feature, which has no decoder: the SQL client folds the integers MySQL stores for booleans into it.
+                booleans = [
+                    field
+                    for field, field_type in self._collect_struct_field_types(
+                        feature.name
+                    ).items()
+                    if field_type == "boolean"
+                ]
+                if booleans:
+                    self._return_feature_value_handlers[feature.name] = partial(
+                        self._decode_booleans, names=booleans
+                    )
+
+    @staticmethod
+    def _decode_booleans(rows: Any, names: list[str]) -> Any:
+        # A stored feature whose decoding is skipped arrives encoded.
+        for row in rows if isinstance(rows, list) else []:
+            for name in names:
+                if type(row.get(name)) is int:
+                    row[name] = bool(row[name])
+        return rows
 
     def _handle_timestamp_based_on_dtype(
         self, timestamp_value: str | int | datetime | None

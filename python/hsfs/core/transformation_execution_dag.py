@@ -267,6 +267,17 @@ class TransformationExecutionDAG:
             )
         return types
 
+    def _boolean_inputs(
+        self, tf: transformation_function.TransformationFunction
+    ) -> list[str]:
+        """Names of the raw features of boolean type that `tf` takes."""
+        return [
+            feature
+            for feature in tf.hopsworks_udf.transformation_features
+            if (self._feature_types or {}).get(feature) == "boolean"
+            and self._map_output_to_tfs.get(feature) in (None, tf)
+        ]
+
     @property
     def nodes(self) -> list[transformation_function.TransformationFunction]:
         """Transformation functions in topological execution order.
