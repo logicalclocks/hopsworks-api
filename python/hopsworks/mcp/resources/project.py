@@ -17,8 +17,8 @@
 import hopsworks
 from fastmcp import Context, FastMCP
 from hopsworks.mcp.models.project import Project, Projects
+from hopsworks.mcp.utils.sdk import get_connection
 from hopsworks.mcp.utils.tags import TAGS
-from hopsworks_common import client
 
 
 class ProjectResources:
@@ -59,7 +59,7 @@ class ProjectResources:
         if ctx:
             await ctx.info("Listing all projects...")
 
-        conn = client._get_connection()
+        conn = get_connection()
         projects = conn._get_projects()
         return Projects(
             projects=[
@@ -108,7 +108,7 @@ class ProjectResources:
         if ctx:
             await ctx.info(f"Retrieving project details for {name}...")
 
-        conn = client._get_connection()
+        conn = get_connection()
         project = conn._get_project(name)
         return Project(
             name=project.name,

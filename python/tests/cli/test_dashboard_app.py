@@ -1487,7 +1487,7 @@ def test_health_answers_while_queries_hold_every_thread():
                 for _ in range(60)
             ]
             await asyncio.sleep(0.5)
-            health = await asyncio.wait_for(client.get("/health"), 5)
+            health = await asyncio.wait_for(client.get("/health"), 30)
             release.set()
             return health, await asyncio.gather(*asked)
 

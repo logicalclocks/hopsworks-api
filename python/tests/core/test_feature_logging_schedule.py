@@ -225,6 +225,27 @@ class TestEngine:
         discard.assert_called_once_with(fv)
         unschedule.assert_called_once_with(fv)
 
+    @pytest.mark.parametrize(
+        ("transport", "job_step"),
+        [("realtime", "_unschedule_commit_job"), ("job", "_commit_job")],
+    )
+    def test_failing_to_clear_the_chunks_does_not_skip_the_commit_job(
+        self, mocker, transport, job_step
+    ):
+        engine = self._engine(mocker)
+        recreated = mocker.Mock(transport=transport)
+        mocker.patch.object(engine, "_get_feature_logging", return_value=recreated)
+        update_job = mocker.patch.object(engine, job_step)
+        mocker.patch.object(
+            engine, "_discard_staged_chunks", side_effect=ConnectionError
+        )
+        fv = mocker.Mock(name="fv", version=1)
+
+        with pytest.raises(ConnectionError):
+            engine._delete_feature_logs(fv, mocker.Mock(transport="job"), None)
+
+        update_job.assert_called_once()
+
     def test_deleting_a_realtime_log_leaves_the_job_transport_alone(self, mocker):
         engine = self._engine(mocker)
         mocker.patch.object(

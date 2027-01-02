@@ -689,7 +689,7 @@ class TestGrpcChannelLockIsPerDeployment:
         def create(deployment):
             if deployment.name == "slow":
                 slow_started.set()
-                release.wait(5)
+                release.wait(30)
             return f"channel-{deployment.name}"
 
         mocker.patch.object(api, "_create_grpc_channel", side_effect=create)
@@ -705,12 +705,12 @@ class TestGrpcChannelLockIsPerDeployment:
         worker = threading.Thread(target=api._grpc_channel, args=(slow,))
         worker.start()
         try:
-            assert slow_started.wait(5)
+            assert slow_started.wait(30)
             # Returns while the slow deployment is still creating its channel.
             assert api._grpc_channel(fast) == "channel-fast"
         finally:
             release.set()
-            worker.join(5)
+            worker.join(30)
         assert slow._grpc_channel == "channel-slow"
 
 

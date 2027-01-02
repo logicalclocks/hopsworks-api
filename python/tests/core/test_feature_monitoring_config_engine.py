@@ -14,9 +14,10 @@
 #   limitations under the License.
 #
 
-from datetime import datetime
+from datetime import date, datetime, timezone
 from unittest.mock import MagicMock
 
+import pandas as pd
 import pytest
 from hopsworks_common.client.exceptions import RestAPIError
 from hsfs import util
@@ -207,6 +208,56 @@ class TestFeatureMonitoringConfigEngine:
             )
             <= util._convert_event_time_to_timestamp(time_after)
         )
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            "_build_default_scheduled_statistics_config",
+            "_build_default_feature_monitoring_config",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            ("2026-12-31 23:00", 1798758000000),
+            (date(2026, 1, 1), 1767225600000),
+            (datetime(2026, 1, 1), 1767225600000),
+            (pd.Timestamp("2026-01-01"), 1767225600000),
+            (1798671600000, 1798671600000),
+            # Integers are milliseconds, however few digits they have.
+            (2_000_000_000, 2_000_000_000),
+            # The Unix epoch is a time like any other, not a missing one.
+            (0, 0),
+            ("1970-01-01", 0),
+            (date(1970, 1, 1), 0),
+            (datetime(1970, 1, 1, tzinfo=timezone.utc), 0),
+        ],
+    )
+    def test_the_schedule_accepts_the_documented_date_types(
+        self, build, value, expected
+    ):
+        # Arrange
+        config_engine = feature_monitoring_config_engine.FeatureMonitoringConfigEngine(
+            feature_store_id=DEFAULT_FEATURE_STORE_ID,
+            feature_group_id=DEFAULT_FEATURE_GROUP_ID,
+        )
+        kwargs = {"valid_feature_names": ["monitored_feature"]}
+        if build == "_build_default_scheduled_statistics_config":
+            kwargs["feature_names"] = ["monitored_feature"]
+
+        # Act
+        config = getattr(config_engine, build)(
+            name=DEFAULT_NAME,
+            start_date_time=value,
+            end_date_time=value,
+            **kwargs,
+        )
+
+        # Assert
+        schedule = config.job_schedule.to_dict()
+        assert schedule["startDateTime"] == expected
+        assert schedule["endDateTime"] == expected
+        config.json()
 
     def test_valid_categorical_metrics(self):
         # Assert

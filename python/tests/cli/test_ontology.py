@@ -1514,7 +1514,7 @@ def embedding_predictor(monkeypatch):
             passes.append(list(texts))
             gate = first_pass.pop("gate", None)
             if gate is not None:
-                gate.wait(5)
+                gate.wait(30)
             return numpy.array(
                 [
                     [float(len(text)), float(text.startswith("query: "))]

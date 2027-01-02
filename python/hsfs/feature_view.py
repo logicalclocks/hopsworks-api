@@ -506,7 +506,7 @@ class FeatureView:
         """
         if not isinstance(feature_store_id, int):
             raise ValueError("`feature_store_id` should be an integer.")
-        FeatureViewApi(feature_store_id).delete_by_name_version(
+        FeatureViewApi(feature_store_id)._delete_by_name_version(
             feature_view_name, feature_view_version, force
         )
 

@@ -1164,8 +1164,6 @@ _SPECS: dict[str, _Spec] = {
                 "--ssl-endpoint-identification-algorithm",
                 "sslEndpointIdentificationAlgorithm",
                 'Endpoint identification algorithm. "" turns hostname verification off.',
-                # The backend upper-cases this without a null check, so omitting it
-                # answers 500 rather than a validation error.
                 default="HTTPS",
                 choices=("HTTPS", ""),
             ),

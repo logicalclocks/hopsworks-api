@@ -13,6 +13,7 @@ env:
   # Spark resolves --packages from Maven Central, which rate-limits the runners (HTTP 429, reported by Ivy as "not found").
   # Spark's central resolver reads its URL from this variable, here Google's mirror of Maven Central.
   DEFAULT_ARTIFACT_REPOSITORY: https://maven-central.storage-download.googleapis.com/maven2/
+  PYTEST_ADDOPTS: -o faulthandler_timeout=300 # see python.yml
 
 jobs:
   coverage:

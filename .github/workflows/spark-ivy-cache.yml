@@ -3,7 +3,7 @@ name: spark-ivy-cache
 # Saves the spark-avro Ivy cache on main, so pull request runs restore it instead of downloading spark-avro from
 # Maven Central, which rate-limits the runners (HTTP 429, reported by Ivy as "not found").
 # A pull request reads the caches of main and of its own runs, never another pull request's.
-# Windows cannot restore a cache saved on Linux, so each OS saves its own entry.
+# The Windows jobs download the jar themselves, see python.yml.
 # The path and key must match the "Cache Spark ivy packages" steps in python.yml and coverage.yml.
 on:
   push:
@@ -15,13 +15,9 @@ on:
 
 jobs:
   seed:
-    name: Seed the spark-avro Ivy cache (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Seed the spark-avro Ivy cache
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Restore the Ivy cache
@@ -45,8 +41,7 @@ jobs:
           python-version: "3.12"
 
       # Spark resolves the package itself, so the cache holds what the tests' PYSPARK_SUBMIT_ARGS reads.
-      # Resolution copies the jars to ~/.ivy2.5.2/jars before the session starts, and on Windows the start then fails
-      # without the winutils the tests take from python/tests/data/hadoop, so the jar decides whether it worked.
+      # Resolution copies the jars to ~/.ivy2.5.2/jars before the session starts, so the jar decides whether it worked.
       # A failed resolution leaves nothing that stops the next attempt from downloading.
       - name: Download spark-avro into the Ivy cache
         if: steps.ivy.outputs.cache-hit != 'true'
