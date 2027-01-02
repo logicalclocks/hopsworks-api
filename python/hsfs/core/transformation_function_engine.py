@@ -209,10 +209,10 @@ class TransformationFunctionEngine:
         ``__process_pool_n_processes`` are reset together so the next call lazily
         builds a fresh pool.
 
-        The defaults block until running tasks finish (the normal and ``atexit``
-        path). The failure path passes ``wait=False, cancel_futures=True`` to drop
-        a broken pool without blocking and to cancel queued tasks, so workers do
-        not linger until garbage collection on a long-running service.
+        The defaults block until running tasks finish. A failed warm-up passes
+        ``wait=False, cancel_futures=True`` to drop a pool whose workers may be
+        stuck without blocking and to cancel queued tasks, so workers do not
+        linger until garbage collection on a long-running service.
 
         Parameters:
             wait: Whether to block until running tasks finish.
@@ -985,9 +985,10 @@ class TransformationFunctionEngine:
                 f.cancel()
             if future_to_tf:
                 wait(future_to_tf.keys(), return_when=ALL_COMPLETED)
-            TransformationFunctionEngine._shutdown_process_pool(
-                wait=False, cancel_futures=True
-            )
+            # Nothing runs any more, so this does not block for long. Without the wait the pool's
+            # thread can still hold the pool's lock when the next call forks its workers, and a
+            # worker that inherits the held lock hangs.
+            TransformationFunctionEngine._shutdown_process_pool()
             raise
 
     @staticmethod

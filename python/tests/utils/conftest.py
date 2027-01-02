@@ -33,9 +33,12 @@ def hsfs_utils():
     pytest.importorskip("pyspark")
     # The job opens a HopsFS client for the user named in the environment as it is imported,
     # neither of which exists here.
-    os.environ.setdefault("HADOOP_USER_NAME", "test_user")
+    user = {"HADOOP_USER_NAME": os.environ.get("HADOOP_USER_NAME", "test_user")}
     spec = importlib.util.spec_from_file_location("hsfs_utils_under_test", HSFS_UTILS)
     module = importlib.util.module_from_spec(spec)
-    with mock.patch("fsspec.implementations.arrow.HadoopFileSystem"):
+    with (
+        mock.patch.dict(os.environ, user),
+        mock.patch("fsspec.implementations.arrow.HadoopFileSystem"),
+    ):
         spec.loader.exec_module(module)
     return module

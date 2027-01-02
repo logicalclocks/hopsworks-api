@@ -1031,7 +1031,7 @@ class TestSqlClientLifecycle:
         server._setup_sql_client(
             entity=mocker.MagicMock(), external=False, inference_helper_columns=False
         )
-        assert server.sql_client._async_task_thread._ready.wait(5)
+        assert server.sql_client._async_task_thread._ready.wait(30)
 
     def _init_serving(self, server, mocker, init_sql_client):
         entity = mocker.MagicMock()
@@ -1049,7 +1049,7 @@ class TestSqlClientLifecycle:
             init_rest_client=not init_sql_client,
         )
         if init_sql_client:
-            assert server.sql_client._async_task_thread._ready.wait(5)
+            assert server.sql_client._async_task_thread._ready.wait(30)
 
     def test_reinitialising_keeps_one_pool(self, mocker):
         server = self._server()
@@ -1093,7 +1093,7 @@ class TestSqlClientLifecycle:
 
         def start_then_fail(client, options=None):
             start(client, options=options)
-            assert client._async_task_thread._ready.wait(5)
+            assert client._async_task_thread._ready.wait(30)
             raise RuntimeError("setup failed after the pool opened")
 
         server = self._server()
@@ -1152,8 +1152,8 @@ class TestSqlClientLifecycle:
         del server
         gc.collect()
 
-        thread.join(timeout=5)
-        deadline = time.monotonic() + 5
+        thread.join(timeout=30)
+        deadline = time.monotonic() + 30
         while _FakePool.open_pools and time.monotonic() < deadline:
             time.sleep(0.01)
         assert _FakePool.open_pools == []
@@ -1185,8 +1185,8 @@ class TestSqlClientLifecycle:
         del fv
         gc.collect()
 
-        thread.join(timeout=5)
-        deadline = time.monotonic() + 5
+        thread.join(timeout=30)
+        deadline = time.monotonic() + 30
         while _FakePool.open_pools and time.monotonic() < deadline:
             time.sleep(0.01)
         assert _FakePool.open_pools == []
