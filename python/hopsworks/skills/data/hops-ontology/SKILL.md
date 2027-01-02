@@ -12,7 +12,7 @@ Each system of the `ontology` factory is one ontology, named by its slug:
 | --- | --- |
 | Python environment | `python-agent-pipeline` when its image ships the ontology app of its release line; otherwise `ontology-<commit>`, a clone of it with the app installed at the commit the line's branch is at, shared by the project's ontology systems |
 | Python app (API, UI, the chat's answers) | `<slug>`, a custom app in that environment |
-| Chat agent | the name `system.yaml` records, which for a new system is `<slug>agent`, or for a slug with dashes the slug without them, `agent` and the dashes' positions joined by `x` (`sales-ontology`: `salesontologyagent5`), and past 46 characters the slug's first 29 letters and digits, `agent` and 12 hex digits of its sha256; an agent deployment of the Hopsworks agent SDK in that environment, named on the app: it holds each member's conversations, traces every turn and records the feedback given on a reply, and asks the app for the answers; the app's **Chat** page is its chat |
+| Chat agent | the name `system.yaml` records, which for a new system is `<slug>agent`, or for a slug with dashes the slug without them, `agent` and the dashes' positions joined by `x` (`sales-ontology`: `salesontologyagent5`), and past 46 characters the slug's first 29 letters and digits, `agent` and 12 hex digits of its sha256; an agent deployment of the Hopsworks agent SDK in that environment, named on the app: it holds each member's conversations, traces every turn and records the feedback given on a reply; on the system's `llm` it works on a question with tools (the app's chat for the data, Cypher on the graph, the semantic layer, changes to the ontology and its context files), reads the context files and Markdown views of the newest project copy, and ends each answer with where it came from; while that model cannot be reached the app's chat answers alone; the app's **Chat** page is its chat |
 | App tables (settings, conversations, drafted metrics, the graph's history) | `<app table_prefix><table>` in the project's online database |
 | Jobs | `<slug>-ingest`, `<slug>-compile` (both scheduled), `<slug>-embed`, `<slug>-reset`, `<slug>-resolve`, with documents `<slug>-documents` (scheduled), and with a UI language other than English `<slug>-translate` |
 | The app's text in its UI language, only with a UI language other than English | `ui/messages.<language>.json` in the system's directory, which `<slug>-translate` writes with the system's LLM before the app first starts and after each move to a new app commit |
@@ -66,7 +66,7 @@ semantic_project: {name: sales_ontology, mode: FOLLOW}   # or PINNED
 
 `tables: all` over the project's own online database leaves out the tables of apps, agents and the platform, reads each feature group through its offline table instead of its online one, and stands for every feature group of the project unless a `feature_groups` entry is given.
 
-Documents are entries of project directories or files, each with what it is: a `glossary` (terms, definitions, synonyms, acronyms, a data dictionary's descriptions of tables and columns), a `guide` (a how-to or handbook: processes, their steps, roles and systems, business rules), both, or `other`, alone, a file that is only indexed for search: its passages are searched and cited, and nothing is extracted from it.
+Documents are entries of project directories or files, each with what it is: a `glossary` (terms, definitions, synonyms, acronyms, a data dictionary's descriptions of tables and columns), a `guide` (a how-to or handbook: processes, their steps, roles and systems, business rules), both, a `policy` (read as a guide is; its business rules bind every answer of the system's chat agent), or `other`, alone, a file that is only indexed for search: its passages are searched and cited, and nothing is extracted from it.
 Every file an entry covers is indexed for search, and the Data owners and Data scientists of the project search and read its passages.
 The factory's form picks the files and directories in a file browser, each with its kind, which **Classify** guesses with Platform Intelligence, or none, and a directory with or without its subdirectories (`recursive: false`) and with patterns, which **Which files** makes from words; it counts the files and passages and warns above 200 files or 5,000 passages.
 An item left without a kind becomes an entry with `kinds: [auto]`, which the app classifies from its files' text on the system's first documents run and keeps; the owner changes a document's kinds in the app's **Data > Documents**.
@@ -107,7 +107,8 @@ To change the language later, set `ui.language` in `ontology.yaml`, run `<slug>-
 A system built before schema version 2, whose sources were the ontology's own connections, is not upgraded: its app refuses to start.
 Delete it with `hops factory system delete <slug> --assets` and build it again.
 A system built before the app moved to `python-agent-pipeline` runs in `python-feature-pipeline` or a clone of it: its app and jobs move to `python-agent-pipeline` or an `ontology-<commit>` clone of it, as [the README](references/auto_ontology/README.md#moving-a-built-system) says, and one in `python-feature-pipeline` itself before its app next starts, since that image no longer ships the app or torch.
-A system built on relate 1.4.0 is upgraded in place when its app and jobs move to an app on relate 1.5.0: the app as it starts, or a job as it checks the store out, publishes the graph's head and the vectors again as generations relate 1.5.0 opens read-only, and the project's copy is built from them.
+A system built on relate 1.4.0 is upgraded in place when its app and jobs move to an app on relate 1.5.0 or later: the app as it starts, or a job as it checks the store out, publishes the graph's head and the vectors again as generations that relate opens read-only, and the project's copy is built from them.
+One built on relate 1.5.0 needs no such step for relate 1.7.0, which reads its checkpoints as they are; an app on relate 1.5.0 does not open what one on relate 1.7.0 published, so the app is not moved back once it has served.
 Move it while none of its jobs runs: the app waits 30 s for a job's lease and then does not start.
 
 ## Use one
@@ -201,7 +202,8 @@ db.close()
 
 - **Always `--read-only` / `read_only=True`.** A writable open writes a log into the checkpoint, which then no longer matches its `publication.json`, and the app and the jobs refuse it; nothing written there is ever accepted.
 - **relate 1.5.0 refuses a checkpoint or a project copy that relate 1.4.0 wrote** until the app or a job has published the graph again; relate's message names a writable open as the repair, which is the open the bullet above forbids.
-  Run `hops ontology checkpoint` again once the app serves on relate 1.5.0.
+  Run `hops ontology checkpoint` again once the app serves on relate 1.5.0 or later.
+- **relate 1.5.0 does not open what relate 1.7.0 wrote** (`unsupported snapshot version 9`): a Terminal started before the upgrade keeps its relate until it is restarted.
 - **A read-only handle keeps the generation it loaded.** For a newer one, run `hops ontology checkpoint` again and open what it names; a checkpoint's directory is never reused, and an old one is deleted once it is past retention.
 - Each checkpoint has `publication.json` beside the store: its generation, publication time, graph model and counts.
 - The labels, properties and relationships, and more queries: [references/graph.md](references/graph.md).

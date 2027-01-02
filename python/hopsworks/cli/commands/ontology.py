@@ -873,10 +873,11 @@ def documents_scan(ctx: click.Context, slug: str, document: str) -> None:
 def documents_kinds(
     ctx: click.Context, slug: str, document: str, kinds: tuple[str, ...], reset: bool
 ) -> None:
-    """Read DOCUMENT, a document of the ontology system SLUG named by its id, path or file name, as KINDS: glossary, guide or both, or other alone.
+    """Read DOCUMENT, a document of the ontology system SLUG named by its id, path or file name, as KINDS: glossary, guide, policy or several of them, or other alone.
 
     The documents job extracts it again as those kinds on its next run, which takes what the old kinds stated out of the graph, but certified statements.
     A document read as other is only indexed for search: its passages are searched and cited, and nothing is extracted from it.
+    A policy is read as a guide is, and its business rules bind every answer of the system's chat agent.
     `--reset` gives the document back the kinds of its documents entry.
 
     Args:
@@ -888,7 +889,7 @@ def documents_kinds(
     """
     if bool(kinds) == reset:
         raise click.UsageError(
-            "name the kinds, glossary, guide or both, or other alone, or --reset"
+            "name the kinds, glossary, guide, policy or several, or other alone, or --reset"
         )
     if "other" in kinds and len(set(kinds)) > 1:
         raise click.UsageError(

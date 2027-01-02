@@ -66,7 +66,7 @@ _DRAFT_PATH = "api/metric-drafts/{}"
 _DOCUMENTS_PATH = "api/documents"
 _ITEMS_PATH = "api/documents/items"
 # What a document is read as, the app's DOCUMENT_KINDS; other stands alone: such a document is only indexed for search.
-DOCUMENT_KINDS = ("glossary", "guide", "other")
+DOCUMENT_KINDS = ("glossary", "guide", "policy", "other")
 # What was extracted from a document, which a deletion of its file takes or leaves.
 DOCUMENT_EXTRACTED = ("passages", "statements")
 # The app's MAX_REMOVE: the documents one deletion names at most.
@@ -536,7 +536,7 @@ def _documents(app_name: str) -> list[dict[str, Any]]:
 
     Returns:
         One dict per document: `id`, `path`, `name`, `kinds` (an owner's, `kinds_set_by` names who, or its `documents` entry's), `status` (`read` or `failed` with `error`), `format`, `pages`, `pages_with_text`, `pages_scanned`, `pages_skipped`, `pages_failed`, `passages`, `read_at` (each None when the documents feature group cannot be read or the documents job has not read it), `scan_requested`, `scan_requested_by`, `scan_requested_at`, `items`, its statements counted by state, `rejected` only for a member who may certify, `state`, `extracted_at`, `extraction_version` and `link`.
-        `state` is `indexed`, `pending` while a glossary or guide waits for its statements to be extracted, `failed`, `removing` when the next documents run takes it out, `deleting` when the next run deletes its file, or `deleted`; None when the documents feature group cannot be read.
+        `state` is `indexed`, `pending` while a glossary, guide or policy waits for its statements to be extracted, `failed`, `removing` when the next documents run takes it out, `deleting` when the next run deletes its file, or `deleted`; None when the documents feature group cannot be read.
         A document whose file was asked to be deleted has `delete_requested_by`, `delete_requested_at`, `file_deleted_at` once the job deleted it, and `kept`, what was extracted from it that stays (`passages`, `statements`); it is listed for as long as something of it stays.
         `link` is the file's address in the Hopsworks file browser, relative to the Hopsworks host, `/p/<project id>/settings/fb/path/<folder>?file=<name>`; None when the app cannot read the project id.
 
@@ -622,7 +622,7 @@ def _set_kinds(
         The document, as `_documents` lists it.
 
     Raises:
-        hopsworks.client.exceptions.RestAPIError: The app refused: 403 for a role that may not change them, 404 for an unknown document, 422 for an empty list, a kind other than `glossary`, `guide` and `other`, or `other` with another kind.
+        hopsworks.client.exceptions.RestAPIError: The app refused: 403 for a role that may not change them, 404 for an unknown document, 403 when a member who is not a Data owner makes a document a policy or a policy something else, 422 for an empty list, a kind other than `glossary`, `guide`, `policy` and `other`, or `other` with another kind.
     """
     path = f"{_DOCUMENTS_PATH}/{quote(document_id, safe='')}/kinds"
     return _request("PUT", app_name, path, body={"kinds": kinds}).json()["data"]

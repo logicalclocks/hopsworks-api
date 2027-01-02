@@ -2169,7 +2169,7 @@ APP_DOCUMENTS_KEYS = {
     "role_addresses",
     "recursive",
 }
-APP_DOCUMENT_KINDS = {"glossary", "guide", "other", "auto"}
+APP_DOCUMENT_KINDS = {"glossary", "guide", "policy", "other", "auto"}
 
 
 def _app_refuses(rendered):

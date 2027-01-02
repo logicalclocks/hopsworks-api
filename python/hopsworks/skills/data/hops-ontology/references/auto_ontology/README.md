@@ -52,7 +52,7 @@ The form's answers are in `requirements`, each under its field id:
 | `requirements.feature_groups` | the picked feature groups, each with its `name` and `version` |
 | `requirements.all_feature_groups` | true for every feature group of the project instead of the picked ones |
 | `requirements.feature_group_exclude` | comma-separated names or patterns, only with `all_feature_groups` |
-| `requirements.documents` | the files and directories to index for search, empty for a system without documents: a file `{path, kind}`, with `dir: false` or no `dir`, and `kind` `glossary`, `guide`, `both` or `other`, or no `kind` when the member left it for the app to classify, and a directory `{path, dir: true, kind, recursive, include, exclude}`, read with its subdirectories unless `recursive` is false, which is the only value written, and `include` and `exclude` lists of shell patterns below it, each absent when empty; answers written before the form had a files field have the older shape, `{path, kinds, scan, include, exclude, language}` with `kinds` `[glossary]`, `[guide]` or both, `include` and `exclude` comma-separated, and `scan` and `language` per item, which the build reads as well; an item of either shape may also carry `role_addresses`, a list of words, which the form does not ask for and only a change asked for in the system's chat adds |
+| `requirements.documents` | the files and directories to index for search, empty for a system without documents: a file `{path, kind}`, with `dir: false` or no `dir`, and `kind` `glossary`, `guide`, `both`, `policy` or `other`, or no `kind` when the member left it for the app to classify, and a directory `{path, dir: true, kind, recursive, include, exclude}`, read with its subdirectories unless `recursive` is false, which is the only value written, and `include` and `exclude` lists of shell patterns below it, each absent when empty; answers written before the form had a files field have the older shape, `{path, kinds, scan, include, exclude, language}` with `kinds` `[glossary]`, `[guide]` or both, `include` and `exclude` comma-separated, and `scan` and `language` per item, which the build reads as well; an item of either shape may also carry `role_addresses`, a list of words, which the form does not ask for and only a change asked for in the system's chat adds |
 | `requirements.documents_scan`, `requirements.documents_language` | for every item: true or false, whether the job reads PDF pages without text with the vision model; the documents' language, such as `sv`, absent when not answered |
 | `requirements.semantic_project`, `requirements.semantic_mode` | `{create: true}` for a new project named `<slug_>`, `{create: true, name}` for a new one of that name, or `{create: false, name, id}` for an existing semantic project of the project, which the system adopts; older answers give the name as text, empty for `<slug_>`; `FOLLOW` or `PINNED`, only for a new project, since an adopted one keeps its own |
 | `requirements.describe_tables` | true or false |
@@ -164,7 +164,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    With `all_feature_groups`, the ingest job takes every cached, stream and external feature group but those of agents and of ontology systems, less what `feature_group_exclude` matches.
 5. **The documents.** Each `requirements.documents` item, in either shape, needs:
    - a `path` that exists in the project: a directory when the item says `dir: true`, else a file, and in the older shape either;
-   - a kind or none: `kind` `glossary`, `guide`, `both` or `other`, or in the older shape `kinds` `[glossary]`, `[guide]` or both, and no other, since the app and every job refuse an `ontology.yaml` entry with another; an item without a kind becomes an entry with `kinds: [auto]`;
+   - a kind or none: `kind` `glossary`, `guide`, `both`, `policy` or `other`, or in the older shape `kinds` `[glossary]`, `[guide]` or both, and no other, since the app and every job refuse an `ontology.yaml` entry with another; an item without a kind becomes an entry with `kinds: [auto]`;
    - patterns below its directory, as Hopsworks and the app check them: none empty, starting or ending with a space (a no-break space or a tab too), longer than 200 characters, holding a control character, absolute, or with a `..` part;
    - a path written as the project's datasets name it, such as `Resources/wwi_documents`: relative to the project, with no empty, `.` or `..` part, no first part `Projects`, and no `:`, `%`, backslash or control character;
    - a place the app and the documents job may read, which they refuse otherwise, the job failing its run on a refused entry and reading none of its files: not `Users` itself, nor another member's home under `Users/`, since the app and the job run as you, the system's owner, and every Data owner and Data scientist of the project searches the passages; not `$SYSTEM_DIR` itself, recursive or not, nor anything at or under its `relate`, `chats`, `analytics` or `dashboard` directory, which hold the system's graph, chats and analytics; and not a directory read with its subdirectories that holds `$SYSTEM_DIR`; another directory of the system's, such as `$SYSTEM_DIR/wwi_documents`, may be read.
@@ -275,6 +275,7 @@ The app records the `documents` pipeline too when it creates the documents job f
 7. **Models on the LLM gateway.** The LLM gateway is the project's OpenAI-compatible endpoint, where a cluster administrator registers external providers with their keys and grants their models to projects, and a Data owner may register providers of the project's own, so no key is in the project and none is read from a member's account.
    The app and the jobs reach it with their own Hopsworks credentials and refuse to start when it does not serve a model set to `gateway`.
    A picked LLM is named on the gateway as `default` for `{source: DEFAULT}`, the project's default model, and by its `id` for `PROJECT` and `EXTERNAL`; an older answer's text is the name.
+   When the default is a DeepSeek model that `granted` below names, write that name instead of `default` for an LLM role: the app turns a DeepSeek model's thinking off by its name, and with it on a page of a document takes minutes.
    The form and `hops factory run` offer no `SHARED` model for these fields, but an older answer may still hold one.
    A `SHARED` pick sets `reqs` `unmet`: the app and the jobs call the project's own gateway, which does not serve another project's deployment, so ask for a model of this project.
    Check the names here first:
@@ -287,7 +288,7 @@ The app records the `documents` pipeline too when it creates the documents job f
    state = serving._serving_api._get_llm_gateway()  # get_llm_gateway() leaves out externalModels
    granted = sorted(m["name"] for m in state.get("externalModels") or [])
    print("available:", state["available"], "enabled:", state["enabled"], "blocked by:", state.get("reservedDeployment"))
-   print("granted:", granted, "default routable:", state.get("defaultRoutable"))
+   print("granted:", granted, "default:", state.get("defaultModel"), "routable:", state.get("defaultRoutable"))
    # Only the roles set to gateway; llm.vision_model only when requirements.documents_scan is true, or an older item scans, and requirements.vision_model is set.
    for role, model in {"llm": "<model>", "llm_fast": "<model>", "embedding": "<model>", "llm.vision_model": "<model>"}.items():
        if model == "default":
@@ -325,7 +326,7 @@ The app records the `documents` pipeline too when it creates the documents job f
     - `llm.vision_model` is `requirements.vision_model`, null when it is empty, and the job then scans with `llm`'s model;
     - `documents` has one entry per `requirements.documents` item, in its order, and no `documents` key without an item:
       - `path` without a leading or trailing `/`;
-      - `kinds` from `kind`: `glossary` as `[glossary]`, `guide` as `[guide]`, `both` as `[glossary, guide]` and `other` as `[other]`, alone; an item without a kind as `[auto]`, alone, which the app classifies from the entry's text on the first documents run ([documents](#documents)); an older item's `kinds` as answered;
+      - `kinds` from `kind`: `glossary` as `[glossary]`, `guide` as `[guide]`, `both` as `[glossary, guide]`, `policy` as `[policy]` and `other` as `[other]`, alone; an item without a kind as `[auto]`, alone, which the app classifies from the entry's text on the first documents run ([documents](#documents)); an older item's `kinds` as answered;
       - `recursive: false` only for a directory item that says so;
       - `include` and `exclude` as lists, an older item's split on commas, each only when not empty;
       - `scan: true` when `requirements.documents_scan` is true, or an older item's own `scan` is;
@@ -369,7 +370,7 @@ The repository commits the built web UI, so the install needs no Node.
    job = api.create_job(f"{SLUG}-app-commit", config)
    execution = job.run(await_termination=True)
    out, _ = execution.download_logs()
-   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "ref": "main", "agent": true, "relate": "1.5.0"}
+   print(open(out).read().strip().splitlines()[-1])    # {"version": "1.3.0", "commit": "<40 hex>", "ref": "main", "agent": true, "relate": "1.7.0"}
    job.delete()
    ```
 
@@ -826,7 +827,8 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
 
 1. **Deploy the chat agent.**
    The chat is an agent deployment of the Hopsworks agent SDK: it holds each member's conversations, traces every turn and records the thumbs a member gives a reply on its trace.
-   It runs no model: it asks the app, which reads the ontology, for whoever is chatting, so it is small and makes no LLM call of its own.
+   It works on a question with the system's `llm`, read from `ontology.yaml`, and asks the app, which reads the ontology, for whoever is chatting; while that model cannot be reached, the app's chat answers alone.
+   It reads tables and metrics as the member who asks, and has no shell.
    It is started here and not waited for, since the app's start below takes longer.
    Its name is the one `system.yaml` records for it, and a system that records none yet gets the name `agent_name` in [agent_deployment.py](agent_deployment.py) gives its slug: `<slug>agent` for a slug without dashes, else the slug without them, `agent` and the positions of its dashes joined by `x` (`sales-ontology` gives `salesontologyagent5`), so no two slugs share a name.
    A name longer than 46 characters, the most the deployment's Kubernetes objects take, gives way to the slug's first 29 letters and digits, `agent` and 12 hex digits of the slug's sha256: two long slugs share such a name only when those digits agree.
@@ -857,13 +859,12 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
        name=AGENT,
        environment=ENV,                        # the app's: it ships the agent's code and the agent SDK
        description=description(SLUG),
-       framework="custom",                     # its steps are its own spans
+       framework="langgraph",                  # it runs a deepagents agent
        chat_config="hopsworks",                # it speaks the Hopsworks agent protocol
        tracing={"enabled": True},              # the thumbs are recorded on a turn's trace
-       # The conversations only: the app plans a question with the turns it kept itself,
-       # so nothing is folded or searched here, and the agent needs no model.
+       # The conversations only: the agent is given each turn's history as it was written.
        memory=DeploymentMemoryConfig(long_term=False, search=False),
-       resources=PredictorResources(limits=Resources(cores=None, memory=1024, gpus=None)),
+       resources=PredictorResources(limits=Resources(cores=None, memory=2048, gpus=None)),
    )
    try:
        agent.restart(await_running=5) if agent.is_running() else agent.start(await_running=5)
@@ -917,7 +918,7 @@ sed "s|<SYSTEM_DIR>|$SYSTEM_DIR|" $REF/agent.py > agent.py
    ```
 
 5. **The agent's chat app.**
-   The app's **Chat** page is the agent's chat app, a second Hopsworks app that runs the agent SDK's chat page (`@hopsworks/agent-chat`, in `python-app-pipeline`) with the ontology's page: the questions a conversation starts from, the chat's steps, under each reply the answer's query, chart or table as the app shows them, and the session the app keeps the member's token under, which each question the page asks the agent carries.
+   The app's **Chat** page is the agent's chat app, a second Hopsworks app that runs the agent SDK's chat page (`@hopsworks/agent-chat`, in `python-app-pipeline`) with the ontology's page: the questions a conversation starts from, the chat's steps, under each reply the answer's query, chart or table as the app shows them, the dialog a member confirms in what the agent proposes for `AGENTS.md`, a skill or a policy, and the session the app keeps the member's token under, which each question the page asks the agent carries.
    Its page goes into the chat app's folder first, with the app's name written into it, so that the chat app's first start from that folder builds it.
 
    ```bash
@@ -1295,6 +1296,7 @@ The answer's `semantic_query.kind` is `document`, or a query's kind with `with_d
 An answer without such a passage sets `verify` `unmet` with the question and the answer's kind.
 With `proxy_tokens: disabled` in the `app` block, `hops ontology ask` is refused, and so is a question through the chat agent, which runs as the member only with a session the app made from a request the app proxy sent it for them.
 Ask the user to ask these questions and the follow-up below on the app's **Chat** page, which does that, and to paste each answer with its kind and SQL; leave out the block below.
+The kind of a reply of the chat agent is in its `metadata["ontology"]`; one without a `kind` was answered from the agent's other tools, and its record holds the answer alone. The answer ends with lines on where it came from and the link to the kept answer.
 Take the term to ask about from what the documents run reported, since `hops ontology documents items` is refused too.
 
 Then ask again through the chat agent, as the app's **Chat** page does, the first of these questions whose answer ran a query (its kind is `metric_query` or `listing`), and a follow-up in the same conversation.
@@ -1333,8 +1335,9 @@ again = agent.chat("Show that as a table", conversation_id=first.conversation_id
 print(again.text)
 ```
 
-The first reply is the answer `hops ontology ask` gave, ending with a link to the kept answer in the app, and the second says it shows the first one's result again with no query run: the agent reaches the app, and the conversation carries from one question to the next.
-A reply that says the app is not answering, that names no member, or that the app keeps no member token sets `verify` `unmet` with that reply.
+The first reply is the answer `hops ontology ask` gave, ending with `From your data` and a link to the kept answer in the app, and the second shows the first one's result as a table, `metadata["ontology"]["kind"]` `redraw`, or `metric_query` when the agent asked the app for it again in full: the agent reaches the app, and the conversation carries from one question to the next.
+A reply that says the app is not answering, that the system's model did not answer, that names no member, or that the app keeps no member token sets `verify` `unmet` with that reply.
+A first reply without the line on where it came from was the app's chat alone, since the agent could not reach the system's model: set `verify` `unmet` with that, and `hops deployment logs <agent>` says why.
 
 Then run `hops ontology status <slug>` (exits 0 when ready; left out with `proxy_tokens: disabled`) and `hops factory system status <slug>`, fix what fails, and run them again.
 
