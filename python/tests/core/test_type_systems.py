@@ -358,10 +358,12 @@ class TestTypeSystems:
         import importlib
         import sys
 
-        # Re-import with HAS_PYARROW=False; the cached modules come back on teardown,
-        # or every later import of type_systems gets this pyarrow-less copy.
-        monkeypatch.delitem(sys.modules, "hopsworks_common.core.type_systems")
-        monkeypatch.delitem(sys.modules, "hsfs.core.type_systems", raising=False)
+        # Re-import with HAS_PYARROW=False. The import also replaces the attribute of the package; both come
+        # back on teardown, or every later import of type_systems gets this pyarrow-less copy.
+        for package in ("hopsworks_common.core", "hsfs.core"):
+            name = f"{package}.type_systems"
+            monkeypatch.setattr(name, type_systems, raising=False)
+            monkeypatch.delitem(sys.modules, name, raising=False)
 
         monkeypatch.setattr(
             "hopsworks_common.core.constants.HAS_PYARROW", False, raising=False

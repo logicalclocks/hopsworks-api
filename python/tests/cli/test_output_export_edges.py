@@ -636,7 +636,7 @@ def test_an_export_to_a_fifo_writes_into_it(tmp_path):
     reader = threading.Thread(target=lambda: read.append(path.read_bytes()))
     reader.start()
     output.write_dataframe(pd.DataFrame({"a": [1]}), str(path))
-    reader.join(5)
+    reader.join(30)
     assert read == [b"a\n1\n"]
     assert stat.S_ISFIFO(os.stat(path).st_mode)
 

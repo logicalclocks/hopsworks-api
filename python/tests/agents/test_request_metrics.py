@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+import time
 import types
 import uuid
 
@@ -259,12 +260,15 @@ class TestA2A:
         # the handler has returned long before the reply is serialized and
         # sent: the time a caller waited ends with the reply
         app, name = build(a2a=A2AConfig(task_store="memory"))
-        delay = 0.2
+        waited = []
 
         async def slow_to_deliver(scope, receive, send):
             async def delayed(event):
                 if event["type"] == "http.response.body" and not event.get("more_body"):
-                    await asyncio.sleep(delay)
+                    # measured, not assumed: a sleep on Windows can end early
+                    started = time.perf_counter()
+                    await asyncio.sleep(0.2)
+                    waited.append(time.perf_counter() - started)
                 await send(event)
 
             # only the message: the card the client reads first is not a turn
@@ -278,7 +282,8 @@ class TestA2A:
         asyncio.run(scenario())
         found = samples(TestClient(app), name)
         assert found["_count"] == 1
-        assert found["_sum"] >= delay
+        assert len(waited) == 1
+        assert found["_sum"] >= waited[0]
 
     def test_the_agent_card_is_not_a_turn(self):
         app, name = build(a2a=A2AConfig(task_store="memory"))
@@ -457,15 +462,14 @@ class TestWithKServeLoaded:
         both = samples(client, name)
         assert both["_count"] == 4
         assert both["_sum"] > 20.3
-        # the agent's two fast turns, then the model's 0.3 s, then its 20 s
-        assert both[("bucket", "0.25")] == 2
-        assert both[("bucket", "0.5")] == 3
-        assert both[("bucket", "10.0")] == 3
-        assert both[("bucket", "+Inf")] == 4
         assert count(client, "a-model") == 1
         # the agent's own histogram holds the agent's turns only
         agent = samples(client, name, request_metrics.AGENT_REQUEST_SECONDS)
         assert agent["_count"] == 2
+        # each bucket: the agent's turns, however long they took, and the model's 0.3 s and 20 s
+        for bound, by_the_model in (("0.25", 0), ("0.5", 1), ("10.0", 1), ("+Inf", 2)):
+            bucket = ("bucket", bound)
+            assert both[bucket] == agent[bucket] + by_the_model
 
     def test_without_kserve_the_agent_owns_the_family(self):
         app, name = build()

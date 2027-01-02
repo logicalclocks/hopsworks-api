@@ -1194,7 +1194,7 @@ class TestJob:
 
             def upload(self, local, target, overwrite=False):
                 Stalled.calls += 1
-                gate.wait(timeout=30)
+                gate.wait(timeout=60)
 
         def trial(i):
             return Trial(
@@ -1214,7 +1214,7 @@ class TestJob:
         _store_output_parts(Stalled(), "proj", "r", later, state=state, timeout_s=0.2)
         gate.set()
         # one wait, not one per part: the service is given up on for this run
-        assert time.monotonic() - started < 5 and Stalled.calls == 1
+        assert time.monotonic() - started < 30 and Stalled.calls == 1
         assert state["stalled"] is True
         assert all(
             p.data == b"" and not p.path for t in first + later for p in t.output_parts

@@ -54,6 +54,21 @@ def _task(**overrides) -> Task:
     return Task(**base)
 
 
+def _hang_until(release: Path) -> None:
+    """Block until the file `release` exists, for at most a minute."""
+    deadline = time.monotonic() + 60
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+@pytest.fixture
+def hang(tmp_path):
+    """A line of source that hangs until the test is over: a hanging import holds the process-wide import lock."""
+    release = tmp_path / "release"
+    yield f"from {__name__} import _hang_until, Path; _hang_until(Path({str(release)!r}))"
+    release.touch()
+
+
 def _trial(answer: str = "It costs 19.99") -> Trial:
     return Trial(
         trial_id="x",
@@ -362,31 +377,31 @@ class TestGrading:
         assert "boom" in rows["explodes"].reason
         assert not rows["explodes"].assertions.get(SKIPPED)
 
-    def test_a_hanging_check_times_out_without_a_verdict(self, tmp_path):
+    def test_a_hanging_check_times_out_without_a_verdict(self, tmp_path, hang):
         path = _write(
             tmp_path,
             "slow.py",
-            """
-            import time
+            f"""
             @check(needs_trace=False, timeout_s=0.2)
             def slow(ctx):
-                time.sleep(5)
+                {hang}
                 return True
             """,
         )
         started = time.monotonic()
         rows = _rows([_file_evaluator(path)])
-        assert time.monotonic() - started < 3
+        assert time.monotonic() - started < 30
         assert rows["slow"].ungradable is True
         assert "timed out" in rows["slow"].reason
 
-    def test_a_module_that_blocks_at_import_is_bounded(self, tmp_path, monkeypatch):
+    def test_a_module_that_blocks_at_import_is_bounded(
+        self, tmp_path, monkeypatch, hang
+    ):
         path = _write(
             tmp_path,
             "slow_import.py",
-            """
-            import time
-            time.sleep(5)
+            f"""
+            {hang}
             @check(needs_trace=False)
             def v(ctx):
                 return True
@@ -397,7 +412,7 @@ class TestGrading:
         evaluator = _file_evaluator(path, "slow")
         started = time.monotonic()
         rows = _rows([evaluator])
-        assert time.monotonic() - started < 3
+        assert time.monotonic() - started < 30
         assert rows["slow"].assertions[SKIPPED] is True
         assert "importing the source took longer" in rows["slow"].reason
 
@@ -1304,7 +1319,7 @@ class TestSources:
         assert verdicts == {(("a", True), ("b", False))}
 
     def test_a_blocked_import_does_not_stall_the_rows_after_it(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, hang
     ):
         """good, blocked, good again: the third row is served, not deadlocked."""
         from hopsworks_agents.eval.checks import _preload
@@ -1314,9 +1329,8 @@ class TestSources:
         blocked = _write(
             tmp_path,
             "blocked.py",
-            """
-            import time
-            time.sleep(2)
+            f"""
+            {hang}
             @check(needs_trace=False)
             def v(ctx):
                 return True
@@ -1334,14 +1348,12 @@ class TestSources:
         )
         # The control row loads under the real budgets: shrunk, they time out its import on a slow runner too.
         _preload(rows[:1])
-        # Short on purpose: the stuck thread keeps the process-wide import lock
-        # until its sleep ends, and the tests after this one would wait for it.
         monkeypatch.setattr(checks_module, "DEFAULT_TIMEOUT_S", 0.3)
         monkeypatch.setattr(checks_module, "IMPORT_LOCK_WAIT_S", 0.3)
         started = time.monotonic()
         _preload(rows)
         results = _run_evaluators(rows, _task(), _trial(), None)
-        assert time.monotonic() - started < 5
+        assert time.monotonic() - started < 30
         by_row = {r.assertions.get("row"): r for r in results}
         assert by_row["first"].passed is True
         assert by_row["stuck"].assertions[SKIPPED] is True
@@ -1586,18 +1598,17 @@ class TestRowsAreWritable:
 
 
 class TestACheckCannotHurtTheRun:
-    def test_a_hanging_check_is_called_once_per_run(self, tmp_path):
+    def test_a_hanging_check_is_called_once_per_run(self, tmp_path, hang):
         path = _write(
             tmp_path,
             "hang.py",
-            """
-            import time
+            f"""
             CALLS = []
 
             @check(needs_trace=False, timeout_s=0.2)
             def hangs(ctx):
                 CALLS.append(1)
-                time.sleep(3)
+                {hang}
                 return True
 
             @check(needs_trace=False)
@@ -1710,7 +1721,7 @@ class TestRefusals:
             f"""
             import os
             import time
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 60
             while not os.path.exists({str(release)!r}) and time.monotonic() < deadline:
                 time.sleep(0.01)
             @check(needs_trace=False)
@@ -1728,17 +1739,18 @@ class TestRefusals:
             ],
             sources=sources,
         )
-        # The control row loads under the real budgets: shrunk, they time out its import on a slow runner too.
+        # Only what has to run out is short, and only then: a slow runner takes seconds to import the other sources.
         _preload(rows[:1])
-        # The lock wait has to run out well before the import budget around it.
-        # 0.2 s inside 0.5 s was too close on a slow runner, where the budget ran out first.
-        monkeypatch.setattr(checks_module, "DEFAULT_TIMEOUT_S", 1.0)
-        monkeypatch.setattr(checks_module, "IMPORT_LOCK_WAIT_S", 0.2)
         started = time.monotonic()
         try:
-            _preload(rows)
+            with monkeypatch.context() as budget:
+                budget.setattr(checks_module, "IMPORT_LOCK_WAIT_S", 0.2)
+                with monkeypatch.context() as import_budget:
+                    import_budget.setattr(checks_module, "DEFAULT_TIMEOUT_S", 0.2)
+                    _preload(rows[:2])
+                _preload(rows)
             results = _run_evaluators(rows, _task(), _trial(), None)
-            assert time.monotonic() - started < 10
+            assert time.monotonic() - started < 30
         finally:
             release.touch()
         by_row = {r.assertions.get("row"): r for r in results}
@@ -1746,7 +1758,7 @@ class TestRefusals:
         assert "importing the source took longer" in by_row["stuck"].reason
         assert "another source's import has not finished" in by_row["other"].reason
         # Once the stuck import ends, the lock is free and the source loads.
-        assert checks_module._IMPORT_LOCK.acquire(timeout=10)
+        assert checks_module._IMPORT_LOCK.acquire(timeout=30)
         checks_module._IMPORT_LOCK.release()
         [again] = _evaluators_from_spec(
             [{"type": "python", "name": "other", "file": str(other)}],

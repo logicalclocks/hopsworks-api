@@ -16,7 +16,12 @@
 
 import os
 import sys
+import time
 from functools import wraps
+from pathlib import Path
+
+
+MEETING_POINT = "HOPSWORKS_TESTS_MEETING_POINT"
 
 
 def changes_environ(f):
@@ -48,3 +53,17 @@ def get_or_create_local_spark_session():
         .config("spark.pyspark.driver.python", sys.executable)
         .getOrCreate()
     )
+
+
+def meet(me, other, timeout=30):
+    """Wait until `other`, in this process or another, has called this too: two callers that do not overlap time out.
+
+    They meet in the directory that the environment variable `MEETING_POINT` names.
+    """
+    directory = Path(os.environ[MEETING_POINT])
+    (directory / me).touch()
+    deadline = time.monotonic() + timeout
+    while not (directory / other).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{other} did not start while {me} was running")
+        time.sleep(0.01)
