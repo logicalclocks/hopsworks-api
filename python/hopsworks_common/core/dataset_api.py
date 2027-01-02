@@ -25,9 +25,9 @@ import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from hopsworks_apigen import also_available_as, public
+from hopsworks_apigen import also_available_as, deprecated, public
 from hopsworks_common import client, tag, usage, util
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
 from hopsworks_common.core import dataset, inode, users_api, variable_api
@@ -1239,93 +1239,135 @@ class DatasetApi:
 
     # region Dataset Tags
 
-    @public
-    def add(self, path: str, name: str, value: str):
-        """**Deprecated**.
-
-        Attach a name/value tag to a model.
-
-        A tag consists of a name/value pair. Tag names are unique identifiers.
-        The value of a tag can be any valid json - primitives, arrays or json objects.
-
-        Parameters:
-            path: Path to add the tag.
-            name: Name of the tag to be added.
-            value: Value of the tag to be added.
-        """
+    def _send_tag_request(self, method: str, path: str, *selector: str, **kwargs):
         _client = client._get_instance()
         path_params = [
             "project",
             _client._project_id,
             "dataset",
             "tags",
-            "schema",
-            name,
+            *selector,
             path,
         ]
-        headers = {"content-type": "application/json"}
-        json_value = tag.Tag._encode(value)
-        _client._send_request("PUT", path_params, headers=headers, data=json_value)
+        return _client._send_request(method, path_params, **kwargs)
 
     @public
-    def delete(self, path: str, name: str):
-        """**Deprecated**.
+    def add_tag(self, path: str, name: str, value: Any) -> None:
+        """Attach a tag to a dataset, folder or file.
 
-        Delete a tag.
+        A tag is a value of a tag schema that an administrator defined for the cluster, and `name` is the name of that schema.
+        A path holds at most one tag per schema, so attaching a tag that is already attached replaces its value.
+        Tags on folders and files need a Hopsworks server that supports them; an older one accepts tags on datasets only.
+        The value must validate against the tag schema; the backend rejects it otherwise.
 
-        Tag names are unique identifiers.
+        Attaching a tag needs write access to the path and to its dataset.
+        A dataset that is editable by owners only can be tagged only by a Data owner of the project.
+        In the project's `Users` dataset, a member can tag only their own home folder and what it contains.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            dataset_api.add_tag(
+                "Resources/reports/q4.pdf",
+                "report_metadata",
+                {"owner": "finance", "quarter": 4},
+            )
+            ```
 
         Parameters:
-            path: Path to delete the tags.
-            name: Name of the tag to be removed.
+            path:
+                Path of the dataset, folder or file, relative to the project, for example `Resources/reports/q4.pdf`.
+                A path in a dataset shared into the project from another project is written `owner_project::dataset/path`.
+            name: Name of the tag schema.
+            value: Value of the tag: a string, number, boolean, list or dictionary that validates against the tag schema.
+
+        Raises:
+            ValueError: If `value` is `None`.
+            hopsworks.client.exceptions.RestAPIError: If the path or the tag schema does not exist, the value does not validate against the schema, or the user may not write to the path.
         """
-        _client = client._get_instance()
-        path_params = [
-            "project",
-            _client._project_id,
-            "dataset",
-            "tags",
+        self._send_tag_request(
+            "PUT",
+            path,
             "schema",
             name,
-            path,
-        ]
-        _client._send_request("DELETE", path_params)
+            headers={"content-type": "application/json"},
+            data=tag.Tag._encode(value),
+        )
 
     @public
-    def get_tags(self, path: str, name: str | None = None) -> dict:
-        """**Deprecated**.
+    def delete_tag(self, path: str, name: str) -> None:
+        """Remove a tag from a dataset, folder or file.
 
-        Get the tags.
+        Removing a tag needs the same access as attaching one with [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag].
 
-        Gets all tags if no tag name is specified.
+        Example:
+            ```python
+            dataset_api = project.get_dataset_api()
+            dataset_api.delete_tag("Resources/reports/q4.pdf", "report_metadata")
+            ```
 
         Parameters:
-            path: Path to get the tags.
-            name: Tag name.
+            path: Path of the dataset, folder or file, written as for [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag].
+            name: Name of the tag schema whose tag is removed.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the path does not exist or the user may not write to it.
+        """
+        self._send_tag_request("DELETE", path, "schema", name)
+
+    @public
+    def get_tags(self, path: str, name: str | None = None) -> dict[str, Any]:
+        """Get the tags attached to a dataset, folder or file.
+
+        Example:
+            ```python
+            dataset_api = project.get_dataset_api()
+
+            all_tags = dataset_api.get_tags("Resources/reports/q4.pdf")
+            report = dataset_api.get_tags("Resources/reports/q4.pdf", "report_metadata")
+            ```
+
+        Parameters:
+            path: Path of the dataset, folder or file, written as for [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag].
+            name: Name of a tag schema, to get only the tag of that schema; all tags are returned when it is `None`.
 
         Returns:
-            Tag names and values.
+            The tag values keyed by tag schema name, decoded from JSON.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the path does not exist, the user may not read it, or `name` is given for a path that has no such tag.
         """
-        _client = client._get_instance()
-        path_params = [
-            "project",
-            _client._project_id,
-            "dataset",
-            "tags",
-        ]
+        selector = ("all",) if name is None else ("schema", name)
+        response = self._send_tag_request("GET", path, *selector)
+        return {t.name: t.value for t in tag.Tag.from_response_json(response)}
 
-        if name is not None:
-            path_params.append("schema")
-            path_params.append(name)
-        else:
-            path_params.append("all")
+    @deprecated("hopsworks.core.dataset_api.DatasetApi.add_tag")
+    @public
+    def add(self, path: str, name: str, value: Any) -> None:
+        """Attach a tag to a dataset, folder or file.
 
-        path_params.append(path)
+        Deprecated, use [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag] instead, which takes the same arguments.
 
-        # from_response_json already returns deserialized values.
-        return {
-            tag._name: tag._value
-            for tag in tag.Tag.from_response_json(
-                _client._send_request("GET", path_params)
-            )
-        }
+        Parameters:
+            path: Path of the dataset, folder or file.
+            name: Name of the tag schema.
+            value: Value of the tag, which must validate against the tag schema.
+        """
+        self.add_tag(path, name, value)
+
+    @deprecated("hopsworks.core.dataset_api.DatasetApi.delete_tag")
+    @public
+    def delete(self, path: str, name: str) -> None:
+        """Remove a tag from a dataset, folder or file.
+
+        Deprecated, use [`DatasetApi.delete_tag`][hopsworks.core.dataset_api.DatasetApi.delete_tag] instead, which takes the same arguments.
+
+        Parameters:
+            path: Path of the dataset, folder or file.
+            name: Name of the tag schema whose tag is removed.
+        """
+        self.delete_tag(path, name)
