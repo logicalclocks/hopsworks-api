@@ -2460,6 +2460,12 @@ class Engine:
         # plan and executes it in one pass.
         from pyspark.sql.utils import AnalysisException
 
+        histories = {
+            name
+            for name, column_type in dataset.dtypes
+            if column_type.startswith("array<struct<")
+        }
+
         try:
             for tf in execution_graph.nodes:
                 hopsworks_udf = tf.hopsworks_udf
@@ -2467,7 +2473,15 @@ class Engine:
 
                 # The wrapper keeps the context it is built with, so the one of this call does not stay on the function.
                 with _serving_transformation_context(transformation_context):
-                    spark_udf = hopsworks_udf._get_udf()
+                    spark_udf = hopsworks_udf._get_udf(
+                        history_arguments=tuple(
+                            i
+                            for i, name in enumerate(
+                                hopsworks_udf.transformation_features
+                            )
+                            if name in histories
+                        )
+                    )
                 dataset = dataset.withColumn(
                     output_col_name, spark_udf(*hopsworks_udf.transformation_features)
                 )

@@ -21,6 +21,7 @@ import contextlib
 import contextvars
 import copy
 import inspect
+import io
 import json
 import linecache
 import logging
@@ -45,7 +46,7 @@ from hopsworks_common.constants import FEATURES
 from hopsworks_common.core.constants import HAS_PYARROW, pyarrow_not_installed_message
 from hopsworks_common.version import __version__ as current_version
 from hsfs import engine, util
-from hsfs.core import arrow_udf
+from hsfs.core import _histories, arrow_udf
 from hsfs.decorators import typechecked
 from hsfs.transformation_statistics import TransformationStatistics
 from packaging.version import Version
@@ -637,39 +638,41 @@ class HopsworksUdf:
             int: Starting line number of function signature.
             int: Ending line number of function signature.
         """
-        source_code = source_code.split("\n")
-
-        signature_start_line = None
-        signature_end_line = None
-        # Find the line where the function signature is defined
-        for i, line in enumerate(source_code):
-            if line.strip().startswith("def "):
-                signature_start_line = i
-            if signature_start_line is not None and re.search(
-                r"\)\s*(->.*)?\s*:$", line.split("#")[0].strip()
-            ):
-                signature_end_line = i
-                break
-
-        # Parse the function signature to remove the specified argument
-        signature = "".join(
-            [
-                code.split("#")[0]
-                for code in source_code[signature_start_line : signature_end_line + 1]
-            ]
+        lines = source_code.split("\n")
+        start_line = next(
+            i for i, line in enumerate(lines) if re.match(r"\s*(async\s+)?def\s", line)
         )
-        arg_list = signature.split("(")[1].split(")")[0].split(",")
+        depth = 0
+        for token in tokenize.generate_tokens(
+            io.StringIO("\n".join(lines[start_line:]).lstrip()).readline
+        ):
+            if token.type != tokenize.OP:
+                continue
+            if token.string in "([{":
+                depth += 1
+            elif token.string in ")]}":
+                depth -= 1
+            elif token.string == ":" and depth == 0:
+                break
+        end_line = start_line + token.end[0] - 1
+        end_column = token.end[1]
+        if end_line == start_line:
+            end_column += len(lines[start_line]) - len(lines[start_line].lstrip())
+
+        signature_lines = lines[start_line : end_line + 1]
+        signature_lines[-1] = signature_lines[-1][:end_column]
+        signature = "\n".join(signature_lines).strip()
+        arguments = ast.parse(signature + " pass").body[0].args
         arg_list = [
-            arg.split(":")[0].split("=")[0].strip()
-            for arg in arg_list
-            if arg.strip() != ""
+            arg.arg
+            for arg in arguments.posonlyargs + arguments.args + arguments.kwonlyargs
         ]
 
         # Extracting keywords like `context`and `statistics` from the function signature.
         keyword_to_remove = [keyword.value for keyword in UDFKeyWords]
         arg_list = [arg for arg in arg_list if arg not in keyword_to_remove]
 
-        return arg_list, signature, signature_start_line, signature_end_line
+        return arg_list, signature, start_line, end_line
 
     @staticmethod
     def _extract_function_arguments(function: Callable) -> list[TransformationFeature]:
@@ -780,7 +783,13 @@ class HopsworksUdf:
         # Python accepts the two next to each other only when the body is indented with at least four spaces itself, which the editor of the UI does not do.
         body = []
         padding = None
-        for line in source_code.split("\n")[signature_end_line + 1 :]:
+        lines = source_code.split("\n")
+        signature_end = signature.split("\n")[-1]
+        same_line = lines[signature_end_line].split(signature_end, 1)[1].strip()
+        if same_line and not same_line.startswith("#"):
+            body.append("    " + same_line)
+            padding = ""
+        for line in lines[signature_end_line + 1 :]:
             text = line.lstrip(" \t")
             indentation = line[: len(line) - len(text)].expandtabs(4)
             if text and padding is None:
@@ -895,7 +904,13 @@ class HopsworksUdf:
             self._module_imports
             + "\n"
             + (convert_timstamp_function + "\n" if date_time_output_index else "\n")
+            + (_histories._ROW_DICTS_SOURCE if rename_outputs else "")
             + f"def wrapper(*{self._arguments}):\n"
+            + (
+                f"   {self._arguments} = tuple(_hopsworks_row_dicts(a) for a in {self._arguments})\n"
+                if rename_outputs
+                else ""
+            )
             + "   context = _transformation_context()\n"
             + f"   {self._formatted_function_source}\n"
             + f"   transformed_features = {self.function_name}(*{self._arguments})\n"
@@ -963,7 +978,9 @@ class HopsworksUdf:
                 + "\n"
                 + f"""import pandas as pd
 {convert_timstamp_function}
+{_histories._LIST_HISTORIES_SOURCE}
 def renaming_wrapper(*{self._arguments}):
+    {self._arguments} = tuple(_hopsworks_list_histories(a, i in _history_arguments) for i, a in enumerate({self._arguments}))
     context = _transformation_context()
     {self._formatted_function_source}
     df = {self.function_name}(*{self._arguments})
@@ -981,7 +998,9 @@ def renaming_wrapper(*{self._arguments}):
                 + "\n"
                 + f"""import pandas as pd
 {convert_timstamp_function}
+{_histories._LIST_HISTORIES_SOURCE}
 def renaming_wrapper(*{self._arguments}):
+    {self._arguments} = tuple(_hopsworks_list_histories(a, i in _history_arguments) for i, a in enumerate({self._arguments}))
     context = _transformation_context()
     {self._formatted_function_source}
     df = {self.function_name}(*{self._arguments})
@@ -997,7 +1016,8 @@ def renaming_wrapper(*{self._arguments}):
 
         # Inject required parameter to scope
         scope = self._prepare_transformation_function_scope(
-            _date_time_output_columns=date_time_output_columns
+            _date_time_output_columns=date_time_output_columns,
+            _history_arguments=(),
         )
 
         exec(code, scope)
@@ -1192,7 +1212,10 @@ def arrow_wrapper(*{self._arguments}):
         self._return_types_tuple = None
 
     def _get_udf(
-        self, online: bool = False, engine_type: str | None = None
+        self,
+        online: bool = False,
+        engine_type: str | None = None,
+        history_arguments: tuple[int, ...] = (),
     ) -> Callable:
         """Return a callable wrapper matching the current engine and execution mode.
 
@@ -1237,6 +1260,7 @@ def arrow_wrapper(*{self._arguments}):
             engine_type: Override the engine type instead of auto-detecting it.
                 Accepted values are `"spark"`, `"python"`, and `"training"`.
                 When `None`, the engine type is resolved via `engine._get_type()`.
+            history_arguments: The positions of the arguments that are arrays of structs, for a Spark pandas UDF.
 
         Returns:
             A callable that applies this UDF to a dataframe or row input,
@@ -1290,6 +1314,7 @@ def arrow_wrapper(*{self._arguments}):
             from pyspark.sql.functions import pandas_udf
 
             wrapper_fn, scope = self._pandas_udf_wrapper()
+            scope["_history_arguments"] = history_arguments
             scope["_transformation_context"] = _fixed_context(
                 self.transformation_context
             )

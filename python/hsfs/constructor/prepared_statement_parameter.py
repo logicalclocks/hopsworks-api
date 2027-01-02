@@ -32,6 +32,8 @@ class PreparedStatementParameter:
     ) -> None:
         self._name = name
         self._index = index
+        # the type of the key column
+        self._type = type
 
     @classmethod
     def from_response_json(
@@ -51,7 +53,7 @@ class PreparedStatementParameter:
         return json.dumps(self, cls=util.Encoder)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"name": self._name, "index": self._index}
+        return {"name": self._name, "index": self._index, "type": self._type}
 
     def __repr__(self) -> str:
         return humps.decamelize(json.dumps(self.to_dict(), sort_keys=True, indent=4))
@@ -63,6 +65,10 @@ class PreparedStatementParameter:
     @property
     def index(self) -> int | None:
         return self._index
+
+    @property
+    def type(self) -> str | None:
+        return self._type
 
     @name.setter
     def name(self, name: str | None) -> None:

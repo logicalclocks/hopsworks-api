@@ -2012,3 +2012,24 @@ class TestACachedWrapperDoesNotShareOneRequestsContext:
         assert seen == {"a": 11, "b": 21}, (
             f"one request was transformed under the other's context: {seen}"
         )
+
+
+class TestSignatureForms:
+    @pytest.mark.parametrize(
+        "source, arguments",
+        [
+            ("def f(x): return x + 1", ["x"]),
+            ("def f(x: dict[str, int]):\n    return x + 1", ["x"]),
+            ("def f(x, y=(0, 1)):\n    return x + 1", ["x", "y"]),
+            ("def f(x: 'Callable[[int, str], int]') -> int:\n    return x + 1", ["x"]),
+            ("def f(\n    x,  # first: (\n    y=0,\n):\n    return x + 1", ["x", "y"]),
+        ],
+    )
+    def test_function_runs_after_formatting(self, source, arguments):
+        parsed, _, _, _ = HopsworksUdf._parse_function_signature(source)
+        assert parsed == arguments
+
+        code, _ = HopsworksUdf._format_source_code(source)
+        scope = {}
+        exec(code, scope)
+        assert scope["f"](*range(1, len(arguments) + 1)) == 2

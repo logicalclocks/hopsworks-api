@@ -719,6 +719,16 @@ class TestTrainingHelperAlignment:
             engine.ordered_feature_names
         )
 
+    def test_the_inference_helpers_come_with_the_features_on_request(self):
+        engine = self._view()
+
+        assert engine._convert_rdrs_response_to_feature_value_row(
+            row_feature_values=[1, 2, 3, 4],
+            return_type=engine.RETURN_TYPE_FEATURE_VALUE_DICT,
+            drop_missing=False,
+            with_inference_helpers=True,
+        ) == {"a": 1, "c": 3, "inferer": 4}
+
     def test_the_served_features_are_the_non_helper_ones(self):
         engine = self._view()
         row = [1, 2, 3, 4]

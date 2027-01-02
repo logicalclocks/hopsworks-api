@@ -54,3 +54,31 @@ class TestServingPreparedStatement:
 
         # Assert
         assert len(sps_list) == 0
+
+    def test_to_dict_round_trips_the_serving_contract(self):
+        sps = serving_prepared_statement.ServingPreparedStatement(
+            feature_group_id=11,
+            prepared_statement_index=1,
+            prepared_statement_parameters=[],
+            query_online="SELECT 1",
+            query_online_scan="SELECT 2",
+            prefix="hist_",
+            collect_n=5,
+            collect_feature_name="transactions_collect",
+            collect_order_by="ts",
+            collect_ascending=True,
+            snowflake_template=True,
+            snowflake_templates=["SELECT 3"],
+            query_ronsql="SELECT 4",
+            ronsql_database="fs_1",
+            aggregate_window=3600,
+            aggregate_feature_names=["hist_count"],
+        )
+
+        rebuilt = (
+            serving_prepared_statement.ServingPreparedStatement.from_response_json(
+                {"count": 1, "items": [sps.to_dict()]}
+            )[0]
+        )
+
+        assert rebuilt.to_dict() == sps.to_dict()

@@ -177,6 +177,7 @@ class TestLoopConnectionPools:
         )
         client._loop_connection_pools = weakref.WeakKeyDictionary()
         client._async_task_thread = None
+        client._collect_n_by_serving_index = {}
         client._prepared_statements = {
             online_store_sql_engine.OnlineStoreSqlClient.SINGLE_VECTOR_KEY: [1, 2]
         }
@@ -280,6 +281,7 @@ class TestLoopConnectionPools:
         )
         client._loop_connection_pools = weakref.WeakKeyDictionary()
         client._async_task_thread = None
+        client._collect_n_by_serving_index = {}
         client._prepared_statements = {client.SINGLE_VECTOR_KEY: [1]}
         idle = SimpleNamespace(close_calls=0)
 

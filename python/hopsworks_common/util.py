@@ -30,7 +30,7 @@ import sys
 import threading
 import time
 import warnings
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin, urlparse
 
@@ -274,6 +274,13 @@ def _check_timestamp_format_from_date_string(input_date: str) -> tuple[str, str]
     return normalized_date, date_format
 
 
+def _epoch_millis(moment: datetime) -> int:
+    """Whole milliseconds since the epoch, without the rounding of a float."""
+    return (moment - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(
+        milliseconds=1
+    )
+
+
 @also_available_as("hopsworks.util._get_timestamp_from_date_string")
 def _get_timestamp_from_date_string(input_date: str) -> int:
     norm_input_date, date_format = _check_timestamp_format_from_date_string(input_date)
@@ -291,7 +298,7 @@ def _get_timestamp_from_date_string(input_date: str) -> int:
         ) from err
     if date_time.tzinfo is None:
         date_time = date_time.replace(tzinfo=timezone.utc)
-    return int(float(date_time.timestamp()) * 1000)
+    return _epoch_millis(date_time)
 
 
 @also_available_as("hopsworks.util._get_hudi_datestr_from_timestamp")
@@ -332,18 +339,18 @@ def _convert_event_time_to_timestamp(
         # convert to unix epoch time in milliseconds.
         if event_time.tzinfo is None:
             event_time = event_time.replace(tzinfo=timezone.utc)
-        return int(event_time.timestamp() * 1000)
+        return _epoch_millis(event_time)
     if isinstance(event_time, datetime):
         # convert to unix epoch time in milliseconds.
         if event_time.tzinfo is None:
             event_time = event_time.replace(tzinfo=timezone.utc)
-        return int(event_time.timestamp() * 1000)
+        return _epoch_millis(event_time)
     if isinstance(event_time, date):
         # convert to unix epoch time in milliseconds.
         event_time = datetime(*event_time.timetuple()[:7])
         if event_time.tzinfo is None:
             event_time = event_time.replace(tzinfo=timezone.utc)
-        return int(event_time.timestamp() * 1000)
+        return _epoch_millis(event_time)
     if isinstance(event_time, int):
         if event_time == 0:
             raise ValueError("Event time should be greater than 0.")

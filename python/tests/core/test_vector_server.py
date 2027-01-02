@@ -22,7 +22,9 @@ from unittest.mock import PropertyMock
 
 import pytest
 from hopsworks_common.core.constants import HAS_POLARS
+from hsfs.client import exceptions
 from hsfs.core.vector_server import VectorServer, _with_entry_values
+from hsfs.training_dataset_feature import TrainingDatasetFeature
 
 
 class TestVectorServer:
@@ -55,6 +57,7 @@ class TestVectorServer:
         # request-parameter list with None and raise TypeError, which reached
         # clients as TRANSFORMATION_FAILED on every prediction.
         server = VectorServer.__new__(VectorServer)
+        server._ronsql_statements = []
         server._feature_view_logging_enabled = True
         server._fetch_inference_helpers_for_transformations = False
         server._root_feature_group = SimpleNamespace(event_time="event_time")
@@ -174,6 +177,63 @@ class TestVectorServer:
         server._setup_rest_client_and_engine(entity, reset_rest_client=True)
 
         singleton.assert_called_once_with(transport=None, optional_config=None)
+
+    # `default_client` is the only argument that carries the request for a client:
+    # init_rest_client defaults to False, so naming "rest" used to fall through to the
+    # sql branch and serve every read over SQL with no error and no warning.
+    def test_default_client_rest_initialises_the_rest_client(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=False, init_sql_client=None, default_client="rest"
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_REST_CLIENT
+        assert server._init_rest_client is True
+        # the sql client opens a MySQL pool, so it is not initialised unasked
+        assert server._init_sql_client is False
+        with pytest.raises(ValueError, match="SQL Client is not initialised"):
+            server._which_client_and_ensure_initialised(
+                force_rest_client=False, force_sql_client=True
+            )
+
+    def test_default_client_rest_respects_an_explicitly_declined_sql_client(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=False, init_sql_client=False, default_client="rest"
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_REST_CLIENT
+        assert server._init_rest_client is True
+        assert server._init_sql_client is False
+
+    def test_default_client_defaults_to_sql(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=False, init_sql_client=None, default_client=None
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_SQL_CLIENT
+        assert server._init_sql_client is True
+
+    def test_default_client_sql_is_unchanged(self):
+        server = VectorServer(1, [])
+
+        server._set_default_client(
+            init_rest_client=True, init_sql_client=True, default_client="sql"
+        )
+
+        assert server.default_client == VectorServer.DEFAULT_SQL_CLIENT
+
+    def test_no_client_at_all_still_raises(self):
+        server = VectorServer(1, [])
+
+        with pytest.raises(ValueError, match="At least one of the clients"):
+            server._set_default_client(
+                init_rest_client=False, init_sql_client=False, default_client=None
+            )
 
     @pytest.mark.parametrize(
         "timestamp_value, expected",
@@ -375,56 +435,147 @@ class TestRequestParametersAreRequestLocal:
     requests through one feature view could see each other's.
     """
 
-    def test_a_single_entry_is_merged_into_a_new_dictionary(self):
+    def test_the_entry_is_merged_into_a_new_dictionary(self):
         parameters = {"factor": 2.0}
         entry = {"id": 1, "amount": 5}
 
-        merged = _with_entry_values(parameters, entry)
+        merged = _with_entry_values(parameters, entry, {})
 
         assert merged == {"id": 1, "amount": 5, "factor": 2.0}
         assert parameters == {"factor": 2.0}, "the caller's parameters were written to"
         assert merged is not parameters
 
-    def test_a_batch_is_merged_into_new_dictionaries(self):
-        parameters = [{"factor": 2.0}, {"factor": 3.0}]
-        entries = [{"id": 1}, {"id": 2}]
+    def test_a_retrieved_value_wins_over_the_entry(self):
+        merged = _with_entry_values({"factor": 1}, {"id": "7", "b": 2}, {"id": 7})
 
-        merged = _with_entry_values(parameters, entries)
+        assert merged == {"b": 2, "factor": 1}
 
-        assert merged == [{"id": 1, "factor": 2.0}, {"id": 2, "factor": 3.0}]
-        assert parameters == [{"factor": 2.0}, {"factor": 3.0}]
+    def test_the_entry_stands_in_for_a_null(self):
+        merged = _with_entry_values({"factor": 1}, {"id": 7}, {"id": None})
 
-    def test_one_shared_parameter_dictionary_serves_a_single_entry_batch(self):
-        parameters = {"factor": 2.0}
-        entries = [{"id": 1}]
-
-        assert _with_entry_values(parameters, entries) == {"id": 1, "factor": 2.0}
-        assert parameters == {"factor": 2.0}
+        assert merged == {"id": 7, "factor": 1}
 
     def test_an_explicit_parameter_wins_over_the_entry(self):
-        assert _with_entry_values({"amount": 9}, {"amount": 5}) == {"amount": 9}
+        assert _with_entry_values({"amount": 9}, {"amount": 5}, {}) == {"amount": 9}
 
     @pytest.mark.parametrize(
-        "parameters, entries",
+        "parameters, entry, expected",
         [
-            (None, {"id": 1}),
-            ({}, {"id": 1}),
-            ({"factor": 2.0}, None),
-            ({"factor": 2.0}, []),
-            # lengths that do not line up are left alone, as before
-            ([{"factor": 2.0}], [{"id": 1}, {"id": 2}]),
+            (None, {"id": 1}, {}),
+            ({}, {"id": 1}, {}),
+            ({"factor": 2.0}, None, {"factor": 2.0}),
         ],
     )
-    def test_nothing_to_merge_returns_the_parameters_unchanged(
-        self, parameters, entries
-    ):
-        assert _with_entry_values(parameters, entries) is parameters
+    def test_nothing_to_merge(self, parameters, entry, expected):
+        assert _with_entry_values(parameters, entry, {}) == expected
 
     def test_a_falsy_serving_key_value_is_still_merged(self):
         """0, False and the empty string are values, not absences."""
-        merged = _with_entry_values({"factor": 1}, {"a": 0, "b": False, "c": ""})
+        merged = _with_entry_values({"factor": 1}, {"a": 0, "b": False, "c": ""}, {})
 
         assert merged == {"a": 0, "b": False, "c": "", "factor": 1}
+
+
+def _array_server(names_and_types):
+    server = VectorServer.__new__(VectorServer)
+    server._features = [
+        TrainingDatasetFeature(name=name, type=type_) for name, type_ in names_and_types
+    ]
+    names = [name for name, _ in names_and_types]
+    server._untransformed_feature_vector_col_name = names
+    server._on_demand_feature_vector_col_name = names
+    return server
+
+
+class TestShapeOfFeatureVectors:
+    @pytest.mark.parametrize(
+        "types, vectors, batch",
+        [
+            (["array<struct<a:int>>"], [[{"a": 1}]], False),
+            (["array<struct<a:int>>"], [[]], False),
+            (["array<struct<a:int>>"], [[[{"a": 1}]]], True),
+            (["array<struct<a:int>>"], [[[{"a": 1}]], [[]]], True),
+            (["array<float>", "array<float>"], [[1.0, 2.0], [3.0, 4.0]], False),
+            (["array<float>", "array<float>"], [[[1.0], [2.0]]], True),
+            (["int", "array<float>"], [[1, [2.0]], [2, [3.0]]], True),
+            (["int", "array<float>"], [1, [2.0]], False),
+        ],
+    )
+    def test_one_vector_of_arrays_is_no_batch(self, types, vectors, batch):
+        server = _array_server([(f"f{i}", type_) for i, type_ in enumerate(types)])
+
+        assert server._is_batch(vectors, on_demand_features=False) is batch
+
+    def test_a_polars_frame_keeps_integers_nulls_and_lists(self):
+        pl = pytest.importorskip("polars")
+        frame = pl.DataFrame({"n": [2**53 + 1, None], "h": [[{"a": 1}], []]})
+        server = _array_server([("n", "bigint"), ("h", "array<struct<a:int>>")])
+
+        rows, return_type = server._check_feature_vectors_type_and_convert_to_dict(
+            frame, on_demand_features=False
+        )
+
+        assert return_type == "polars"
+        assert rows == [{"n": 2**53 + 1, "h": [{"a": 1}]}, {"n": None, "h": []}]
+
+    def test_a_polars_frame_without_a_feature_is_refused(self):
+        pl = pytest.importorskip("polars")
+        server = _array_server([("n", "bigint"), ("m", "bigint")])
+
+        with pytest.raises(exceptions.FeatureStoreException, match="`m`"):
+            server._validate_input_features(
+                pl.DataFrame({"n": [1]}), on_demand_features=True
+            )
+
+
+class TestValuesOfCollectedStructs:
+    @pytest.mark.parametrize(
+        "value, type_, expected",
+        [
+            (1, "boolean", "True"),
+            (0, "boolean", "False"),
+            (1.1, "decimal(10,2)", "1.10"),
+            (3, "decimal(10,0)", "3"),
+            ("1.25", "decimal", "1.25"),
+        ],
+    )
+    def test_decoded_as_in_training_data(self, value, type_, expected):
+        assert str(VectorServer._decode_collect_field(value, type_)) == expected
+
+    @pytest.mark.parametrize("prefix", [None, "p_"])
+    def test_an_average_of_integers_is_not_rounded(self, prefix):
+        p = prefix or ""
+        statement = SimpleNamespace(
+            prefix=prefix, aggregate_feature_names=[p + "a_max", p + "a_avg"]
+        )
+        row = {p + "a_max": 2, p + "a_avg": 4, p + "hopsworks_count_1": 3}
+
+        assert VectorServer._divide_averages(row, statement) == {
+            p + "a_max": 2,
+            p + "a_avg": 4 / 3,
+        }
+        assert VectorServer._divide_averages(
+            {p + "a_avg": None, p + "hopsworks_count_1": 0}, statement
+        ) == {p + "a_avg": None}
+
+    def test_encoded_values_are_left_alone(self):
+        assert VectorServer._decode_booleans(b"avro", ["a"]) == b"avro"
+        assert VectorServer._decode_booleans(None, ["a"]) is None
+        assert VectorServer._decode_booleans([{"a": 1}], ["a"])[0]["a"] is True
+
+
+class TestValueHandlersOfCollectFeatures:
+    def test_a_collect_feature_has_no_decoder_to_apply(self):
+        # complex, like a stored array, but folded by the client
+        server = VectorServer.__new__(VectorServer)
+        server._feature_to_handle_if_sql = {"events_collect", "tags"}
+        server._return_feature_value_handlers = {"tags": lambda value: value.upper()}
+
+        row = server._apply_return_value_handlers(
+            {"events_collect": [], "tags": "a"}, client="sql"
+        )
+
+        assert row == {"events_collect": [], "tags": "A"}
 
 
 class TestReadDeadline:
@@ -436,6 +587,7 @@ class TestReadDeadline:
         client = OnlineStoreSqlClient.__new__(OnlineStoreSqlClient)
         client._async_task_thread = mocker.Mock()
         client._async_task_thread._submit.return_value = {}
+        client._scan_prepared_statements = {}
         client._prepared_statements = {}
         client._parametrised_prepared_statements = {
             OnlineStoreSqlClient.SINGLE_VECTOR_KEY: {},
@@ -485,6 +637,7 @@ class TestNativeAsyncLookup:
             return_value=mocker.MagicMock(),
         )
         server._fetch_inference_helpers_for_transformations = False
+        server._ronsql_statements = []
         return server, sql
 
     def test_the_batch_driver_awaits_the_sql_client(self, mocker):
@@ -736,6 +889,7 @@ class TestRestProjectionEquivalence:
             )
         )
         server._on_demand_feature_names = []
+        server._ronsql_statements = []
         mocker.patch.object(
             server, "_which_client_and_ensure_initialised", return_value="rest"
         )
@@ -1041,6 +1195,7 @@ class TestSqlClientLifecycle:
         mocker.patch.object(server, "_init_transformation")
         mocker.patch.object(server, "_set_return_feature_value_handlers")
         mocker.patch.object(server, "_setup_rest_client_and_engine")
+        mocker.patch.object(server, "_get_ronsql_statements", return_value=[])
         server._init_serving(
             entity,
             training_dataset_version=1,
@@ -1220,3 +1375,82 @@ class TestSqlClientLifecycle:
 
         # The collection may also finalize clients that earlier tests left behind.
         assert [call for call in close.call_args_list if call.args[0] is client] == []
+
+
+class TestBatchLoggingMetaData:
+    """Logging metadata must stay aligned with the entries it describes.
+
+    `_get_feature_vectors` appends one serving-key entry per row and one
+    request-parameter entry per row; the feature logger zips them.
+    """
+
+    def _server(self, mocker, entries, captured):
+        """A VectorServer stubbed down to the batch assembly path under test."""
+        server = VectorServer.__new__(VectorServer)
+        server._feature_view_logging_enabled = True
+        server._inference_helper_col_name = []
+        server._fetch_inference_helpers_for_transformations = False
+        server._root_feature_group = SimpleNamespace(event_time="event_time")
+
+        mocker.patch.object(
+            server, "_which_client_and_ensure_initialised", return_value="sql"
+        )
+        mocker.patch.object(server, "_raise_transformation_warnings", return_value=None)
+        # Every entry validates to itself, so none is skipped.
+        mocker.patch.object(
+            server, "_validate_entry", side_effect=lambda entry, **k: entry
+        )
+        # sql_client is a read-only property, so patch it on the class.
+        mocker.patch.object(
+            VectorServer,
+            "sql_client",
+            new_callable=PropertyMock,
+            return_value=SimpleNamespace(
+                _get_batch_feature_vectors=lambda *a, **k: ([{} for _ in entries], None)
+            ),
+        )
+
+        mocker.patch.object(
+            server, "_prepare_row", side_effect=lambda result_dict, **_: result_dict
+        )
+        mocker.patch.object(
+            server,
+            "_assemble_rows",
+            side_effect=lambda rows, *a, **k: [[1]] * len(rows),
+        )
+
+        def capture(vectors, **kwargs):
+            captured["meta"] = kwargs.get("logging_meta_data")
+            return vectors
+
+        mocker.patch.object(
+            server, "_handle_feature_vector_return_type", side_effect=capture
+        )
+        return server
+
+    def test_dict_request_parameters_are_broadcast_per_row(self, mocker):
+        entries = [{"user_id": 1}, {"user_id": 2}]
+        captured = {}
+        server = self._server(mocker, entries, captured)
+
+        server._get_feature_vectors(
+            entries=entries,
+            passed_features=[],
+            vector_db_features=[],
+            request_parameters={"now": 5},
+            logging_data=True,
+        )
+
+        meta = captured["meta"]
+        assert meta.request_parameters == [{"now": 5}, {"now": 5}]
+        assert len(meta.request_parameters) == len(meta.serving_keys) == len(entries)
+
+
+def test_rest_decodes_the_timestamp_of_an_inference_helper():
+    feature = TrainingDatasetFeature(name="seen", type="timestamp")
+    feature.inference_helper_column = True
+    server = VectorServer.__new__(VectorServer)
+    server._features = [feature]
+    server._skip_fg_ids = set()
+    server._feature_to_handle_if_rest = None
+    assert server.feature_to_handle_if_rest == {"seen"}
