@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import json
 import logging
 import math
 import os
@@ -25,17 +27,28 @@ import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from hopsworks_apigen import also_available_as, public
-from hopsworks_common import client, tag, usage, util
+from hopsworks_apigen import also_available_as, deprecated, public
+from hopsworks_common import client, file_event, tag, usage, util
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
-from hopsworks_common.core import dataset, inode, users_api, variable_api
+from hopsworks_common.core import (
+    alerts_api,
+    dataset,
+    file_event_engine,
+    inode,
+    kafka_api,
+    users_api,
+    variable_api,
+)
 from tqdm.auto import tqdm
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+
     import pandas as pd
+    from hopsworks_common.job import Job
     from hsfs.feature_group import FeatureGroup
 
 
@@ -988,7 +1001,11 @@ class DatasetApi:
         ]
 
     def _list_entries(
-        self, path: str, offset: int = 0, limit: int = 1000
+        self,
+        path: str,
+        offset: int = 0,
+        limit: int = 1000,
+        timeout: float | None = None,
     ) -> list[dataset.Dataset] | list[inode.Inode]:
         """The entries of a directory: the datasets of the project root, or the files and directories below it.
 
@@ -996,6 +1013,7 @@ class DatasetApi:
             path: Path in Hopsworks filesystem to the directory.
             offset: The number of entities to skip.
             limit: Max number of the returned entities.
+            timeout: How long to wait for each part of the answer, in seconds, or `None` to wait for ever.
 
         Returns:
             The datasets when `path` is the project root, otherwise the inodes in `path`.
@@ -1004,10 +1022,12 @@ class DatasetApi:
         # A Hopsworks path is POSIX on every client OS; os.path would turn / into \ on Windows.
         normalized_path = posixpath.normpath(path)
         if normalized_path == "/":
-            _, items = self._list_dataset_path("", dataset.Dataset, offset, limit)
+            _, items = self._list_dataset_path(
+                "", dataset.Dataset, offset, limit, timeout=timeout
+            )
         else:
             _, items = self._list_dataset_path(
-                normalized_path, inode.Inode, offset, limit
+                normalized_path, inode.Inode, offset, limit, timeout=timeout
             )
         return items
 
@@ -1019,6 +1039,7 @@ class DatasetApi:
         offset: int = 0,
         limit: int = 1000,
         sort_by: str = "ID:asc",
+        timeout: float | None = None,
     ) -> tuple[int, tuple[int, list[inode.Inode]] | tuple[int, list[dataset.Dataset]]]:
         """List contents of a directory in the Hopsworks Filesystem.
 
@@ -1026,6 +1047,8 @@ class DatasetApi:
             path: Path to the directory to list the contents of.
             offset: The number of Inodes to skip.
             limit: Max number of the returned Inodes.
+            sort_by: The order of the entries.
+            timeout: How long to wait for each part of the answer, in seconds, or `None` to wait for ever.
 
         Returns:
             Count of Dataset or Inodes and objects.
@@ -1045,7 +1068,7 @@ class DatasetApi:
             "expand": "inodes",
         }
 
-        items = _client._send_request("GET", path_params, query_params)
+        items = _client._send_request("GET", path_params, query_params, timeout=timeout)
 
         return items["count"], cls.from_response_json(items)
 
@@ -1239,93 +1262,731 @@ class DatasetApi:
 
     # region Dataset Tags
 
-    @public
-    def add(self, path: str, name: str, value: str):
-        """**Deprecated**.
-
-        Attach a name/value tag to a model.
-
-        A tag consists of a name/value pair. Tag names are unique identifiers.
-        The value of a tag can be any valid json - primitives, arrays or json objects.
-
-        Parameters:
-            path: Path to add the tag.
-            name: Name of the tag to be added.
-            value: Value of the tag to be added.
-        """
+    def _send_tag_request(self, method: str, path: str, *selector: str, **kwargs):
         _client = client._get_instance()
         path_params = [
             "project",
             _client._project_id,
             "dataset",
             "tags",
-            "schema",
-            name,
+            *selector,
             path,
         ]
-        headers = {"content-type": "application/json"}
-        json_value = tag.Tag._encode(value)
-        _client._send_request("PUT", path_params, headers=headers, data=json_value)
+        return _client._send_request(method, path_params, **kwargs)
 
     @public
-    def delete(self, path: str, name: str):
-        """**Deprecated**.
+    def add_tag(self, path: str, name: str, value: Any) -> None:
+        """Attach a tag to a dataset, folder or file.
 
-        Delete a tag.
+        A tag is a value of a tag schema that an administrator defined for the cluster, and `name` is the name of that schema.
+        A path holds at most one tag per schema, so attaching a tag that is already attached replaces its value.
+        Tags on folders and files need a Hopsworks server that supports them; an older one accepts tags on datasets only.
+        The value must validate against the tag schema; the backend rejects it otherwise.
 
-        Tag names are unique identifiers.
+        Attaching a tag needs write access to the path and to its dataset.
+        A dataset that is editable by owners only can be tagged only by a Data owner of the project.
+        In the project's `Users` dataset, a member can tag only their own home folder and what it contains.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            dataset_api.add_tag(
+                "Resources/reports/q4.pdf",
+                "report_metadata",
+                {"owner": "finance", "quarter": 4},
+            )
+            ```
 
         Parameters:
-            path: Path to delete the tags.
-            name: Name of the tag to be removed.
+            path:
+                Path of the dataset, folder or file, relative to the project, for example `Resources/reports/q4.pdf`.
+                A path in a dataset shared into the project from another project is written `owner_project::dataset/path`.
+            name: Name of the tag schema.
+            value: Value of the tag: a string, number, boolean, list or dictionary that validates against the tag schema.
+
+        Raises:
+            ValueError: If `value` is `None`.
+            hopsworks.client.exceptions.RestAPIError: If the path or the tag schema does not exist, the value does not validate against the schema, or the user may not write to the path.
         """
-        _client = client._get_instance()
-        path_params = [
-            "project",
-            _client._project_id,
-            "dataset",
-            "tags",
+        self._send_tag_request(
+            "PUT",
+            path,
             "schema",
             name,
-            path,
-        ]
-        _client._send_request("DELETE", path_params)
+            headers={"content-type": "application/json"},
+            data=tag.Tag._encode(value),
+        )
 
     @public
-    def get_tags(self, path: str, name: str | None = None) -> dict:
-        """**Deprecated**.
+    def delete_tag(self, path: str, name: str) -> None:
+        """Remove a tag from a dataset, folder or file.
 
-        Get the tags.
+        Removing a tag needs the same access as attaching one with [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag].
 
-        Gets all tags if no tag name is specified.
+        Example:
+            ```python
+            dataset_api = project.get_dataset_api()
+            dataset_api.delete_tag("Resources/reports/q4.pdf", "report_metadata")
+            ```
 
         Parameters:
-            path: Path to get the tags.
-            name: Tag name.
+            path: Path of the dataset, folder or file, written as for [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag].
+            name: Name of the tag schema whose tag is removed.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the path does not exist or the user may not write to it.
+        """
+        self._send_tag_request("DELETE", path, "schema", name)
+
+    @public
+    def get_tags(self, path: str, name: str | None = None) -> dict[str, Any]:
+        """Get the tags attached to a dataset, folder or file.
+
+        Example:
+            ```python
+            dataset_api = project.get_dataset_api()
+
+            all_tags = dataset_api.get_tags("Resources/reports/q4.pdf")
+            report = dataset_api.get_tags("Resources/reports/q4.pdf", "report_metadata")
+            ```
+
+        Parameters:
+            path: Path of the dataset, folder or file, written as for [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag].
+            name: Name of a tag schema, to get only the tag of that schema; all tags are returned when it is `None`.
 
         Returns:
-            Tag names and values.
+            The tag values keyed by tag schema name, decoded from JSON.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the path does not exist, the user may not read it, or `name` is given for a path that has no such tag.
         """
+        selector = ("all",) if name is None else ("schema", name)
+        response = self._send_tag_request("GET", path, *selector)
+        return {t.name: t.value for t in tag.Tag.from_response_json(response)}
+
+    @deprecated("hopsworks.core.dataset_api.DatasetApi.add_tag")
+    @public
+    def add(self, path: str, name: str, value: Any) -> None:
+        """Attach a tag to a dataset, folder or file.
+
+        Deprecated, use [`DatasetApi.add_tag`][hopsworks.core.dataset_api.DatasetApi.add_tag] instead, which takes the same arguments.
+
+        Parameters:
+            path: Path of the dataset, folder or file.
+            name: Name of the tag schema.
+            value: Value of the tag, which must validate against the tag schema.
+        """
+        self.add_tag(path, name, value)
+
+    @deprecated("hopsworks.core.dataset_api.DatasetApi.delete_tag")
+    @public
+    def delete(self, path: str, name: str) -> None:
+        """Remove a tag from a dataset, folder or file.
+
+        Deprecated, use [`DatasetApi.delete_tag`][hopsworks.core.dataset_api.DatasetApi.delete_tag] instead, which takes the same arguments.
+
+        Parameters:
+            path: Path of the dataset, folder or file.
+            name: Name of the tag schema whose tag is removed.
+        """
+        self.delete_tag(path, name)
+
+    # endregion
+
+    # region File Events
+
+    def _send_event_request(self, method: str, *path: str, **kwargs):
         _client = client._get_instance()
-        path_params = [
-            "project",
-            _client._project_id,
-            "dataset",
-            "tags",
-        ]
+        path_params = ["project", _client._project_id, "fsevents", *path]
+        if method == "GET":
+            kwargs["timeout"] = file_event_engine._ANSWER_S
+        return _client._send_request(method, path_params, **kwargs)
 
-        if name is not None:
-            path_params.append("schema")
-            path_params.append(name)
-        else:
-            path_params.append("all")
-
-        path_params.append(path)
-
-        # from_response_json already returns deserialized values.
-        return {
-            tag._name: tag._value
-            for tag in tag.Tag.from_response_json(
-                _client._send_request("GET", path_params)
+    def _write_event_watch(
+        self,
+        method: str,
+        *selector: str,
+        name: str,
+        path: str,
+        events: Sequence[str] | None,
+        suffix: str | None,
+    ) -> file_event.FileEventWatch:
+        return file_event.FileEventWatch.from_response_json(
+            self._send_event_request(
+                method,
+                "rules",
+                *selector,
+                headers={"content-type": "application/json"},
+                data=json.dumps(
+                    {
+                        "name": name,
+                        "path": path,
+                        "events": None if events is None else list(events),
+                        "suffix": suffix,
+                    }
+                ),
             )
-        }
+        )
+
+    @public
+    @usage._method_logger
+    def create_event_watch(
+        self,
+        name: str,
+        path: str,
+        events: Sequence[str] | None = None,
+        suffix: str | None = None,
+    ) -> file_event.FileEventWatch:
+        """Publish the changes of files below a directory to Kafka.
+
+        The watch covers every change made after this call returns.
+        Read the events with [`DatasetApi.read_events`][hopsworks.core.dataset_api.DatasetApi.read_events], or with any Kafka consumer from the watch's `topic`, which all members of the project can read.
+
+        Creating a watch needs the Data owner role.
+        A watch covers a dataset that the project owns, but not the `Users` dataset, where members keep private files.
+        A project can have up to 100 watches, unless the administrator of the cluster has set another limit.
+
+        Uploads keep their parts in a directory named after the file with `.temp` behind it, so no watch covers the creation, change or deletion of a directory with such a name, or of a file in one whose name is a number.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            dataset_api.create_event_watch(
+                "new-invoices",
+                "Resources/invoices",
+                events=["created", "moved_to"],
+                suffix=".pdf",
+            )
+
+            for event in dataset_api.read_events("new-invoices"):
+                print(event.type, event.path)
+            ```
+
+        Parameters:
+            name: Name of the watch, unique in the project: letters, digits, `_` and `-`, at most 63.
+            path: The directory to cover, with everything below it, relative to the project.
+            events: The types of [events][hopsworks.file_event.FileEvent] to publish: `created`, `modified`, `deleted`, `moved_from`, `moved_to`, `attributes` and `tagged`; all of them when it is `None`.
+            suffix: What the name of a file has to end with, for example `.pdf`; directories are then left out.
+
+        Returns:
+            The watch.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the watch exists already, the directory does not exist or cannot be covered, the project has as many watches as it can have, or the cluster does not publish file events.
+        """
+        return self._write_event_watch(
+            "POST", name=name, path=path, events=events, suffix=suffix
+        )
+
+    @public
+    @usage._method_logger
+    def update_event_watch(
+        self,
+        name: str,
+        path: str,
+        events: Sequence[str] | None = None,
+        suffix: str | None = None,
+    ) -> file_event.FileEventWatch:
+        """Replace what a watch for file events covers.
+
+        The watch keeps nothing of what it covered before, so give every setting it should have.
+
+        Parameters:
+            name: Name of the watch.
+            path: The directory to cover, with everything below it, relative to the project.
+            events: The types of events to publish; all of them when it is `None`.
+            suffix: What the name of a file has to end with, or `None` for any name.
+
+        Returns:
+            The watch as it is now.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist, or the directory does not exist or cannot be covered.
+        """
+        return self._write_event_watch(
+            "PUT", name, name=name, path=path, events=events, suffix=suffix
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_watches(self) -> Sequence[file_event.FileEventWatch]:
+        """Get the project's watches for file events.
+
+        Returns:
+            The watches, by name.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+        """
+        return file_event.FileEventWatch.from_response_json(
+            self._send_event_request("GET", "rules")
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_watch(self, name: str) -> file_event.FileEventWatch:
+        """Get one of the project's watches for file events.
+
+        Parameters:
+            name: Name of the watch.
+
+        Returns:
+            The watch.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist.
+        """
+        return file_event.FileEventWatch.from_response_json(
+            self._send_event_request("GET", "rules", name)
+        )
+
+    @public
+    @usage._method_logger
+    def delete_event_watch(self, name: str) -> None:
+        """Stop publishing the changes a watch covers.
+
+        Events that are in the topic stay there.
+
+        Parameters:
+            name: Name of the watch.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist, or a callback uses it.
+        """
+        self._send_event_request("DELETE", "rules", name)
+
+    @public
+    @usage._method_logger
+    def read_events(
+        self, watch: str, group: str | None = None, timeout: float | None = None
+    ) -> Iterator[file_event.FileEvent]:
+        """Read the events of a watch as they happen.
+
+        Works in jobs, notebooks and deployments, and outside the cluster where Kafka can be reached.
+
+        An event counts as read when the loop asks for the next one.
+        A program that stops in the middle of an event gets it again when it runs the next time, so handling an event twice must do no harm.
+        The events of one file come in order, except after a failure of a database node: an event that was held up then comes after newer ones, with a lower `sequence`.
+
+        To have Hopsworks start a job when there are events, use [`DatasetApi.create_event_callback`][hopsworks.core.dataset_api.DatasetApi.create_event_callback] instead.
+
+        An event of type `overflow` says that events are missing, for example because Kafka deleted them before they were read.
+        List the directory in its `path` then.
+
+        When a directory is moved to where the watch sees it, each file it holds comes as a `moved_to` of its own.
+        Which files those are, and the `path` of an `overflow`, go by what the watch covers when the event is read.
+        These events have no `id`, `inode` and `sequence`, and count as read together, when the loop has had the last of them.
+
+        Example:
+            ```python
+            for event in dataset_api.read_events("new-invoices", timeout=60):
+                if event.type == "overflow":
+                    index_all(event.path)
+                else:
+                    index(event.path)
+            ```
+
+        Parameters:
+            watch: Name of the watch.
+            group:
+                Programs with the same group share the events between them, and a group continues where it stopped.
+                All programs of the project that read this watch are in one group when it is `None`.
+                A new group starts with the oldest events in the topic.
+            timeout:
+                Seconds without an event after which the loop ends, counted from when Kafka lets the program read; it runs on when this is `None`.
+                The events that are in the topic already are read first, however long that takes.
+
+        Returns:
+            The events, one at a time.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist, or is deleted while the program waits for more of its events.
+            ModuleNotFoundError: If `confluent-kafka` is not installed.
+            RuntimeError: If the program logs in to another project while it reads the events.
+            TimeoutError: If there is a `timeout` and Kafka does not answer, or does not return the events that are in the topic.
+            confluent_kafka.KafkaException: If Kafka refuses the program, or has no topic for the watch for two minutes.
+        """
+        check = self._login_check()
+        project = client._get_instance()._project_name
+        config = self._get_kafka_config()
+        # Projects share the names of groups in Kafka. No watch has a dot in its name.
+        config["group.id"] = f"{project}__fsevents__{watch}" + (
+            f".{group}" if group else ""
+        )
+
+        def get_watch() -> file_event.FileEventWatch:
+            found = self.get_event_watch(watch)
+            check()
+            return found
+
+        return self._until_another_login(
+            file_event_engine._FileEventEngine(
+                get_watch(),
+                project,
+                config,
+                lambda path: self._walk(path, check),
+                get_watch,
+            )._events(timeout),
+            check,
+        )
+
+    @staticmethod
+    def _login_check() -> Callable[[], None]:
+        """What raises an error once the program is logged in to another project than now, in which the directories of this one's events are not listed."""
+
+        def login() -> tuple[Any, ...]:
+            _client = client._get_instance()
+            return _client._host, _client._port, _client._project_id
+
+        project = client._get_instance()._project_name
+        first = login()
+
+        def check() -> None:
+            if login() != first:
+                raise RuntimeError(
+                    f"The program has logged in to another project since it began to read the events of {project}."
+                )
+
+        return check
+
+    @staticmethod
+    def _until_another_login(
+        events: Iterator[file_event.FileEvent], check: Callable[[], None]
+    ) -> Iterator[file_event.FileEvent]:
+        with contextlib.closing(events):
+            check()
+            for event in events:
+                # Another thread can have logged in while this one waited for the event.
+                check()
+                yield event
+                check()
+
+    @staticmethod
+    def _get_kafka_config() -> dict[str, Any]:
+        _client = client._get_instance()
+        if _client._is_external():
+            _client._ensure_pem_files()
+        return kafka_api.KafkaApi().get_default_config()
+
+    def _write_event_callback(
+        self,
+        method: str,
+        *selector: str,
+        name: str,
+        watch: str | file_event.FileEventWatch,
+        job: str | Job | None,
+        max_events: int | None,
+        max_active_runs: int | None,
+        receiver: str | None,
+        severity: alerts_api._SEVERITY_ARG | None,
+    ) -> file_event.FileEventCallback:
+        if receiver is not None:
+            receiver = alerts_api.AlertsApi()._fix_receiver_name(
+                receiver, client._get_instance()._project_name
+            )
+        return file_event.FileEventCallback.from_response_json(
+            self._send_event_request(
+                method,
+                "callbacks",
+                *selector,
+                headers={"content-type": "application/json"},
+                data=json.dumps(
+                    {
+                        "name": name,
+                        "rule": watch if isinstance(watch, str) else watch.name,
+                        "job": getattr(job, "name", job),
+                        "maxEvents": max_events,
+                        "maxActiveRuns": max_active_runs,
+                        "receiver": receiver,
+                        "severity": severity and severity.upper(),
+                    }
+                ),
+            )
+        )
+
+    @public
+    @usage._method_logger
+    def create_event_callback(
+        self,
+        name: str,
+        watch: str | file_event.FileEventWatch,
+        job: str | Job | None = None,
+        max_events: int | None = None,
+        max_active_runs: int | None = None,
+        receiver: str | None = None,
+        severity: alerts_api._SEVERITY_ARG | None = None,
+    ) -> file_event.FileEventCallback:
+        """Run a job or send an alert when files change.
+
+        Give either a `job` or a `receiver`.
+
+        Hopsworks starts the job within a few seconds of an event of the watch, and the job reads its events with [`DatasetApi.get_callback_events`][hopsworks.core.dataset_api.DatasetApi.get_callback_events].
+        While the job runs, new events wait, and the next run gets all of them together, up to `max_events`.
+
+        Every event that is published after this call returns is given to a run.
+        A run that fails is not started again by itself: run its execution again, and it has the same events.
+        After an interruption of Hopsworks a second run can get the events of an earlier one, so handling an event twice must do no harm.
+
+        The job runs as the member who creates the callback.
+        A job that writes into the directory of its own watch starts itself again and again, so let it write to another one.
+
+        An alert says how many files were created, deleted and so on, and names the first ten.
+        The first one is sent within a few seconds of an event, or a few minutes after the first callback for the receiver was created.
+        After it, the receiver waits before it gets the next one, which covers all that came in the meantime: an hour when it has an email address, unless the administrator has set another time, and a minute when it has none.
+        The callbacks that use the same receiver share this limit, and their alerts come in one message.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            dataset_api.create_event_watch(
+                "new-invoices",
+                "Resources/invoices",
+                events=["created", "moved_to"],
+                suffix=".pdf",
+            )
+            dataset_api.create_event_callback(
+                "index-invoices", watch="new-invoices", job="index_invoices"
+            )
+            dataset_api.create_event_callback(
+                "tell-finance", watch="new-invoices", receiver="finance_email"
+            )
+            ```
+
+        Parameters:
+            name: Name of the callback, unique in the project: letters, digits, `_` and `-`, at most 63.
+            watch: The watch whose events the callback acts on, or its name.
+            job:
+                The job to run, or its name: any type but Python apps, Docker jobs and agent evaluations.
+                Ingestion jobs are started, but do not learn of their events.
+            max_events:
+                The most events for one run, up to 10000; 1000 when it is `None`.
+                With 1, each event has a run of its own.
+                A directory that is moved is one event here, with all its files.
+            max_active_runs:
+                The number of unfinished executions of the job, whoever started them, at which events wait, up to 100; 1 when it is `None`.
+                With more than 1, the events of one file can be in two runs at the same time.
+            receiver:
+                The alert receiver to send an alert to instead: one of the project, with or without the project's name in front, or a global one.
+            severity: Severity of the alerts: `info`, `warning` or `critical`; `info` when it is `None`.
+
+        Returns:
+            The callback.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback exists already, the watch, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
+        """
+        return self._write_event_callback(
+            "POST",
+            name=name,
+            watch=watch,
+            job=job,
+            max_events=max_events,
+            max_active_runs=max_active_runs,
+            receiver=receiver,
+            severity=severity,
+        )
+
+    @public
+    @usage._method_logger
+    def update_event_callback(
+        self,
+        name: str,
+        watch: str | file_event.FileEventWatch,
+        job: str | Job | None = None,
+        max_events: int | None = None,
+        max_active_runs: int | None = None,
+        receiver: str | None = None,
+        severity: alerts_api._SEVERITY_ARG | None = None,
+    ) -> file_event.FileEventCallback:
+        """Replace what a callback does.
+
+        It goes on with the events that no run or alert has had yet, and runs the job as the member who updates it.
+        It keeps nothing of its earlier settings, so give every one it should have.
+
+        Parameters:
+            name: Name of the callback.
+            watch: The watch whose events the callback acts on, or its name.
+            job: The job to run, or its name.
+            max_events: The most events for one run.
+            max_active_runs: The number of unfinished executions of the job at which events wait.
+            receiver: The alert receiver to send an alert to, instead of running a job.
+            severity: Severity of the alerts.
+
+        Returns:
+            The callback as it is now.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback, the watch, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
+        """
+        return self._write_event_callback(
+            "PUT",
+            name,
+            name=name,
+            watch=watch,
+            job=job,
+            max_events=max_events,
+            max_active_runs=max_active_runs,
+            receiver=receiver,
+            severity=severity,
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_callbacks(self) -> Sequence[file_event.FileEventCallback]:
+        """Get the project's callbacks for file events.
+
+        Returns:
+            The callbacks, by name.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
+        """
+        return file_event.FileEventCallback.from_response_json(
+            self._send_event_request("GET", "callbacks")
+        )
+
+    @public
+    @usage._method_logger
+    def get_event_callback(self, name: str) -> file_event.FileEventCallback:
+        """Get one of the project's callbacks for file events, with the last run and why the last attempt failed.
+
+        Parameters:
+            name: Name of the callback.
+
+        Returns:
+            The callback.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback does not exist.
+        """
+        return file_event.FileEventCallback.from_response_json(
+            self._send_event_request("GET", "callbacks", name)
+        )
+
+    @public
+    @usage._method_logger
+    def delete_event_callback(self, name: str) -> None:
+        """Stop running a job or sending alerts on file events.
+
+        The job and its executions stay, and an execution that is running goes on.
+
+        Parameters:
+            name: Name of the callback.
+
+        Raises:
+            hopsworks.client.exceptions.RestAPIError: If the callback does not exist.
+        """
+        self._send_event_request("DELETE", "callbacks", name)
+
+    @public
+    @usage._method_logger
+    def get_callback_events(self) -> Iterator[file_event.FileEvent]:
+        """Get the events that this run of a callback's job was started for.
+
+        Call it in the job.
+        It can be called again, and in an execution that is run again, and returns the same events each time, also when the watch or the callback has changed meanwhile.
+
+        As in [`DatasetApi.read_events`][hopsworks.core.dataset_api.DatasetApi.read_events], an event of type `overflow` says that events are missing, and each file of a directory that was moved comes as a `moved_to` of its own: those that it holds when the job reads the event.
+
+        Example:
+            ```python
+            import hopsworks
+
+            project = hopsworks.login()
+            dataset_api = project.get_dataset_api()
+
+            for event in dataset_api.get_callback_events():
+                if event.type == "overflow":
+                    index_all(event.path)
+                else:
+                    index(event.path)
+            ```
+
+        Returns:
+            The events, one at a time.
+
+        Raises:
+            ValueError: If the program was not started by a callback.
+            ModuleNotFoundError: If `confluent-kafka` is not installed.
+            RuntimeError: If the program logs in to another project while it reads the events.
+            TimeoutError: If Kafka does not return the events.
+        """
+        batch = file_event_engine._CallbackEventReader._batch()
+        check = self._login_check()
+        return self._until_another_login(
+            file_event_engine._CallbackEventReader(
+                file_event.FileEventWatch(
+                    name=batch["rule"],
+                    path=batch["path"],
+                    topic=batch["topic"],
+                    events=[],
+                    suffix=batch.get("suffix"),
+                ),
+                client._get_instance()._project_name,
+                self._get_kafka_config(),
+                lambda path: self._walk(path, check),
+            )._events(batch["topic"], batch["ranges"]),
+            check,
+        )
+
+    def _walk(self, path: str, check: Callable[[], None]) -> Iterator[inode.Inode]:
+        """What is below a directory, or nothing when it does not exist anymore.
+
+        Each answer of Hopsworks is checked before it is used.
+        """
+
+        # All of a directory before the first entry: a caller that moves the files it is given would shift the pages.
+        def list_all() -> list[inode.Inode]:
+            try:
+                return self._list_all(path)
+            finally:
+                check()
+
+        try:
+            entries = file_event_engine._ask_hopsworks(list_all)
+        except RestAPIError as e:
+            if file_event_engine._is_gone(e):
+                return
+            raise
+        for entry in entries:
+            yield entry
+            if entry.dir:
+                yield from self._walk(entry.path, check)
+
+    def _list_all(self, path: str) -> list[inode.Inode]:
+        """All entries of a directory, in the order of their ids, also when others are deleted while its pages are read."""
+        limit = 1000
+        overlap = 100
+        entries: list[inode.Inode] = []
+        offset = 0
+        while True:
+            page = self._list_entries(
+                path,
+                offset=offset,
+                limit=limit,
+                timeout=file_event_engine._ANSWER_S,
+            )
+            last = entries[-1]._id if entries else -1
+            if offset > 0 and (not page or page[0]._id > last):
+                # Entries before this page were deleted, and some that are not known yet have moved up to their places.
+                offset = max(0, offset - limit // 2)
+                continue
+            entries += [entry for entry in page if entry._id > last]
+            if len(page) < limit:
+                return entries
+            # Some of this page again: the next one has to begin with an entry that is known.
+            offset += limit - overlap
+
+    # endregion

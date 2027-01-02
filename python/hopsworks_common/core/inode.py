@@ -31,6 +31,7 @@ class Inode:
         tags: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
+        self._id = attributes.get("id")
         self._name = attributes.get("name")
         self._dir = attributes.get("dir", False)
         self._owner = attributes.get("owner")

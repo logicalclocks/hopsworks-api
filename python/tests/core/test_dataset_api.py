@@ -15,9 +15,11 @@
 #
 
 import json
+import warnings
 from unittest.mock import MagicMock
 
 import pytest
+from hopsworks_apigen import HopsworksDeprecationWarning
 from hopsworks_common.client.exceptions import DatasetException, RestAPIError
 from hopsworks_common.core.dataset_api import Chunk, DatasetApi
 from hopsworks_common.user import User
@@ -308,6 +310,108 @@ class TestDatasetApiTags:
 
         # Assert
         assert result == {"meta": value}
+
+    def test_add_tag_puts_the_json_value_on_the_path(self, mocker):
+        api = DatasetApi()
+        client_instance = self._patch_client(mocker, None)
+
+        api.add_tag("Resources/reports/q4.pdf", "report_metadata", {"quarter": 4})
+
+        call = client_instance._send_request.call_args
+        assert call.args == (
+            "PUT",
+            [
+                "project",
+                1,
+                "dataset",
+                "tags",
+                "schema",
+                "report_metadata",
+                "Resources/reports/q4.pdf",
+            ],
+        )
+        assert call.kwargs["headers"] == {"content-type": "application/json"}
+        assert json.loads(call.kwargs["data"]) == {"quarter": 4}
+
+    def test_add_tag_refuses_none_without_a_request(self, mocker):
+        api = DatasetApi()
+        client_instance = self._patch_client(mocker, None)
+
+        with pytest.raises(ValueError, match="cannot be None"):
+            api.add_tag("Resources/file", "meta", None)
+
+        client_instance._send_request.assert_not_called()
+
+    def test_delete_tag_deletes_the_named_tag_on_the_path(self, mocker):
+        api = DatasetApi()
+        client_instance = self._patch_client(mocker, None)
+
+        api.delete_tag("other_project::shared/data.csv", "meta")
+
+        call = client_instance._send_request.call_args
+        assert call.args == (
+            "DELETE",
+            [
+                "project",
+                1,
+                "dataset",
+                "tags",
+                "schema",
+                "meta",
+                "other_project::shared/data.csv",
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        "name, selector", [(None, ["all"]), ("meta", ["schema", "meta"])]
+    )
+    def test_get_tags_reads_all_tags_or_the_named_one(self, mocker, name, selector):
+        api = DatasetApi()
+        response = {"count": 1, "items": [{"name": "meta", "value": '{"a": 1}'}]}
+        client_instance = self._patch_client(mocker, response)
+
+        result = api.get_tags("Users/meb10000/plot.png", name)
+
+        call = client_instance._send_request.call_args
+        assert call.args == (
+            "GET",
+            ["project", 1, "dataset", "tags", *selector, "Users/meb10000/plot.png"],
+        )
+        assert result == {"meta": {"a": 1}}
+
+    def test_add_is_a_deprecated_alias_of_add_tag(self, mocker):
+        api = DatasetApi()
+        add_tag = mocker.patch.object(api, "add_tag")
+
+        with pytest.warns(HopsworksDeprecationWarning, match="DatasetApi.add_tag"):
+            api.add("Resources/file", "meta", {"a": 1})
+
+        add_tag.assert_called_once_with("Resources/file", "meta", {"a": 1})
+
+    def test_delete_is_a_deprecated_alias_of_delete_tag(self, mocker):
+        api = DatasetApi()
+        delete_tag = mocker.patch.object(api, "delete_tag")
+
+        with pytest.warns(HopsworksDeprecationWarning, match="DatasetApi.delete_tag"):
+            api.delete("Resources/file", "meta")
+
+        delete_tag.assert_called_once_with("Resources/file", "meta")
+
+    @pytest.mark.parametrize(
+        "method, args",
+        [
+            ("add_tag", ("Resources/file", "meta", 1)),
+            ("delete_tag", ("Resources/file", "meta")),
+            ("get_tags", ("Resources/file",)),
+        ],
+    )
+    def test_the_tag_methods_are_not_deprecated(self, mocker, method, args):
+        api = DatasetApi()
+        self._patch_client(mocker, {"count": 0})
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", HopsworksDeprecationWarning)
+            getattr(api, method)(*args)
 
 
 class TestDatasetApiShare:
