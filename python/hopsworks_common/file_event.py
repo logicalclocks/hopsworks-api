@@ -35,40 +35,40 @@ TAGGED = "tagged"
 OVERFLOW = "overflow"
 
 
-@public("hopsworks.file_event.FileEventRule")
+@public("hopsworks.file_event.FileEventWatch")
 @dataclass(frozen=True)
-class FileEventRule:
+class FileEventWatch:
     """Which changes of files a project publishes to its Kafka topic for file events."""
 
     name: str
-    """Name of the rule, unique in the project."""
+    """Name of the watch, unique in the project."""
 
     path: str
-    """The directory the rule covers with everything below it, relative to the project."""
+    """The directory the watch covers with everything below it, relative to the project."""
 
     topic: str
     """The Kafka topic the events are published to."""
 
     events: list[str]
-    """The types of events the rule covers."""
+    """The types of events the watch covers."""
 
     suffix: str | None = None
     """What the name of a file has to end with, or `None` for any name."""
 
     creator: str | None = None
-    """Username of the member who created the rule, or `None` when that account is gone."""
+    """Username of the member who created the watch, or `None` when that account is gone."""
 
     @classmethod
     def from_response_json(
         cls, json_dict: dict[str, Any]
-    ) -> FileEventRule | list[FileEventRule]:
+    ) -> FileEventWatch | list[FileEventWatch]:
         decamelized = humps.decamelize(json_dict)
         if "count" in decamelized:
             return [cls._from_item(item) for item in decamelized.get("items") or []]
         return cls._from_item(decamelized)
 
     @classmethod
-    def _from_item(cls, item: dict[str, Any]) -> FileEventRule:
+    def _from_item(cls, item: dict[str, Any]) -> FileEventWatch:
         return cls(
             name=item["name"],
             path=item["path"].strip("/"),
@@ -82,13 +82,13 @@ class FileEventRule:
 @public("hopsworks.file_event.FileEventCallback")
 @dataclass(frozen=True)
 class FileEventCallback:
-    """A job that Hopsworks runs, or an alert that it sends, on the events of a rule."""
+    """A job that Hopsworks runs, or an alert that it sends, on the events of a watch."""
 
     name: str
     """Name of the callback, unique in the project."""
 
-    rule: str
-    """Name of the rule."""
+    watch: str
+    """Name of the watch."""
 
     job: str | None
     """Name of the job, or `None` for a callback that sends an alert."""
@@ -131,7 +131,7 @@ class FileEventCallback:
         severity = item.get("severity")
         return cls(
             name=item["name"],
-            rule=item["rule"],
+            watch=item["rule"],
             job=item.get("job"),
             max_events=item.get("max_events"),
             max_active_runs=item.get("max_active_runs"),
@@ -155,7 +155,7 @@ class FileEvent:
     - `created`: a new file was closed, or a directory was made.
     - `modified`: an append, truncate or concat was completed.
     - `deleted`: the file or directory is gone, also when its directory was deleted or another file replaced it.
-    - `moved_from` and `moved_to`: the old and the new path of a rename. Only one comes when the rule does not cover the other.
+    - `moved_from` and `moved_to`: the old and the new path of a rename. Only one comes when the watch does not cover the other.
     - `attributes`: the owner, group or permissions changed.
     - `tagged`: tags or other extended attributes changed.
     - `overflow`: events are missing. List the directory in `path` to see what is there now.
@@ -197,21 +197,21 @@ class FileEvent:
     dataset: str | None = None
     """The dataset the file is in."""
 
-    _rules: tuple[str, ...] = field(default=(), repr=False)
+    _watches: tuple[str, ...] = field(default=(), repr=False)
 
     @classmethod
-    def _from_message(cls, value: bytes | None, rule_path: str) -> FileEvent | None:
+    def _from_message(cls, value: bytes | None, watch_path: str) -> FileEvent | None:
         """The event in a record, or None for a record of anything else.
 
         A topic that had the name before Hopsworks kept it for file events can hold others.
         """
         try:
-            return cls._from_record(json.loads(value or b""), rule_path)
+            return cls._from_record(json.loads(value or b""), watch_path)
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
     @classmethod
-    def _from_record(cls, item: dict[str, Any], rule_path: str) -> FileEvent:
+    def _from_record(cls, item: dict[str, Any], watch_path: str) -> FileEvent:
         if item["type"] != OVERFLOW and not (
             isinstance(item["path"], str)
             and isinstance(item["inode"], int)
@@ -221,8 +221,8 @@ class FileEvent:
         time = item.get("time")
         return cls(
             type=item["type"],
-            # An overflow is about a dataset, and a reader has to list what its own rule covers.
-            path=item.get("path", rule_path),
+            # An overflow is about a dataset, and a reader has to list what its own watch covers.
+            path=item.get("path", watch_path),
             is_dir=item.get("is_dir", item["type"] == OVERFLOW),
             size=item.get("size"),
             # Python before 3.11 does not read the Z.
@@ -235,5 +235,5 @@ class FileEvent:
             sequence=item.get("sequence"),
             project=item.get("project"),
             dataset=item.get("dataset"),
-            _rules=tuple(item["rules"]),
+            _watches=tuple(item["rules"]),
         )

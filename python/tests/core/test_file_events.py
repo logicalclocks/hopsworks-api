@@ -28,10 +28,10 @@ from hopsworks_common.core import file_event_engine
 from hopsworks_common.core.dataset_api import DatasetApi
 from hopsworks_common.core.file_event_engine import _FileEventEngine
 from hopsworks_common.core.inode import Inode
-from hopsworks_common.file_event import FileEventRule
+from hopsworks_common.file_event import FileEventWatch
 
 
-RULE = {
+WATCH = {
     "name": "pdfs",
     "path": "/Resources/in",
     "topic": "demo_file_events",
@@ -152,12 +152,12 @@ class _Consumer:
         self.closed = True
 
 
-def _watch(mocker, messages, suffix=".pdf", tree=(), timeout=0, now=None, **consumer):
+def _read(mocker, messages, suffix=".pdf", tree=(), timeout=0, now=None, **consumer):
     fake = _Consumer(
         [m if isinstance(m, _Message) else _Message(m) for m in messages], **consumer
     )
     mocker.patch.object(confluent_kafka, "Consumer", return_value=fake)
-    rule = FileEventRule.from_response_json({**RULE, "suffix": suffix})
+    watch = FileEventWatch.from_response_json({**WATCH, "suffix": suffix})
 
     def walk(path):
         walk.paths.append(path)
@@ -168,7 +168,7 @@ def _watch(mocker, messages, suffix=".pdf", tree=(), timeout=0, now=None, **cons
 
     walk.paths = []
     engine = _FileEventEngine(
-        rule, "demo", {"group.id": "g"}, walk, now or (lambda: rule)
+        watch, "demo", {"group.id": "g"}, walk, now or (lambda: watch)
     )
     return engine._events(timeout=timeout), fake, walk
 
@@ -184,9 +184,9 @@ def _gone(mocker, code):
     return _rest_error(mocker, 400, json.dumps({"errorCode": code}).encode())
 
 
-class TestWatch:
-    def test_yields_events_of_the_rule(self, mocker):
-        events, consumer, _ = _watch(
+class TestReadEvents:
+    def test_yields_events_of_the_watch(self, mocker):
+        events, consumer, _ = _read(
             mocker, [_event(1, 1, user="demo__alice"), _event(2, 1, rules=["other"])]
         )
 
@@ -209,13 +209,13 @@ class TestWatch:
 
         others = [Other(v) for v in (None, b"", b"\x00\x01", b"7", b'{"id": 1}')]
         no_path = _event(2, 1, type="moved_to", is_dir=True, path=None)
-        events, consumer, _ = _watch(mocker, [*others, no_path, _event(1, 1)])
+        events, consumer, _ = _read(mocker, [*others, no_path, _event(1, 1)])
 
         assert [e.id for e in events] == ["1-1"]
         assert len(consumer.stored) == 7
 
     def test_event_is_read_when_the_next_one_is_asked_for(self, mocker):
-        events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)])
+        events, consumer, _ = _read(mocker, [_event(1, 1), _event(2, 1)])
 
         next(events)
         assert consumer.stored == []
@@ -226,7 +226,7 @@ class TestWatch:
         assert consumer.closed
 
     def test_skips_events_that_come_again(self, mocker):
-        events, consumer, _ = _watch(
+        events, consumer, _ = _read(
             mocker,
             [_event(1, s) for s in (3, 4, 5, 4, 5, 6)] + [_event(2, 1)],
         )
@@ -235,20 +235,20 @@ class TestWatch:
         assert len(consumer.stored) == 7
 
     def test_an_event_that_was_held_up_comes_after_the_next_ones(self, mocker):
-        events, _, _ = _watch(mocker, [_event(1, s) for s in (3, 5, 4, 5, 4, 3)])
+        events, _, _ = _read(mocker, [_event(1, s) for s in (3, 5, 4, 5, 4, 3)])
 
         assert [e.id for e in events] == ["1-3", "1-5", "1-4"]
 
     def test_remembers_the_last_changes_of_a_file(self, mocker):
         mocker.patch.object(file_event_engine, "_REMEMBERED_CHANGES", 2)
-        events, _, _ = _watch(mocker, [_event(1, s) for s in (3, 4, 6, 3, 5, 5, 4)])
+        events, _, _ = _read(mocker, [_event(1, s) for s in (3, 4, 6, 3, 5, 5, 4)])
 
         # Older than those it remembers: rather twice than not at all.
         assert [e.id for e in events] == ["1-3", "1-4", "1-6", "1-3", "1-5", "1-4"]
 
     def test_remembers_the_files_seen_last(self, mocker):
         mocker.patch.object(file_event_engine, "_REMEMBERED_FILES", 2)
-        events, _, _ = _watch(
+        events, _, _ = _read(
             mocker,
             [
                 _event(1, 1),
@@ -263,7 +263,7 @@ class TestWatch:
         assert [e.id for e in events] == ["1-1", "2-1", "1-2", "3-1", "2-1"]
 
     def test_overflow_comes_once_and_forgets_the_sequences(self, mocker):
-        events, _, _ = _watch(
+        events, _, _ = _read(
             mocker, [_event(1, 5), _overflow("o1"), _event(1, 5), _overflow("o1")]
         )
 
@@ -278,7 +278,7 @@ class TestWatch:
             for partition in (0, 1)
             for ident in ("o1", "o2")
         ]
-        events, _, _ = _watch(mocker, copies)
+        events, _, _ = _read(mocker, copies)
 
         assert [e.id for e in events] == ["o1", "o2"]
 
@@ -288,7 +288,7 @@ class TestWatch:
         def of(partition, *values):
             return [_Message(v, partition=partition, offset=i) for i, v in values]
 
-        events, _, _ = _watch(
+        events, _, _ = _read(
             mocker,
             [
                 *of(0, (0, _event(1, 5)), (1, _overflow("o1"))),
@@ -300,7 +300,7 @@ class TestWatch:
         assert [e.id for e in events] == ["1-5", "o1", "2-8", "2-3", "1-5"]
 
     def test_a_file_whose_events_change_the_partition(self, mocker):
-        events, _, _ = _watch(
+        events, _, _ = _read(
             mocker,
             [
                 _Message(_event(1, 6), partition=1, offset=0),
@@ -311,22 +311,22 @@ class TestWatch:
         assert [e.id for e in events] == ["1-6", "1-5"]
 
     def test_a_partition_that_comes_back_is_read_as_a_new_one(self, mocker):
-        events, consumer, _ = _watch(mocker, [_event(1, 5)])
+        events, consumer, _ = _read(mocker, [_event(1, 5)])
         next(events)
         consumer.subscribe([], consumer.on_assign)
         consumer._messages.append(_Message(_event(1, 5), offset=0))
 
         assert [e.id for e in events] == ["1-5"]
 
-    def test_an_overflow_has_the_path_that_the_rule_has_now(self, mocker):
-        rules = [
-            FileEventRule.from_response_json({**RULE, "path": path})
+    def test_an_overflow_has_the_path_that_the_watch_has_now(self, mocker):
+        watches = [
+            FileEventWatch.from_response_json({**WATCH, "path": path})
             for path in ("/Resources/two", "/Resources/three")
         ]
-        events, _, _ = _watch(
+        events, _, _ = _read(
             mocker,
             [_overflow("o1"), _overflow("o2"), _overflow("o3")],
-            now=mocker.Mock(side_effect=[*rules, _gone(mocker, 110063)]),
+            now=mocker.Mock(side_effect=[*watches, _gone(mocker, 110063)]),
         )
 
         assert [e.path for e in events] == [
@@ -335,8 +335,8 @@ class TestWatch:
             "/Projects/demo/Resources/three",
         ]
 
-    def test_an_error_while_the_rule_is_read_leaves_the_event_unread(self, mocker):
-        events, consumer, _ = _watch(
+    def test_an_error_while_the_watch_is_read_leaves_the_event_unread(self, mocker):
+        events, consumer, _ = _read(
             mocker,
             [_overflow("o1")],
             now=mocker.Mock(
@@ -350,8 +350,8 @@ class TestWatch:
 
     def test_waits_for_hopsworks_to_come_back(self, mocker):
         sleep = mocker.patch.object(file_event_engine.time, "sleep")
-        rule = FileEventRule.from_response_json({**RULE, "path": "/Resources/two"})
-        events, _, _ = _watch(
+        watch = FileEventWatch.from_response_json({**WATCH, "path": "/Resources/two"})
+        events, _, _ = _read(
             mocker,
             [_overflow("o1")],
             now=mocker.Mock(
@@ -360,7 +360,7 @@ class TestWatch:
                     requests.exceptions.ConnectionError(),
                     _rest_error(mocker, 429),
                     requests.exceptions.ReadTimeout(),
-                    rule,
+                    watch,
                 ]
             ),
         )
@@ -387,7 +387,7 @@ class TestWatch:
     def test_tells_when_kafka_deleted_unread_events(
         self, mocker, committed, first, missing
     ):
-        events, consumer, _ = _watch(
+        events, consumer, _ = _read(
             mocker, [_event(1, 1)], committed=committed, first=first
         )
 
@@ -398,47 +398,47 @@ class TestWatch:
         assert consumer.stored == [{0: first}] * missing + ["1-1"]
 
     def test_tells_a_gap_once_when_no_event_follows(self, mocker):
-        events, consumer, _ = _watch(mocker, [], first=10)
+        events, consumer, _ = _read(mocker, [], first=10)
 
         assert [e.type for e in events] == ["overflow"]
         assert consumer.stored == [{0: 10}]
 
-        events, _, _ = _watch(mocker, [], committed=10, first=10)
+        events, _, _ = _read(mocker, [], committed=10, first=10)
         assert list(events) == []
 
     def test_a_gap_is_not_stored_before_the_caller_had_it(self, mocker):
-        events, consumer, _ = _watch(mocker, [], first=10)
+        events, consumer, _ = _read(mocker, [], first=10)
 
         next(events)
         events.close()
         assert consumer.stored == []
 
     def test_tells_when_kafka_deletes_events_before_the_first_is_read(self, mocker):
-        events, _, _ = _watch(
+        events, _, _ = _read(
             mocker, [_Message(_event(1, 1), offset=12)], committed=10, first=10
         )
 
         assert [e.type for e in events] == ["overflow", "created"]
 
     def test_tells_when_kafka_overtakes_the_consumer(self, mocker):
-        events, consumer, _ = _watch(
+        events, consumer, _ = _read(
             mocker, [_event(1, 1), _Message(_event(1, 9), offset=5), _event(1, 10)]
         )
         consumer._messages[2]._offset = 6
 
         assert [e.type for e in events] == ["created", "overflow", "created", "created"]
 
-    def test_ends_in_a_topic_that_is_busy_with_other_rules(self, mocker):
+    def test_ends_in_a_topic_that_is_busy_with_other_watches(self, mocker):
         clock = mocker.patch.object(file_event_engine.time, "time", return_value=1000)
         others = [
             _Message(_event(i, 1, rules=["other"]), seconds=990 + i) for i in range(50)
         ]
-        events, consumer, _ = _watch(mocker, others, timeout=20)
+        events, consumer, _ = _read(mocker, others, timeout=20)
         # The others came after it was let in.
         consumer.get_watermark_offsets = lambda partition, timeout: (0, 10)
 
         assert list(events) == []
-        # Up to 1010 they were published before the wait began or soon after, and one of the rule could follow.
+        # Up to 1010 they were published before the wait began or soon after, and an event of the watch could follow.
         assert len(consumer.stored) == 32
         assert clock.called
 
@@ -450,7 +450,7 @@ class TestWatch:
         mocker.patch.object(
             file_event_engine.time, "monotonic", side_effect=lambda: clock[0]
         )
-        events, consumer, _ = _watch(mocker, [_event(1, 1)], timeout=10)
+        events, consumer, _ = _read(mocker, [_event(1, 1)], timeout=10)
         poll = consumer.poll
         joining = iter(range(3))
 
@@ -469,7 +469,7 @@ class TestWatch:
             mocker.patch.object(
                 file_event_engine.time, name, side_effect=lambda: clock[0]
             )
-        events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)], timeout=1)
+        events, consumer, _ = _read(mocker, [_event(1, 1), _event(2, 1)], timeout=1)
         poll = consumer.poll
         polls = itertools.count()
 
@@ -498,7 +498,7 @@ class TestWatch:
             _Message(_event(i, 1, rules=["other"]), partition=1, seconds=1000)
             for i in range(50)
         ]
-        events, consumer, _ = _watch(mocker, others, timeout=1)
+        events, consumer, _ = _read(mocker, others, timeout=1)
         # Partition 0 has a record that never comes.
         consumer.get_watermark_offsets = lambda partition, timeout: (0, 1)
         poll = consumer.poll
@@ -514,7 +514,7 @@ class TestWatch:
         assert len(consumer.stored) == 12
 
     def test_does_not_wait_for_a_partition_that_another_consumer_got(self, mocker):
-        events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)])
+        events, consumer, _ = _read(mocker, [_event(1, 1), _event(2, 1)])
         next(events)
         consumer.on_assign(consumer, [])
         consumer._messages.clear()
@@ -526,7 +526,7 @@ class TestWatch:
         mocker.patch.object(
             file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
         )
-        events, consumer, _ = _watch(mocker, [], timeout=10)
+        events, consumer, _ = _read(mocker, [], timeout=10)
         consumer.poll = lambda timeout: None
 
         with pytest.raises(TimeoutError, match="demo_file_events"):
@@ -540,7 +540,7 @@ class TestWatch:
             _event(1, None),
             {k: v for k, v in _event(1, 1).items() if k != "inode"},
         ]
-        events, consumer, _ = _watch(mocker, [*broken, _event(2, 1)])
+        events, consumer, _ = _read(mocker, [*broken, _event(2, 1)])
 
         assert [e.id for e in events] == ["2-1"]
         assert len(consumer.stored) == 5
@@ -555,7 +555,7 @@ class TestWatch:
         ],
     )
     def test_reads_on_after_an_error(self, mocker, code):
-        events, _, _ = _watch(mocker, [_Message(None, _error(code)), _event(1, 1)])
+        events, _, _ = _read(mocker, [_Message(None, _error(code)), _event(1, 1)])
 
         assert [e.id for e in events] == ["1-1"]
 
@@ -571,7 +571,7 @@ class TestWatch:
         ],
     )
     def test_ends_when_kafka_refuses_it(self, mocker, error):
-        events, consumer, _ = _watch(mocker, [_Message(None, error)])
+        events, consumer, _ = _read(mocker, [_Message(None, error)])
 
         with pytest.raises(confluent_kafka.KafkaException):
             list(events)
@@ -591,7 +591,7 @@ class TestWatch:
             file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
         )
         unknown = _error(confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART)
-        events, consumer, _ = _watch(mocker, [_Message(None, unknown)], timeout=None)
+        events, consumer, _ = _read(mocker, [_Message(None, unknown)], timeout=None)
         # Kafka tells the error once, and has a record only much later.
         silence = [None] * 10
         poll = consumer.poll
@@ -633,7 +633,7 @@ class TestWatch:
         mocker.patch.object(
             file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
         )
-        events, consumer, _ = _watch(mocker, [_event(1, 1)], timeout=timeout)
+        events, consumer, _ = _read(mocker, [_event(1, 1)], timeout=timeout)
         answer = consumer.committed([SimpleNamespace(partition=0)], 1)
         consumer.committed = mocker.Mock(
             side_effect=[*[confluent_kafka.KafkaException(_error(code))] * 9, answer]
@@ -652,7 +652,7 @@ class TestWatch:
         mocker.patch.object(
             file_event_engine.time, "monotonic", side_effect=lambda: next(clock)
         )
-        events, consumer, _ = _watch(mocker, [_event(1, 1)], timeout=None)
+        events, consumer, _ = _read(mocker, [_event(1, 1)], timeout=None)
         answer = consumer.committed([SimpleNamespace(partition=0)], 1)
         away = confluent_kafka.KafkaException(
             _error(confluent_kafka.KafkaError._TIMED_OUT)
@@ -674,7 +674,7 @@ class TestWatch:
         )
         away = _error(confluent_kafka.KafkaError._TRANSPORT)
         missing = _error(confluent_kafka.KafkaError.UNKNOWN_TOPIC_OR_PART)
-        events, consumer, _ = _watch(mocker, [_Message(None, away)], timeout=None)
+        events, consumer, _ = _read(mocker, [_Message(None, away)], timeout=None)
         silence = [None] * 20
         poll = consumer.poll
         consumer.poll = lambda timeout: (
@@ -696,21 +696,21 @@ class TestWatch:
         assert consumer.list_topics.call_count == 2
 
     @pytest.mark.parametrize("busy", [True, False])
-    def test_ends_when_the_rule_is_deleted(self, mocker, busy):
+    def test_ends_when_the_watch_is_deleted(self, mocker, busy):
         clock = [1000.0]
         mocker.patch.object(
             file_event_engine.time, "time", side_effect=lambda: clock[0]
         )
-        rule = FileEventRule.from_response_json(RULE)
+        watch = FileEventWatch.from_response_json(WATCH)
         now = mocker.Mock(
             side_effect=[
-                rule,
+                watch,
                 _rest_error(mocker, 503, b"{}"),
                 requests.exceptions.ConnectionError(),
                 _gone(mocker, 110063),
             ]
         )
-        events, consumer, _ = _watch(
+        events, consumer, _ = _read(
             mocker, [_event(1, 1)], suffix=None, timeout=None, now=now
         )
         poll = consumer.poll
@@ -721,10 +721,10 @@ class TestWatch:
             message = poll(timeout)
             if message is None and busy:
                 n = next(numbers)
-                # The last event of the rule, published before it was deleted.
-                rules = ["pdfs"] if n == 9 else ["other"]
+                # The last event of the watch, published before it was deleted.
+                watches = ["pdfs"] if n == 9 else ["other"]
                 return _Message(
-                    _event(n, 1, rules=rules), offset=n - 1, seconds=clock[0]
+                    _event(n, 1, rules=watches), offset=n - 1, seconds=clock[0]
                 )
             return message
 
@@ -741,7 +741,7 @@ class TestWatch:
 
     def test_asks_again_what_there_is_to_read(self, mocker):
         mocker.patch.object(file_event_engine.time, "sleep")
-        events, consumer, _ = _watch(mocker, [_event(1, 1)], committed=3, first=3)
+        events, consumer, _ = _read(mocker, [_event(1, 1)], committed=3, first=3)
         committed, offsets = consumer.committed, consumer.get_watermark_offsets
         away = confluent_kafka.KafkaException(
             _error(confluent_kafka.KafkaError._TRANSPORT)
@@ -768,7 +768,7 @@ class TestWatch:
         assert [e.type for e in events] == ["created"]
 
     def test_partition_lost_to_another_consumer(self, mocker):
-        events, consumer, _ = _watch(mocker, [_event(1, 1), _event(2, 1)])
+        events, consumer, _ = _read(mocker, [_event(1, 1), _event(2, 1)])
         consumer.store_offsets = mocker.Mock(side_effect=confluent_kafka.KafkaException)
 
         assert [e.id for e in events] == ["1-1", "2-1"]
@@ -794,7 +794,7 @@ class TestMovedDirectory:
         )
 
     def test_brings_the_files_with_the_suffix(self, mocker):
-        events, consumer, walk = _watch(mocker, [self._moved()], tree=self.TREE)
+        events, consumer, walk = _read(mocker, [self._moved()], tree=self.TREE)
 
         got = list(events)
 
@@ -809,7 +809,7 @@ class TestMovedDirectory:
         assert consumer.stored == ["9-4"]
 
     def test_without_a_suffix_comes_itself_too(self, mocker):
-        events, _, _ = _watch(mocker, [self._moved()], suffix=None, tree=self.TREE)
+        events, _, _ = _read(mocker, [self._moved()], suffix=None, tree=self.TREE)
 
         assert [(e.path.rsplit("/", 1)[1], e.is_dir) for e in events] == [
             ("new", True),
@@ -818,68 +818,68 @@ class TestMovedDirectory:
             ("sub.pdf", True),
         ]
 
-    def test_that_holds_the_directory_of_the_rule(self, mocker):
+    def test_that_holds_the_directory_of_the_watch(self, mocker):
         moved = {**self._moved(), "path": "/Projects/demo/Resources"}
-        events, _, walk = _watch(mocker, [moved], suffix=None, tree=self.TREE[:1])
+        events, _, walk = _read(mocker, [moved], suffix=None, tree=self.TREE[:1])
 
         assert [e.path for e in events] == [self.TREE[0][0]]
         assert walk.paths == ["/Projects/demo/Resources/in"]
 
     @pytest.mark.parametrize("suffix", [".pdf", None])
     @pytest.mark.parametrize("path", ["before/new", "in2", "i"])
-    def test_that_the_rule_does_not_cover_anymore(self, mocker, suffix, path):
+    def test_that_the_watch_does_not_cover_anymore(self, mocker, suffix, path):
         moved = {**self._moved(), "path": f"/Projects/demo/Resources/{path}"}
-        events, _, walk = _watch(mocker, [moved], suffix=suffix, tree=self.TREE)
+        events, _, walk = _read(mocker, [moved], suffix=suffix, tree=self.TREE)
 
         assert [e.path for e in events] == [moved["path"]] * (suffix is None)
         assert walk.paths == []
 
-    def test_that_is_the_directory_of_the_rule(self, mocker):
+    def test_that_is_the_directory_of_the_watch(self, mocker):
         moved = {**self._moved(), "path": "/Projects/demo/Resources/in"}
-        events, _, walk = _watch(mocker, [moved], tree=self.TREE)
+        events, _, walk = _read(mocker, [moved], tree=self.TREE)
 
         assert [e.path for e in events] == [self.TREE[0][0]]
         assert walk.paths == ["/Projects/demo/Resources/in"]
 
-    def test_after_the_rule_got_another_directory(self, mocker):
+    def test_after_the_watch_got_another_directory(self, mocker):
         moved = {**self._moved(), "path": "/Projects/demo/Resources/other"}
-        now = FileEventRule.from_response_json(
-            {**RULE, "path": "/Resources/other/deep", "suffix": ".txt"}
+        now = FileEventWatch.from_response_json(
+            {**WATCH, "path": "/Resources/other/deep", "suffix": ".txt"}
         )
         tree = [
             ("/Projects/demo/Resources/other/deep/a.txt", False, False),
             ("/Projects/demo/Resources/other/deep/b.pdf", False, False),
         ]
-        events, _, walk = _watch(mocker, [moved], tree=tree, now=lambda: now)
+        events, _, walk = _read(mocker, [moved], tree=tree, now=lambda: now)
 
         assert [e.path for e in events] == [tree[0][0]]
         assert walk.paths == ["/Projects/demo/Resources/other/deep"]
 
     def test_that_left_comes_as_it_is(self, mocker):
         left = {**self._moved(), "type": "moved_from"}
-        events, _, walk = _watch(mocker, [left], tree=self.TREE)
+        events, _, walk = _read(mocker, [left], tree=self.TREE)
 
         assert [(e.type, e.is_dir) for e in events] == [("moved_from", True)]
         assert walk.paths == []
 
 
-class TestRules:
+class TestWatches:
     @pytest.fixture
     def client(self, mocker):
         client = mocker.patch("hopsworks_common.client._get_instance").return_value
         client._project_id = 119
         client._project_name = "demo"
-        client._send_request.return_value = RULE
+        client._send_request.return_value = WATCH
         return client
 
     def test_create(self, client):
-        rule = DatasetApi().create_event_rule(
+        watch = DatasetApi().create_event_watch(
             "pdfs", "Resources/in", events=("created",), suffix=".pdf"
         )
 
-        assert rule.path == "Resources/in"
-        assert rule.topic == "demo_file_events"
-        assert rule.events == ["created", "moved_to"]
+        assert watch.path == "Resources/in"
+        assert watch.topic == "demo_file_events"
+        assert watch.events == ["created", "moved_to"]
         (method, path), kwargs = client._send_request.call_args
         assert (method, path) == ("POST", ["project", 119, "fsevents", "rules"])
         assert json.loads(kwargs["data"]) == {
@@ -889,46 +889,46 @@ class TestRules:
             "suffix": ".pdf",
         }
 
-    def test_update_get_and_delete_name_the_rule(self, client):
+    def test_update_get_and_delete_name_the_watch(self, client):
         api = DatasetApi()
-        api.update_event_rule("pdfs", "Resources/in")
+        api.update_event_watch("pdfs", "Resources/in")
         assert json.loads(client._send_request.call_args[1]["data"])["events"] is None
-        api.get_event_rule("pdfs")
-        api.delete_event_rule("pdfs")
+        api.get_event_watch("pdfs")
+        api.delete_event_watch("pdfs")
 
         assert [
             (c[0][0], c[0][1][-1]) for c in client._send_request.call_args_list
         ] == [("PUT", "pdfs"), ("GET", "pdfs"), ("DELETE", "pdfs")]
 
     def test_list(self, client):
-        client._send_request.return_value = {"count": 1, "items": [RULE]}
-        assert [r.name for r in DatasetApi().get_event_rules()] == ["pdfs"]
+        client._send_request.return_value = {"count": 1, "items": [WATCH]}
+        assert [w.name for w in DatasetApi().get_event_watches()] == ["pdfs"]
         client._send_request.return_value = {"count": 0}
-        assert DatasetApi().get_event_rules() == []
+        assert DatasetApi().get_event_watches() == []
 
     @pytest.mark.parametrize(
         ("group", "expected"),
         [(None, "demo__fsevents__pdfs"), ("a", "demo__fsevents__pdfs.a")],
     )
-    def test_watch_has_a_group_per_rule(self, mocker, client, group, expected):
+    def test_reading_has_a_group_per_watch(self, mocker, client, group, expected):
         mocker.patch(
             "hopsworks_common.core.kafka_api.KafkaApi.get_default_config",
             return_value={"group.id": "my-group-id", "bootstrap.servers": "b:9092"},
         )
         engine = mocker.patch.object(file_event_engine, "_FileEventEngine")
 
-        DatasetApi().watch("pdfs", group=group, timeout=3)
+        DatasetApi().read_events("pdfs", group=group, timeout=3)
 
-        rule, project, config, _, get_rule = engine.call_args[0]
-        assert (rule.name, project) == ("pdfs", "demo")
-        assert get_rule() == rule
+        watch, project, config, _, get_watch = engine.call_args[0]
+        assert (watch.name, project) == ("pdfs", "demo")
+        assert get_watch() == watch
         assert config == {"group.id": expected, "bootstrap.servers": "b:9092"}
         engine.return_value._events.assert_called_once_with(3)
 
     @pytest.mark.parametrize(
         "other", [{"_project_id": 120}, {"_host": "another.cluster"}, {"_port": 8443}]
     )
-    def test_watch_ends_with_a_login_to_another_project(self, mocker, client, other):
+    def test_reading_ends_with_a_login_to_another_project(self, mocker, client, other):
         mocker.patch.object(DatasetApi, "_get_kafka_config", return_value={})
         walked, closed = [], []
 
@@ -943,17 +943,17 @@ class TestRules:
         engine = mocker.patch.object(file_event_engine, "_FileEventEngine")
         engine.return_value._events = events
 
-        assert list(DatasetApi().watch("pdfs")) == ["directory", "file"]
+        assert list(DatasetApi().read_events("pdfs")) == ["directory", "file"]
         assert (walked, closed) == ([1], [1])
 
-        watch = DatasetApi().watch("pdfs")
-        assert next(watch) == "directory"
+        events = DatasetApi().read_events("pdfs")
+        assert next(events) == "directory"
         client.configure_mock(**other)
         with pytest.raises(RuntimeError, match="demo"):
-            next(watch)
+            next(events)
         assert (walked, closed) == ([1], [1, 1])
 
-    def test_watch_ends_with_a_login_while_it_waits(self, mocker, client):
+    def test_reading_ends_with_a_login_while_it_waits(self, mocker, client):
         mocker.patch.object(DatasetApi, "_get_kafka_config", return_value={})
 
         def events(timeout):
@@ -964,10 +964,10 @@ class TestRules:
         engine.return_value._events = events
 
         with pytest.raises(RuntimeError, match="demo"):
-            next(DatasetApi().watch("pdfs"))
+            next(DatasetApi().read_events("pdfs"))
 
     @pytest.mark.parametrize("external", [True, False])
-    def test_watch_outside_the_cluster_gets_the_certificates_first(
+    def test_reading_outside_the_cluster_gets_the_certificates_first(
         self, mocker, client, external
     ):
         client._is_external.return_value = external
@@ -977,7 +977,7 @@ class TestRules:
         )
         engine = mocker.patch.object(file_event_engine, "_FileEventEngine")
 
-        DatasetApi().watch("pdfs")
+        DatasetApi().read_events("pdfs")
 
         assert engine.call_args[0][2]["there"] is external
 
@@ -1171,7 +1171,7 @@ class TestCallbackEvents:
         client = mocker.patch("hopsworks_common.client._get_instance").return_value
         client._project_id = 119
         client._project_name = "demo"
-        # The rule can have changed since.
+        # The watch can have changed since.
         client._send_request.side_effect = AssertionError
         mocker.patch(
             "hopsworks_common.core.kafka_api.KafkaApi.get_default_config",
@@ -1264,7 +1264,7 @@ class TestCallbackEvents:
         assert got == ["1-0", "1-1001", "1-2999"]
         assert self.starts == [(0, 0), (0, 2999)]
 
-    def test_a_directory_brings_the_files_that_match_the_rule(self, run, mocker):
+    def test_a_directory_brings_the_files_that_match_the_watch(self, run, mocker):
         mocker.patch.object(
             DatasetApi,
             "_walk",
@@ -1342,10 +1342,10 @@ class TestCallbacks:
 
     def test_create_and_update(self, client):
         api = DatasetApi()
-        rule = FileEventRule.from_response_json(RULE)
+        watch = FileEventWatch.from_response_json(WATCH)
         job = SimpleNamespace(name="index_files")
 
-        callback = api.create_event_callback("index", rule, job)
+        callback = api.create_event_callback("index", watch, job)
         api.update_event_callback("index", "pdfs", "index_files", 10, 2)
 
         assert callback == file_event.FileEventCallback(

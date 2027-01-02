@@ -1406,7 +1406,7 @@ class DatasetApi:
             kwargs["timeout"] = file_event_engine._ANSWER_S
         return _client._send_request(method, path_params, **kwargs)
 
-    def _write_event_rule(
+    def _write_event_watch(
         self,
         method: str,
         *selector: str,
@@ -1414,8 +1414,8 @@ class DatasetApi:
         path: str,
         events: Sequence[str] | None,
         suffix: str | None,
-    ) -> file_event.FileEventRule:
-        return file_event.FileEventRule.from_response_json(
+    ) -> file_event.FileEventWatch:
+        return file_event.FileEventWatch.from_response_json(
             self._send_event_request(
                 method,
                 "rules",
@@ -1434,23 +1434,23 @@ class DatasetApi:
 
     @public
     @usage._method_logger
-    def create_event_rule(
+    def create_event_watch(
         self,
         name: str,
         path: str,
         events: Sequence[str] | None = None,
         suffix: str | None = None,
-    ) -> file_event.FileEventRule:
+    ) -> file_event.FileEventWatch:
         """Publish the changes of files below a directory to Kafka.
 
-        The rule covers every change made after this call returns.
-        Read the events with [`DatasetApi.watch`][hopsworks.core.dataset_api.DatasetApi.watch], or with any Kafka consumer from the rule's `topic`, which all members of the project can read.
+        The watch covers every change made after this call returns.
+        Read the events with [`DatasetApi.read_events`][hopsworks.core.dataset_api.DatasetApi.read_events], or with any Kafka consumer from the watch's `topic`, which all members of the project can read.
 
-        Creating a rule needs the Data owner role.
-        A rule covers a dataset that the project owns, but not the `Users` dataset, where members keep private files.
-        A project can have up to 100 rules, unless the administrator of the cluster has set another limit.
+        Creating a watch needs the Data owner role.
+        A watch covers a dataset that the project owns, but not the `Users` dataset, where members keep private files.
+        A project can have up to 100 watches, unless the administrator of the cluster has set another limit.
 
-        Uploads keep their parts in a directory named after the file with `.temp` behind it, so no rule covers the creation, change or deletion of a directory with such a name, or of a file in one whose name is a number.
+        Uploads keep their parts in a directory named after the file with `.temp` behind it, so no watch covers the creation, change or deletion of a directory with such a name, or of a file in one whose name is a number.
 
         Example:
             ```python
@@ -1459,116 +1459,116 @@ class DatasetApi:
             project = hopsworks.login()
             dataset_api = project.get_dataset_api()
 
-            dataset_api.create_event_rule(
+            dataset_api.create_event_watch(
                 "new-invoices",
                 "Resources/invoices",
                 events=["created", "moved_to"],
                 suffix=".pdf",
             )
 
-            for event in dataset_api.watch("new-invoices"):
+            for event in dataset_api.read_events("new-invoices"):
                 print(event.type, event.path)
             ```
 
         Parameters:
-            name: Name of the rule, unique in the project: letters, digits, `_` and `-`, at most 63.
+            name: Name of the watch, unique in the project: letters, digits, `_` and `-`, at most 63.
             path: The directory to cover, with everything below it, relative to the project.
             events: The types of [events][hopsworks.file_event.FileEvent] to publish: `created`, `modified`, `deleted`, `moved_from`, `moved_to`, `attributes` and `tagged`; all of them when it is `None`.
             suffix: What the name of a file has to end with, for example `.pdf`; directories are then left out.
 
         Returns:
-            The rule.
+            The watch.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule exists already, the directory does not exist or cannot be covered, the project has as many rules as it can have, or the cluster does not publish file events.
+            hopsworks.client.exceptions.RestAPIError: If the watch exists already, the directory does not exist or cannot be covered, the project has as many watches as it can have, or the cluster does not publish file events.
         """
-        return self._write_event_rule(
+        return self._write_event_watch(
             "POST", name=name, path=path, events=events, suffix=suffix
         )
 
     @public
     @usage._method_logger
-    def update_event_rule(
+    def update_event_watch(
         self,
         name: str,
         path: str,
         events: Sequence[str] | None = None,
         suffix: str | None = None,
-    ) -> file_event.FileEventRule:
-        """Replace what a rule for file events covers.
+    ) -> file_event.FileEventWatch:
+        """Replace what a watch for file events covers.
 
-        The rule keeps nothing of what it covered before, so give every setting it should have.
+        The watch keeps nothing of what it covered before, so give every setting it should have.
 
         Parameters:
-            name: Name of the rule.
+            name: Name of the watch.
             path: The directory to cover, with everything below it, relative to the project.
             events: The types of events to publish; all of them when it is `None`.
             suffix: What the name of a file has to end with, or `None` for any name.
 
         Returns:
-            The rule as it is now.
+            The watch as it is now.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or the directory does not exist or cannot be covered.
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist, or the directory does not exist or cannot be covered.
         """
-        return self._write_event_rule(
+        return self._write_event_watch(
             "PUT", name, name=name, path=path, events=events, suffix=suffix
         )
 
     @public
     @usage._method_logger
-    def get_event_rules(self) -> Sequence[file_event.FileEventRule]:
-        """Get the project's rules for file events.
+    def get_event_watches(self) -> Sequence[file_event.FileEventWatch]:
+        """Get the project's watches for file events.
 
         Returns:
-            The rules, by name.
+            The watches, by name.
 
         Raises:
             hopsworks.client.exceptions.RestAPIError: If the backend encounters an error when handling the request.
         """
-        return file_event.FileEventRule.from_response_json(
+        return file_event.FileEventWatch.from_response_json(
             self._send_event_request("GET", "rules")
         )
 
     @public
     @usage._method_logger
-    def get_event_rule(self, name: str) -> file_event.FileEventRule:
-        """Get one of the project's rules for file events.
+    def get_event_watch(self, name: str) -> file_event.FileEventWatch:
+        """Get one of the project's watches for file events.
 
         Parameters:
-            name: Name of the rule.
+            name: Name of the watch.
 
         Returns:
-            The rule.
+            The watch.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist.
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist.
         """
-        return file_event.FileEventRule.from_response_json(
+        return file_event.FileEventWatch.from_response_json(
             self._send_event_request("GET", "rules", name)
         )
 
     @public
     @usage._method_logger
-    def delete_event_rule(self, name: str) -> None:
-        """Stop publishing the changes a rule covers.
+    def delete_event_watch(self, name: str) -> None:
+        """Stop publishing the changes a watch covers.
 
         Events that are in the topic stay there.
 
         Parameters:
-            name: Name of the rule.
+            name: Name of the watch.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or a callback uses it.
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist, or a callback uses it.
         """
         self._send_event_request("DELETE", "rules", name)
 
     @public
     @usage._method_logger
-    def watch(
-        self, rule: str, group: str | None = None, timeout: float | None = None
+    def read_events(
+        self, watch: str, group: str | None = None, timeout: float | None = None
     ) -> Iterator[file_event.FileEvent]:
-        """Read the events of a rule as they happen.
+        """Read the events of a watch as they happen.
 
         Works in jobs, notebooks and deployments, and outside the cluster where Kafka can be reached.
 
@@ -1581,13 +1581,13 @@ class DatasetApi:
         An event of type `overflow` says that events are missing, for example because Kafka deleted them before they were read.
         List the directory in its `path` then.
 
-        When a directory is moved to where the rule sees it, each file it holds comes as a `moved_to` of its own.
-        Which files those are, and the `path` of an `overflow`, go by what the rule covers when the event is read.
+        When a directory is moved to where the watch sees it, each file it holds comes as a `moved_to` of its own.
+        Which files those are, and the `path` of an `overflow`, go by what the watch covers when the event is read.
         These events have no `id`, `inode` and `sequence`, and count as read together, when the loop has had the last of them.
 
         Example:
             ```python
-            for event in dataset_api.watch("new-invoices", timeout=60):
+            for event in dataset_api.read_events("new-invoices", timeout=60):
                 if event.type == "overflow":
                     index_all(event.path)
                 else:
@@ -1595,10 +1595,10 @@ class DatasetApi:
             ```
 
         Parameters:
-            rule: Name of the rule.
+            watch: Name of the watch.
             group:
                 Programs with the same group share the events between them, and a group continues where it stopped.
-                All programs of the project that watch the rule are in one group when it is `None`.
+                All programs of the project that read this watch are in one group when it is `None`.
                 A new group starts with the oldest events in the topic.
             timeout:
                 Seconds without an event after which the loop ends, counted from when Kafka lets the program read; it runs on when this is `None`.
@@ -1608,32 +1608,32 @@ class DatasetApi:
             The events, one at a time.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the rule does not exist, or is deleted while the program waits for more of its events.
+            hopsworks.client.exceptions.RestAPIError: If the watch does not exist, or is deleted while the program waits for more of its events.
             ModuleNotFoundError: If `confluent-kafka` is not installed.
             RuntimeError: If the program logs in to another project while it reads the events.
             TimeoutError: If there is a `timeout` and Kafka does not answer, or does not return the events that are in the topic.
-            confluent_kafka.KafkaException: If Kafka refuses the program, or has no topic for the rule for two minutes.
+            confluent_kafka.KafkaException: If Kafka refuses the program, or has no topic for the watch for two minutes.
         """
         check = self._login_check()
         project = client._get_instance()._project_name
         config = self._get_kafka_config()
-        # Projects share the names of groups in Kafka. No rule has a dot in its name.
-        config["group.id"] = f"{project}__fsevents__{rule}" + (
+        # Projects share the names of groups in Kafka. No watch has a dot in its name.
+        config["group.id"] = f"{project}__fsevents__{watch}" + (
             f".{group}" if group else ""
         )
 
-        def get_rule() -> file_event.FileEventRule:
-            found = self.get_event_rule(rule)
+        def get_watch() -> file_event.FileEventWatch:
+            found = self.get_event_watch(watch)
             check()
             return found
 
         return self._until_another_login(
             file_event_engine._FileEventEngine(
-                get_rule(),
+                get_watch(),
                 project,
                 config,
                 lambda path: self._walk(path, check),
-                get_rule,
+                get_watch,
             )._events(timeout),
             check,
         )
@@ -1681,7 +1681,7 @@ class DatasetApi:
         method: str,
         *selector: str,
         name: str,
-        rule: str | file_event.FileEventRule,
+        watch: str | file_event.FileEventWatch,
         job: str | Job | None,
         max_events: int | None,
         max_active_runs: int | None,
@@ -1701,7 +1701,7 @@ class DatasetApi:
                 data=json.dumps(
                     {
                         "name": name,
-                        "rule": rule if isinstance(rule, str) else rule.name,
+                        "rule": watch if isinstance(watch, str) else watch.name,
                         "job": getattr(job, "name", job),
                         "maxEvents": max_events,
                         "maxActiveRuns": max_active_runs,
@@ -1717,7 +1717,7 @@ class DatasetApi:
     def create_event_callback(
         self,
         name: str,
-        rule: str | file_event.FileEventRule,
+        watch: str | file_event.FileEventWatch,
         job: str | Job | None = None,
         max_events: int | None = None,
         max_active_runs: int | None = None,
@@ -1728,7 +1728,7 @@ class DatasetApi:
 
         Give either a `job` or a `receiver`.
 
-        Hopsworks starts the job within a few seconds of an event of the rule, and the job reads its events with [`DatasetApi.get_callback_events`][hopsworks.core.dataset_api.DatasetApi.get_callback_events].
+        Hopsworks starts the job within a few seconds of an event of the watch, and the job reads its events with [`DatasetApi.get_callback_events`][hopsworks.core.dataset_api.DatasetApi.get_callback_events].
         While the job runs, new events wait, and the next run gets all of them together, up to `max_events`.
 
         Every event that is published after this call returns is given to a run.
@@ -1736,7 +1736,7 @@ class DatasetApi:
         After an interruption of Hopsworks a second run can get the events of an earlier one, so handling an event twice must do no harm.
 
         The job runs as the member who creates the callback.
-        A job that writes into the directory of its own rule starts itself again and again, so let it write to another one.
+        A job that writes into the directory of its own watch starts itself again and again, so let it write to another one.
 
         An alert says how many files were created, deleted and so on, and names the first ten.
         The first one is sent within a few seconds of an event, or a few minutes after the first callback for the receiver was created.
@@ -1750,23 +1750,23 @@ class DatasetApi:
             project = hopsworks.login()
             dataset_api = project.get_dataset_api()
 
-            dataset_api.create_event_rule(
+            dataset_api.create_event_watch(
                 "new-invoices",
                 "Resources/invoices",
                 events=["created", "moved_to"],
                 suffix=".pdf",
             )
             dataset_api.create_event_callback(
-                "index-invoices", rule="new-invoices", job="index_invoices"
+                "index-invoices", watch="new-invoices", job="index_invoices"
             )
             dataset_api.create_event_callback(
-                "tell-finance", rule="new-invoices", receiver="finance_email"
+                "tell-finance", watch="new-invoices", receiver="finance_email"
             )
             ```
 
         Parameters:
             name: Name of the callback, unique in the project: letters, digits, `_` and `-`, at most 63.
-            rule: The rule whose events the callback acts on, or its name.
+            watch: The watch whose events the callback acts on, or its name.
             job:
                 The job to run, or its name: any type but Python apps, Docker jobs and agent evaluations.
                 Ingestion jobs are started, but do not learn of their events.
@@ -1785,12 +1785,12 @@ class DatasetApi:
             The callback.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the callback exists already, the rule, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
+            hopsworks.client.exceptions.RestAPIError: If the callback exists already, the watch, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
         """
         return self._write_event_callback(
             "POST",
             name=name,
-            rule=rule,
+            watch=watch,
             job=job,
             max_events=max_events,
             max_active_runs=max_active_runs,
@@ -1803,7 +1803,7 @@ class DatasetApi:
     def update_event_callback(
         self,
         name: str,
-        rule: str | file_event.FileEventRule,
+        watch: str | file_event.FileEventWatch,
         job: str | Job | None = None,
         max_events: int | None = None,
         max_active_runs: int | None = None,
@@ -1817,7 +1817,7 @@ class DatasetApi:
 
         Parameters:
             name: Name of the callback.
-            rule: The rule whose events the callback acts on, or its name.
+            watch: The watch whose events the callback acts on, or its name.
             job: The job to run, or its name.
             max_events: The most events for one run.
             max_active_runs: The number of unfinished executions of the job at which events wait.
@@ -1828,13 +1828,13 @@ class DatasetApi:
             The callback as it is now.
 
         Raises:
-            hopsworks.client.exceptions.RestAPIError: If the callback, the rule, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
+            hopsworks.client.exceptions.RestAPIError: If the callback, the watch, the job or the receiver does not exist, or your role does not allow you to run jobs or to create alerts.
         """
         return self._write_event_callback(
             "PUT",
             name,
             name=name,
-            rule=rule,
+            watch=watch,
             job=job,
             max_events=max_events,
             max_active_runs=max_active_runs,
@@ -1896,9 +1896,9 @@ class DatasetApi:
         """Get the events that this run of a callback's job was started for.
 
         Call it in the job.
-        It can be called again, and in an execution that is run again, and returns the same events each time, also when the rule or the callback has changed meanwhile.
+        It can be called again, and in an execution that is run again, and returns the same events each time, also when the watch or the callback has changed meanwhile.
 
-        As in [`DatasetApi.watch`][hopsworks.core.dataset_api.DatasetApi.watch], an event of type `overflow` says that events are missing, and each file of a directory that was moved comes as a `moved_to` of its own: those that it holds when the job reads the event.
+        As in [`DatasetApi.read_events`][hopsworks.core.dataset_api.DatasetApi.read_events], an event of type `overflow` says that events are missing, and each file of a directory that was moved comes as a `moved_to` of its own: those that it holds when the job reads the event.
 
         Example:
             ```python
@@ -1927,7 +1927,7 @@ class DatasetApi:
         check = self._login_check()
         return self._until_another_login(
             file_event_engine._CallbackEventReader(
-                file_event.FileEventRule(
+                file_event.FileEventWatch(
                     name=batch["rule"],
                     path=batch["path"],
                     topic=batch["topic"],

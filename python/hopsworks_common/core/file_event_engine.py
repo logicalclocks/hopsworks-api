@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from hopsworks_common.core.inode import Inode
-    from hopsworks_common.file_event import FileEventRule
+    from hopsworks_common.file_event import FileEventWatch
 
 
 # Files whose last changes a consumer remembers, to skip events that are published twice, and how many of each.
@@ -53,8 +53,8 @@ _SILENCE_S = 120
 # Longer than Hopsworks takes to start again.
 _HOPSWORKS_AWAY_S = 600
 
-# How often a program that waits without an end for events asks whether the rule still exists.
-_RULE_CHECK_S = 300
+# How often a program that waits without an end for events asks whether the watch still exists.
+_WATCH_CHECK_S = 300
 
 # How many overflows a consumer remembers, each of which comes once in every partition.
 _REMEMBERED_OVERFLOWS = 100
@@ -62,7 +62,7 @@ _REMEMBERED_OVERFLOWS = 100
 # How long a request waits for the next part of its answer.
 _ANSWER_S = 60
 
-# The error codes of Hopsworks for a file, dataset, directory or rule that does not exist, or for a file in the place of a directory.
+# The error codes of Hopsworks for a file, dataset, directory or watch that does not exist, or for a file in the place of a directory.
 _GONE = (110008, 110011, 110018, 110019, 110039, 110063)
 
 _T = TypeVar("_T")
@@ -131,17 +131,17 @@ def _is_without_topic(error: confluent_kafka.KafkaError) -> bool:
 
 
 class _FileEventReader:
-    """What the ways to read the events of a rule have in common."""
+    """What the ways to read the events of a watch have in common."""
 
     @_uses_confluent_kafka
     def __init__(
         self,
-        rule: FileEventRule,
+        watch: FileEventWatch,
         project: str,
         config: dict[str, Any],
         walk: Callable[[str], Iterator[Inode]],
     ) -> None:
-        self._rule = rule
+        self._watch = watch
         self._project = project
         self._config = {**config, "auto.offset.reset": "earliest"}
         self._walk = walk
@@ -151,10 +151,10 @@ class _FileEventReader:
 
     @property
     def _path(self) -> str:
-        return f"/Projects/{self._project}/{self._rule.path}"
+        return f"/Projects/{self._project}/{self._watch.path}"
 
     def _refresh(self) -> None:
-        """Take over what the rule covers now, where that is what the caller wants."""
+        """Take over what the watch covers now, where that is what the caller wants."""
 
     def _overflow(self) -> FileEvent:
         self._refresh()
@@ -165,11 +165,11 @@ class _FileEventReader:
             del self._sequences[key]
 
     def _read(self, message) -> Iterator[FileEvent]:
-        """The events for the caller in a record: none for a record of another rule or one that came before."""
+        """The events for the caller in a record: none for a record of another watch or one that came before."""
         event = FileEvent._from_message(message.value(), self._path)
         if (
             event is None
-            or self._rule.name not in event._rules
+            or self._watch.name not in event._watches
             or not self._is_new(event, message.partition())
         ):
             return
@@ -201,22 +201,22 @@ class _FileEventReader:
         return True
 
     def _expand(self, event: FileEvent) -> Iterator[FileEvent]:
-        """The event, or for a directory that moved to where the rule sees it, one for each file it brought."""
+        """The event, or for a directory that moved to where the watch sees it, one for each file it brought."""
         if not (event.is_dir and event.type == file_event.MOVED_TO):
             yield event
             return
         self._refresh()
-        # The rule's directory can be below the one that moved.
-        holds_rule = self._path.startswith(event.path + "/")
-        if not holds_rule and self._rule.suffix is None:
+        # The watch's directory can be below the one that moved.
+        holds_watch = self._path.startswith(event.path + "/")
+        if not holds_watch and self._watch.suffix is None:
             yield event
-        if not holds_rule and not (event.path + "/").startswith(self._path + "/"):
-            # The rule covers another directory now.
+        if not holds_watch and not (event.path + "/").startswith(self._path + "/"):
+            # The watch covers another directory now.
             return
-        for inode in self._walk(self._path if holds_rule else event.path):
+        for inode in self._walk(self._path if holds_watch else event.path):
             if inode.under_construction or (
-                self._rule.suffix is not None
-                and (inode.dir or not inode.path.endswith(self._rule.suffix))
+                self._watch.suffix is not None
+                and (inode.dir or not inode.path.endswith(self._watch.suffix))
             ):
                 continue
             old_path = event.old_path
@@ -236,18 +236,18 @@ class _FileEventReader:
 
 
 class _FileEventEngine(_FileEventReader):
-    """Reads the events of a rule as they come, in a consumer group."""
+    """Reads the events of a watch as they come, in a consumer group."""
 
     def __init__(
         self,
-        rule: FileEventRule,
+        watch: FileEventWatch,
         project: str,
         config: dict[str, Any],
         walk: Callable[[str], Iterator[Inode]],
-        get_rule: Callable[[], FileEventRule],
+        get_watch: Callable[[], FileEventWatch],
     ) -> None:
-        super().__init__(rule, project, config, walk)
-        self._get_rule = get_rule
+        super().__init__(watch, project, config, walk)
+        self._get_watch = get_watch
         self._config.update(
             {
                 # An event counts as read when the caller asks for the next one, and not when it was fetched.
@@ -268,26 +268,26 @@ class _FileEventEngine(_FileEventReader):
         self._next: dict[int, int] = {}
         # By partition, the offset after the last record when Kafka let this consumer read.
         self._ends: dict[int, int] = {}
-        # Since when no event of the rule has come: None until Kafka lets this consumer read, which can take seconds.
+        # Since when no event of the watch has come: None until Kafka lets this consumer read, which can take seconds.
         self._waiting_since: float | None = None
         # How long Kafka has been asked since it returned a record of those before the ends.
         self._silence = 0.0
         # Whether the caller wants to wait for as long as Kafka is away.
         self._patient = True
-        # When Hopsworks was last asked for the rule, and since when it is known to be deleted, with its answer.
-        self._rule_checked = time.time()
+        # When Hopsworks was last asked for the watch, and since when it is known to be deleted, with its answer.
+        self._watch_checked = time.time()
         self._deleted: tuple[float, RestAPIError] | None = None
 
     def _refresh(self) -> None:
         try:
-            self._rule = _ask_hopsworks(self._get_rule)
+            self._watch = _ask_hopsworks(self._get_watch)
         except RestAPIError as e:
             # Deleted, with events of it still in the topic: they are about what it covered last.
             if not _is_gone(e):
                 raise
 
-    def _check_rule(self, message) -> None:
-        """Fails when the rule is deleted and its events have been read.
+    def _check_watch(self, message) -> None:
+        """Fails when the watch is deleted and its events have been read.
 
         Hopsworks keeps the topic, which belongs to the project, so Kafka does not tell.
         """
@@ -295,10 +295,10 @@ class _FileEventEngine(_FileEventReader):
         if self._deleted is not None:
             if message is None or message.timestamp()[1] / 1000 > self._deleted[0]:
                 raise self._deleted[1]
-        elif now - self._rule_checked > _RULE_CHECK_S:
-            self._rule_checked = now
+        elif now - self._watch_checked > _WATCH_CHECK_S:
+            self._watch_checked = now
             try:
-                self._rule = self._get_rule()
+                self._watch = self._get_watch()
             except RestAPIError as e:
                 if _is_gone(e):
                     self._deleted = now, e
@@ -309,7 +309,7 @@ class _FileEventEngine(_FileEventReader):
         consumer = confluent_kafka.Consumer(self._config)
         self._patient = timeout is None
         try:
-            consumer.subscribe([self._rule.topic], on_assign=self._on_assign)
+            consumer.subscribe([self._watch.topic], on_assign=self._on_assign)
             asked = time.monotonic()
             while True:
                 polled = time.monotonic()
@@ -339,17 +339,17 @@ class _FileEventEngine(_FileEventReader):
                     and self._has_unread()
                 ):
                     raise TimeoutError(
-                        f"Kafka did not return the events in {self._rule.topic} for {_SILENCE_S} seconds."
+                        f"Kafka did not return the events in {self._watch.topic} for {_SILENCE_S} seconds."
                     )
                 if message is None:
                     if timeout is None:
                         if self._failing is None and not self._has_unread():
-                            self._check_rule(None)
+                            self._check_watch(None)
                         continue
                     if self._waiting_since is None:
                         if time.monotonic() - asked > max(timeout, _SILENCE_S):
                             raise TimeoutError(
-                                f"Kafka did not let this program read {self._rule.topic}."
+                                f"Kafka did not let this program read {self._watch.topic}."
                             )
                     elif (
                         not self._has_unread()
@@ -367,12 +367,12 @@ class _FileEventEngine(_FileEventReader):
                 if found:
                     self._waiting_since = time.time()
                 elif timeout is None:
-                    self._check_rule(message)
+                    self._check_watch(message)
                 elif (
                     not self._has_unread()
                     and message.timestamp()[1] / 1000 - self._waiting_since > timeout
                 ):
-                    # The topic has gone on for that long without an event of the rule.
+                    # The topic has gone on for that long without an event of the watch.
                     return
         finally:
             consumer.close()
@@ -384,7 +384,7 @@ class _FileEventEngine(_FileEventReader):
             self._failing = time.monotonic(), error
             _logger.warning(
                 "Kafka returned an error for %s, reading on: %s",
-                self._rule.topic,
+                self._watch.topic,
                 error,
             )
 
@@ -395,8 +395,8 @@ class _FileEventEngine(_FileEventReader):
         error = self._failing[1]
         self._failing = None
         try:
-            topic = consumer.list_topics(self._rule.topic, timeout=10).topics[
-                self._rule.topic
+            topic = consumer.list_topics(self._watch.topic, timeout=10).topics[
+                self._watch.topic
             ]
         except confluent_kafka.KafkaException as e:
             self._failed(e.args[0])
@@ -412,7 +412,7 @@ class _FileEventEngine(_FileEventReader):
     def _skip_gaps(self, consumer) -> None:
         """Stores that the caller knows about the gaps, or each start of it would tell them until a record follows."""
         offsets = [
-            confluent_kafka.TopicPartition(self._rule.topic, partition, offset)
+            confluent_kafka.TopicPartition(self._watch.topic, partition, offset)
             for partition, offset in self._gaps.items()
         ]
         self._gaps = {}
@@ -465,7 +465,7 @@ class _FileEventEngine(_FileEventReader):
                     raise
                 _logger.warning(
                     "Kafka did not tell what there is to read in %s, asking again: %s",
-                    self._rule.topic,
+                    self._watch.topic,
                     e,
                 )
             time.sleep(1)
@@ -477,7 +477,7 @@ class _FileEventEngine(_FileEventReader):
 class _CallbackEventReader(_FileEventReader):
     """Reads the events that Hopsworks started a run of a callback's job for."""
 
-    # The run's environment variable, in JSON: the callback, its rule as it was then, the topic, and the ranges of it,
+    # The run's environment variable, in JSON: the callback, its watch as it was then, the topic, and the ranges of it,
     # each with its partition, the offset of its first event and the offset after its last.
     ENV = "HOPS_FILE_EVENTS"
     # Up to so many records between two ranges are read, which takes less than asking Kafka for the second one.
